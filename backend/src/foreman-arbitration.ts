@@ -68,10 +68,12 @@ async function evidence(db: AsyncStateDatabase, item: Review, candidate: string,
   const base = item.baseline.find(row => row.resourceId === item.resourceId)?.head;
   const [before, after] = await Promise.all([tree(base), tree(candidate)]);
   const paths = [...new Set([...before.keys(), ...after.keys()])].filter(path =>
-    before.get(path)?.digest !== after.get(path)?.digest || before.get(path)?.executable !== after.get(path)?.executable).sort();
+    before.get(path)?.digest !== after.get(path)?.digest || before.get(path)?.executable !== after.get(path)?.executable ||
+    before.get(path)?.gitlink !== after.get(path)?.gitlink).sort();
   // Only preview bounded, verified text. An opaque or incomplete comparison should be escalated.
   let remaining = 24 * 1024;
   const preview = async (file?: TreeFile) => {
+    if(file?.gitlink)return "Git submodule "+file.gitlink;
     if (!file || file.size > remaining) return null;
     const bytes = await blob.get(file.digest);
     if (bytes.length !== file.size || digestBytes(bytes) !== file.digest) rejectManagement("RESOURCE_TREE_INVALID");

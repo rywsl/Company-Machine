@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveGitExecutable } from "../runtime/git";
 import { validateFileNames } from "./authored-project-source";
-import { patchResourceTree, writeResourceTree } from "./resource-tree";
+import { gitlinkBytes, patchResourceTree, writeResourceTree } from "./resource-tree";
 import { canonicalJson, digestBytes } from "./legacy/foundation";
 import { rejectManagement } from "./management-command";
 import type { BlobProvider } from "./providers";
@@ -175,13 +175,19 @@ export class GitProjection {
       ...(parent?[parent.oid]:["--root"]),id,"--"]);
     const fields=new TextDecoder("utf-8",{fatal:true}).decode(bytes).split("\0");
     const entries:Array<{oid:string;path:string}>=[];
-    const modes=new Map<string,boolean>(),changes=new Map<string,Uint8Array|null>();
+    const modes=new Map<string,boolean>(),changes=new Map<string,Uint8Array|null>(),gitlinks=new Map<string,string>();
     for(let i=0;i+1<fields.length;i+=2) {
-      const m=/^:\d{6} (100644|100755|000000) [0-9a-f]{40} ([0-9a-f]{40}) ([ADM])$/.exec(fields[i]);
+      const m=/^:\d{6} (100644|100755|160000|000000) [0-9a-f]{40} ([0-9a-f]{40}) ([ADMT])$/.exec(fields[i]);
       if(!m)rejectManagement("GIT_RESOURCE_MODE_UNSUPPORTED");
       const path=fields[i+1];
       validateFileNames([path]);
       if(m[3]==="D"){changes.set(path,null);continue;}
+      if(path.split("/").some(part=>restrictedPath.test(part)))forbidden();
+      if(m[1]==="160000") {
+        gitlinks.set(path,m[2]);
+        changes.set(path,gitlinkBytes(m[2]));
+        continue;
+      }
       modes.set(path,m[1]==="100755");
       entries.push({oid:m[2],path});
     }
@@ -193,12 +199,12 @@ export class GitProjection {
       const end=at+1+Number(size);
       if(hash!==oid || kind!=="blob" || raw[end]!==10)rejectManagement("GIT_OBJECT_INVALID");
       const data=raw.subarray(at+1,end);
-      if(path.split("/").some(part=>restrictedPath.test(part))||secretContent.test(data.toString("utf8")))forbidden();
+      if(secretContent.test(data.toString("utf8")))forbidden();
       changes.set(path,data);
       pos=end+1;
     }
-    if(parent)return patchResourceTree(this.blob,parent.treeDigest,changes,modes);
-    return writeResourceTree(this.blob,new Map([...changes].flatMap(([key,value])=>value?[[key,value] as const]:[])),modes);
+    if(parent)return patchResourceTree(this.blob,parent.treeDigest,changes,modes,gitlinks);
+    return writeResourceTree(this.blob,new Map([...changes].flatMap(([key,value])=>value?[[key,value] as const]:[])),modes,gitlinks);
   }
 
   /** Transfer only the ancestry explicitly selected for this resource. No source refs are copied. */
@@ -208,11 +214,17 @@ export class GitProjection {
     await this.run(["index-pack","--stdin","--strict"],{input:pack});
   }
 
-  async exportRevision(files:Map<string,Uint8Array>, revisionId:string, parents:string[], modes:ReadonlyMap<string,boolean>) {
+  async exportRevision(files:Map<string,Uint8Array>, revisionId:string, parents:string[], modes:ReadonlyMap<string,boolean>,
+    gitlinks:ReadonlyMap<string,string>=new Map()) {
     if(parents.some(id=>!gitOid.test(id)))rejectManagement("GIT_HISTORY_INVALID");
     // A single ephemeral projection can build several revisions. Never inherit the preceding index.
     await this.run(["read-tree","--empty"]);
     const entries:string[]=[];
+    for(const [path,oid] of gitlinks) {
+      validateFileNames([path]);
+      if(files.has(path)||!gitOid.test(oid))rejectManagement("GIT_HISTORY_INVALID");
+      entries.push("160000 "+oid+"\t"+path+"\0");
+    }
     for(const [path,bytes] of files) {
       const oid=(await this.run(["hash-object","-w","--stdin"],{input:bytes})).toString().trim();
       entries.push((modes.get(path)?"100755 ":"100644 ")+oid+"\t"+path+"\0");

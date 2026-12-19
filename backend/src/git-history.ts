@@ -203,9 +203,9 @@ export async function exportGitHistory(gateway:GitGateway,repo:Repository,reques
         oid=origin.oid;
         rawParents.set(oid,parentOids);
       } else {
-        const modes=new Map<string,boolean>();
-        const files=await gateway.resources.files(id,undefined,modes);
-        oid=await git.exportRevision(files,id,parentOids,modes);
+        const modes=new Map<string,boolean>(),gitlinks=new Map<string,string>();
+        const files=await gateway.resources.files(id,undefined,modes,gitlinks);
+        oid=await git.exportRevision(files,id,parentOids,modes,gitlinks);
       }
       const mapping={oid,revisionId:id,treeDigest:row.tree_digest};
       objects.set(id,mapping);

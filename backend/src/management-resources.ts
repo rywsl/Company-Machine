@@ -513,9 +513,9 @@ export class ResourceManager {
     await this.open();
     return this.db.query<Revision>("SELECT * FROM management_revisions WHERE resource_id=? ORDER BY created_at DESC,revision_id").all(resourceKey(resource));
   }
-  async files(id:string,paths?:string[],modes?:Map<string,boolean>) {
+  async files(id:string,paths?:string[],modes?:Map<string,boolean>,gitlinks=new Map<string,string>()) {
     await this.open();
-    return readResourceTree(this.blob,(await revision(this.db,requiredId(id))).tree_digest,paths,modes);
+    return readResourceTree(this.blob,(await revision(this.db,requiredId(id))).tree_digest,paths,modes,gitlinks);
   }
   async index(id:string) {
     await this.open();

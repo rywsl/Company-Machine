@@ -5,7 +5,13 @@ import type { BlobProvider } from "./providers";
 
 export type ResourceTreeStore = Pick<BlobProvider, "put" | "get" | "head">;
 type Reader = Pick<BlobProvider, "get">;
-export type TreeFile = { digest: string; size: number; executable?: true };
+export type TreeFile = { digest: string; size: number; executable?: true; gitlink?:string };
+// A gitlink seals the external commit name only. The child checkout must never
+// become a file or a directory in the parent's immutable tree.
+export function gitlinkBytes(oid:string) {
+  if(!/^[0-9a-f]{40}$/.test(oid)||/^0+$/.test(oid))invalid();
+  return Buffer.from("160000 "+oid+"\n");
+}
 /** A file already sealed by the Machine workspace reader. Never accept a digest
  * supplied by the caller as a substitute for uploading the selected file. */
 export class StoredTreeFile {
@@ -38,6 +44,11 @@ async function directory(blob: Reader, digest: string): Promise<Entry[]> {
       || typeof entry.digest !== "string" || !validDigest.test(entry.digest)
       || (entry.executable !== undefined && (entry.kind!=="file" || entry.executable!==true))
       || (entry.kind !== "tree" && !(entry.kind === "file" && Number.isSafeInteger(entry.size) && entry.size >= 0))) invalid();
+    if(entry.gitlink!==undefined) {
+      if(entry.kind!=="file"||entry.executable||typeof entry.gitlink!=="string")invalid();
+      const ref=gitlinkBytes(entry.gitlink);
+      if(entry.digest!==digestBytes(ref)||entry.size!==ref.length)invalid();
+    }
     previous = entry.name;
   }
   if (value.entries.length) validateFileNames(value.entries.map((entry: Entry) => entry.name));
@@ -57,7 +68,8 @@ async function walk(blob: Reader, root: string, paths?: readonly string[], objec
       if (entry.kind === "tree") await visit(entry.digest, path + "/", depth + 1);
       else {
         objects?.add(entry.digest);
-        files.set(path, { digest: entry.digest, size: entry.size, ...(entry.executable && {executable:true}) });
+        files.set(path, { digest: entry.digest, size: entry.size, ...(entry.executable && {executable:true}),
+          ...(entry.gitlink && {gitlink:entry.gitlink}) });
       }
     }
   }
@@ -80,11 +92,16 @@ export async function resourceTreeObjects(blob: Reader, root: string, sizes?: Ma
   return objects;
 }
 
-export async function readResourceTree(blob: Reader, root: string, paths?: readonly string[], modes?: Map<string,boolean>) {
+export async function readResourceTree(blob: Reader, root: string, paths?: readonly string[], modes?: Map<string,boolean>,gitlinks?:Map<string,string>) {
   const files = new Map<string, Uint8Array>();
   for (const [path, entry] of await walk(blob, root, paths)) {
     const bytes = await checked(blob, entry.digest);
     if (bytes.byteLength !== entry.size) invalid();
+    if(entry.gitlink){
+      if(!gitlinks)return invalid();
+      gitlinks.set(path,entry.gitlink);
+      continue;
+    }
     files.set(path, bytes);
     modes?.set(path, Boolean(entry.executable));
   }
@@ -100,12 +117,12 @@ async function persist(blob: ResourceTreeStore, bytes: Uint8Array) {
   return digest;
 }
 
-type Change = { file?: TreeContent|null; executable?: boolean; children?: DirectoryPatch };
+type Change = { file?: TreeContent|null; executable?: boolean; children?: DirectoryPatch;gitlink?:string };
 type DirectoryPatch = Map<string, Change>;
 
 /** Both Git and CAS apply an explicit file deletion before its children, and a replacement
  * file after its children. A directory can disappear only when every old leaf is gone. */
-export function directoryPatch(changes: ReadonlyMap<string,TreeContent|null>, modes?:ReadonlyMap<string,boolean>) {
+export function directoryPatch(changes: ReadonlyMap<string,TreeContent|null>, modes?:ReadonlyMap<string,boolean>,gitlinks?:ReadonlyMap<string,string>) {
   const root: DirectoryPatch = new Map();
   for (const [path, content] of changes) {
     validateFileNames([path]);
@@ -118,6 +135,11 @@ export function directoryPatch(changes: ReadonlyMap<string,TreeContent|null>, mo
       else {
         const executable=modes?.get(path);
         if(content!==null && !(content instanceof Uint8Array||content instanceof StoredTreeFile) || executable!==undefined && typeof executable!=="boolean")invalid();
+        const gitlink=gitlinks?.get(path);
+        if(gitlink!==undefined) {
+          if(executable||!(content instanceof Uint8Array)||!gitlinkBytes(gitlink).equals(content))invalid();
+          change.gitlink=gitlink;
+        }
         change.file=content;
         change.executable=executable;
       }
@@ -131,7 +153,7 @@ async function apply(blob: ResourceTreeStore, base: string | undefined, root: Di
   async function change(previous: string | undefined, patch: DirectoryPatch, top: boolean): Promise<string | undefined> {
     const entries = new Map<string, Entry>();
     if (previous) for (const entry of await directory(blob, previous)) entries.set(entry.name, entry);
-    for (const [name, {file,children,executable}] of patch) {
+    for (const [name, {file,children,executable,gitlink}] of patch) {
       if(file===null) {
         if(entries.get(name)?.kind!=="file")invalid();
         entries.delete(name);
@@ -150,7 +172,7 @@ async function apply(blob: ResourceTreeStore, base: string | undefined, root: Di
         const stored=file instanceof StoredTreeFile;
         const digest=stored?file.digest:old?.digest===digestBytes(file)?old.digest:await persist(blob,file);
         const size=stored?file.size:file.byteLength;
-        entries.set(name, {kind:"file",name,digest,size,...(mode && {executable:true})});
+        entries.set(name, {kind:"file",name,digest,size,...(gitlink?{gitlink}:mode?{executable:true}:{})});
       }
     }
     if (!entries.size && !top) return undefined;
@@ -162,11 +184,11 @@ async function apply(blob: ResourceTreeStore, base: string | undefined, root: Di
   return (await change(base, root, true))!;
 }
 
-export async function writeResourceTree(blob: ResourceTreeStore, files: ReadonlyMap<string, TreeContent>, modes?:ReadonlyMap<string,boolean>) {
-  return apply(blob, undefined, directoryPatch(files,modes));
+export async function writeResourceTree(blob: ResourceTreeStore, files: ReadonlyMap<string, TreeContent>, modes?:ReadonlyMap<string,boolean>,gitlinks?:ReadonlyMap<string,string>) {
+  return apply(blob, undefined, directoryPatch(files,modes,gitlinks));
 }
 
-export async function patchResourceTree(blob: ResourceTreeStore, baseDigest: string, changes: ReadonlyMap<string, TreeContent | null>, modes?:ReadonlyMap<string,boolean>) {
+export async function patchResourceTree(blob: ResourceTreeStore, baseDigest: string, changes: ReadonlyMap<string, TreeContent | null>, modes?:ReadonlyMap<string,boolean>,gitlinks?:ReadonlyMap<string,string>) {
   if (!validDigest.test(baseDigest)) return invalid();
-  return apply(blob, baseDigest, directoryPatch(changes,modes));
+  return apply(blob, baseDigest, directoryPatch(changes,modes,gitlinks));
 }

@@ -11,6 +11,7 @@
 - 实现：`backend/src/resource-tree.ts#directoryPatch`
 - 实现：`backend/src/resource-tree.ts#patchResourceTree`
 - 实现：`backend/src/resource-tree.ts#readResourceTree`
+- 实现：`backend/src/resource-tree.ts#gitlinkBytes`
 - 实现：`backend/src/resource-tree.ts#resourceTreeObjects`
 - 实现：`backend/src/authored-machine.ts#AuthoredMachineRuntime`
 - 实现：`backend/src/machine-local.ts#prepareLocalMachine`
@@ -68,7 +69,7 @@
 Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管理请求使用 JSON，写请求须带 `requestId`、`repoId`。GET `repositories` 查询可用性和公开授权元数据。POST `repositories` 创建隔离仓库，`tokens` 签发限时读令牌，明确指定 `write=true` 才允许写。POST `revoke` 按 `tokenId` 撤销。Git 客户端使用独立 Basic 密码令牌或 Bearer 令牌。
 
 - `export` 指定 `resourceId`、`revisionId`、`branch` 和 `expectedOid`，空分支指定 null。默认复用目标仓库中已验证的原始提交或父链，缺少父链时只导出所选修订的文件快照。只有管理员明确指定 `includeHistory: true` 才能发布尚未映射的祖先。未正式提交的父修订还须逐项列入 `approvedAncestors`，不能仅凭当前草稿指针判断其历史可见性。跨仓传递仅打包所选对象的可达祖先，按顺序复核父边，保留签名原文，不复制其他引用。原生修订按有序父列表生成确定性 Git 对象。新导出须核验预期引用和快进关系，同一请求重放先核对原有回执。
-- `import` 指定 `resourceId`、`branch` 和 `expectedOid`。按拓扑顺序读取可达提交，使用第一父提交计算文件增量，同时保留原始顺序的全部父边。每个提交有独立修订号，同一棵树可复用，原始对象、签名和标签由隔离仓库的 Git 包保留。先准备文件 CAS，再在同一事务校验分支、登记修订、映射、工作区和唯一草稿。草稿保留共享基线且不推进发布。重复导入同一仓库、资源和对象时复用工作区。请求重放先核对已提交结果，新请求须重新核对当前分支。历史中存在无法物化的特殊模式、符号链接或子模块时停止转换。Git 仓库内的 LFS 指针保持原样。详见[用户指南](../../docs/zh-CN/git-history.md)。
+- `import` 指定 `resourceId`、`branch` 和 `expectedOid`。按拓扑顺序读取可达提交，使用第一父提交计算文件增量，同时保留原始顺序的全部父边。每个提交有独立修订号，同一棵树可复用，原始对象、签名和标签由隔离仓库的 Git 包保留。先准备文件 CAS，再在同一事务校验分支、登记修订、映射、工作区和唯一草稿。草稿保留共享基线且不推进发布。重复导入同一仓库、资源和对象时复用工作区。请求重放先核对已提交结果，新请求须重新核对当前分支。历史中存在无法物化的特殊模式或符号链接时停止转换。LFS 指针保留原始字节，子模块以带提交号的 `gitlink` 叶保存，导出时重新生成 `160000` 引用。父树与分享包不展开外部数据。Machine 送审拒绝未展开的子模块。详见[用户指南](../../docs/zh-CN/git-history.md)。
 - `promote` 仅处理 `machine:<machineId>` 的已映射修订，管理员指定 `systemId`、`machineId`、`branch`、`expectedOid`、`revisionId`、`expectedHead`。远端追踪分支在导入和送审时均指定 `tracking=true`。比较完整目录索引，仅加载变更正文及运行清单，显式计算删项、内容与执行权限变化。重新生成的完整树摘要必须和导入修订一致，事务内复核映射、Git 引用与共享基线后登记待审代码申请。只在厂长通过 `machine.dev.decide` 批准后快进共享分支。外部入口审批和显式发布保持独立。
 - `connect` 使用 `url`、`account`、`login`、`ttlSeconds`、`write`、`autoFetchMinutes` 及按需的 `token`。支持 HTTPS 的 `public`、`token`、`manager` 和 SSH 的 `ssh-agent`。本机登录限制在登记它的控制面主机，按仓库路径匹配，SSH 必须已信任远端。令牌仅存在于保险箱，登录过期后需要重新授权。`disconnect` 取消对应连接。
 - 使用配对主机时，`repositories` 的 `hostBindings` 只列当前仓库在线且授权有效的选项。`connect` 额外指定 `hostBinding` 的 `resourceId`、`scope`、`expectedVersion` 和 `branch`。支持 `manager`、`ssh-agent` 和 `deploy-key`。主机策略、中心授权、仓库连接必须同时允许同一动作。拉取授权只允许单分支跟踪，推送授权只允许该分支的核对与受控快进，不能用来自动拉取。主机从本机策略构造 Git 参数，逐次核对目标摘要与授权版本。旧的 `git.read` 保持只读引用检查。
@@ -125,6 +126,7 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/git-gateway.test.ts#Git push preflight leaves no dispatch record and reconciles only provable descendants`
 - 验收：`backend/tests/host-git.test.ts#paired Git host transfers only the approved branch and reconciles a lost push reply after reconnect`
 - 验收：`backend/tests/host-git.test.ts#Deploy Key registration stays local and rotation or cross-repository reuse revokes the approval`
+- 验收：`backend/tests/git-gateway.test.ts#gitlinks and LFS pointers survive type changes, sparse edits and isolated Git history export`
 - 验收：`backend/tests/host-git.test.ts#paired Deploy Key fetch and push use owner targets and reconcile without transmitting private identity`
 
 - 验收：`backend/tests/machine-development.test.ts#resource trees reuse immutable files, preserve sparse paths and verify all referenced objects`

@@ -310,6 +310,7 @@ export class MachineGit {
    * are inherited, while missing leaves are explicit deletions in the proposal. */
   async stageRevision(root:string,branch:string,base:string|null,message:string) {
     const target=await resourceTreeIndex(this.blob,root);
+    if([...target.values()].some(file=>file.gitlink))machineFailure("GIT_RESOURCE_MODE_UNSUPPORTED","子模块引用必须通过独立授权读取，不能自动部署到 Machine");
     validateFileNames(target.keys());
     const baseline=base?await resourceTreeIndex(this.blob,await this.sourceTree(base)):new Map();
     const changed:string[]=[];

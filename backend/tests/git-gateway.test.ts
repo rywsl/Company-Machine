@@ -44,6 +44,68 @@ async function fixture(http?:GitHttp) {
   }};
 }
 
+const pointer=Buffer.from("version https://git-lfs.github.com/spec/v1\noid sha256:"+"a".repeat(64)+"\nsize 800000000\n");
+async function referencedProject(f:Awaited<ReturnType<typeof fixture>>) {
+  const {send,gateway,db,blob}=f;
+  const publish=async(id:string,make:(git:GitProjection)=>Promise<string>)=>{
+    await send("repositories",{repoId:id});
+    const repo=await loadRepository(db,id);
+    return GitProjection.with(blob,repo,async git=>{
+      const oid=await make(git);
+      await git.run(["update-ref","refs/heads/main",oid]);
+      await gateway.publish(repo,await git.snapshot("push"),"git.receive",randomUuid(),"administrator",async()=>{});
+      return oid;
+    });
+  };
+  const child=await publish("library",async git=>{
+    const base=await git.exportRevision(new Map([["a.txt",Buffer.from("private")]]),"initial",[],new Map());
+    return git.exportRevision(new Map([["a.txt",Buffer.from("private")],["b.txt",Buffer.from("second")]]),"second",[base],new Map());
+  });
+  const path="vendor/lib";
+  const expectedOid=await publish("orders",async git=>{
+    const files=new Map([["asset.bin",pointer],[".gitmodules",Buffer.from('[submodule "lib"]\n\tpath = vendor/lib\n\turl = https://unregistered.invalid/group/lib.git\n')]]);
+    const link=new Map([[path,child]]);
+    const first=await git.exportRevision(files,"external",[],new Map(),link);
+    files.set(path,Buffer.from("plain"));
+    const next=await git.exportRevision(files,"plain",[first],new Map());
+    files.delete(path);
+    return git.exportRevision(files,"restored",[next],new Map(),link);
+  });
+  const resourceId="project:parent";
+  const imported=await send("import",{expectedOid,resourceId});
+  expect(imported).toMatchObject({status:200,result:{oid:expectedOid}});
+  return {resourceId,path,child,expectedOid,workspaceId:imported.result.workspaceId,revisionId:imported.result.revisionId};
+}
+
+test("gitlinks and LFS pointers survive type changes, sparse edits and isolated Git history export",{timeout:180_000},async()=>{
+  if(!Bun.which("git"))return;
+  const f=await fixture(),{send,resources,db,blob,close}=f;
+  try {
+    const {resourceId,path,child,expectedOid,revisionId,workspaceId}=await referencedProject(f);
+    expect((await resources.index(revisionId))[path]).toMatchObject({gitlink:child});
+    const source=await resources.files(revisionId);
+    expect(source.has(path)).toBe(false);
+    expect(pointer.equals(source.get("asset.bin")!)).toBe(true);
+    const edited=(await resources.write({requestId:randomUuid(),workspaceId,expectedDraft:revisionId,changes:{"readme":"edited"},submit:false})).result;
+    expect((await resources.index(edited.revisionId))[path].gitlink).toBe(child);
+    await send("repositories",{repoId:"shared"});
+    const out=await send("export",{repoId:"shared",resourceId,expectedOid:null,revisionId:edited.revisionId,
+      includeHistory:true,approvedAncestors:[revisionId]});
+    expect(out).toMatchObject({status:200,result:{history:"complete",commits:4}});
+    const repo=await loadRepository(db,"shared");
+    const head=out.result.mapping.oid;
+    verifyGatewayBundle(await blob.get(repo.bundleRef!.slice(6)),repo.refs,[expectedOid,head]);
+    await GitProjection.with(blob,repo,async git=>{
+      expect((await git.ancestry(head)).at(-1)!.parents).toEqual([expectedOid]);
+      expect((await git.run(["ls-tree",head,path])).toString()).toBe("160000 commit "+child+"\t"+path+"\n");
+      expect(pointer.equals(await git.run(["show",head+":asset.bin"]))).toBe(true);
+      expect(await git.run(["cat-file","-e",child],{allowedFailure:true})).toBeUndefined();
+    });
+    const removed=await resources.write({requestId:randomUuid(),workspaceId,expectedDraft:edited.revisionId,changes:{[path]:null},submit:false});
+    expect((await resources.index(removed.result.revisionId))[path]).toBeUndefined();
+  } finally {await close();}
+});
+
 test("Git repository grants are independently scoped, revocable and separate from remote vault bindings",async()=>{
   const {send,db,vault,gateway,close}=await fixture();
   try {
