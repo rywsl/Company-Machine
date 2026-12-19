@@ -68,9 +68,13 @@ export function localCatalog(db:StateDatabase,system:string) {
   const queries=catalogQueries(false,hasTable(db,"runtime_revisions"),"");
   return catalog(queries.map(sql=>db.query<Row>(sql).all(system)));
 }
-export async function providerCatalog(db:AsyncStateDatabase,system:string,lock=true) {
+export async function providerCatalog(db:AsyncStateDatabase,system:string,lock=true,source:"provider"|"local"="provider") {
+  // A compatibility SQLite store has a different profile table and gains
+  // runtime_revisions only when its runtime repository has been initialized.
+  const provider=source==="provider";
+  const revisions=provider || !!await db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runtime_revisions'").get();
   const result:Row[][]=[];
-  for (const sql of catalogQueries(true,true,lock?lockSuffix(db):"")) result.push(await db.query<Row>(sql).all(system));
+  for (const sql of catalogQueries(provider,revisions,lock?lockSuffix(db):"")) result.push(await db.query<Row>(sql).all(system));
   return catalog(result);
 }
 

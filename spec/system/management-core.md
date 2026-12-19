@@ -11,6 +11,7 @@
 - 实现：`backend/src/management-command.ts#lockResources`
 - 实现：`backend/src/management-command.ts#writeTransaction`
 - 实现：`backend/src/management-resources.ts#ResourceManager`
+- 实现：`backend/src/production-releases.ts#providerCatalog`
 - 实现：`backend/src/management-plane.ts#ManagementPlane`
 - 实现：`backend/src/management-plane.ts#localAuthorityGuard`
 - 实现：`backend/src/production-lineage.ts#freezeRunHistory`
@@ -38,13 +39,15 @@
 
 同一请求和意图在一笔事务内登记。命令变更、回执及待执行动作共同提交。重试不因节点或会话变化而重新执行。按稳定次序协调受影响资源。管理代次采用随机实例标识和递增代次，维护冻结时将已发出尚未确认的操作标记为待核对。切换要求可信维护流程证明旧写端隔离及事务连续，旧进程必须重新加入。
 
-管理工作区保留初始共享版本和私有草稿头。提交前重新检查已登记的上游依赖及目标引用。竞争修订进入同一裁决案件，新增候选使旧领取失效。领取限时 60 秒，决议再次核验管理代次、基线和候选。资源目录不直接激活生产配置，正式生效仍须业务审批。
+管理工作区保留初始共享版本和私有草稿头。提交、领取与裁决前重新检查已登记的上游依赖及目标引用。对已登记的项目、工位及业务，系统按实际归属自动核对生产目录摘要，包括工位配置、有效资源授权、技能版本、匹配的 Harness 配置与活动运行修订。裁决基线只包含摘要，不包含凭据或账号。竞争修订进入同一裁决案件，新增候选使旧领取失效。领取限时 60 秒，决议再次核验管理代次、基线和候选。资源目录不直接激活生产配置，正式生效仍须业务审批。
 
 ## 6. 错误
 
 同键异参拒绝。动作超期后不能直接重领。只有外部证据可以结算待核对的动作。数据库回退后须重建管理代次。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/management-core.test.ts#both catalog readers detect changed grants and invalidate arbitration after a skill change`
 
 - 验收：`backend/tests/management-core.test.ts#management intent executes once for 1000 requests and rejects identity reuse or revoked access`
 - 验收：`backend/tests/management-core.test.ts#effect and command commit together and uncertain delivery cannot be blindly reclaimed`

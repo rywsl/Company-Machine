@@ -7,6 +7,7 @@ import { patchResourceTree, readResourceTree, resourceTreeIndex, writeResourceTr
 import type { AsyncStateDatabase as DB } from "./state-database";
 import type { BlobProvider } from "./providers";
 import { upsert } from "./sql";
+import { providerCatalog } from "./production-releases";
 
 const definitions = [
   `CREATE TABLE IF NOT EXISTS management_revisions (
@@ -37,7 +38,7 @@ type Write = Metadata & {workspaceId:string; expectedDraft:string|null; changes:
 type SavedWrite={revisionId:string;treeDigest:string;conflict:{id:string;inboxId:string|null}|null;status:string};
 type Arbitration = {mergeDraft?:string;decision:"retain"|"adopt"|"merge"|"revise"|"escalate"|"prioritize"; candidate?:string; expectedGeneration:number; token:string};
 type Options = {
-  businessCatalog?:boolean;
+  businessCatalog?:"local"|"provider";
   notify?:(inboxId:string)=>void;
   prioritize?:(resourceId:string,taskId:string,taskIds:string[],db:DB)=>Promise<void>;
 };
@@ -76,18 +77,18 @@ async function implicitReads(db:DB,keys:string[]) {
   }
   return [...derived];
 }
-async function version(db:DB,id:string,lock=false):Promise<Version> {
+async function version(db:DB,id:string,lock=false,source?:Options["businessCatalog"]):Promise<Version> {
   if(id.startsWith("catalog:")) {
     const system=id.slice(8);
     const suffix=lock?lockSuffix(db):"";
     const row=await db.query(`SELECT id,status,metadata FROM business_systems WHERE id=?${suffix}`).get(system);
     if(!row)return {resourceId:id,head:null,generation:0};
-    const active=await db.query(`SELECT id,kind,project_id,metadata FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY id${suffix}`).all(system);
+    const {resourcesDigest}=await providerCatalog(db,system,lock,source);
     const metadata=JSON.parse(row.metadata);
     // Include the collection, even when it is empty. Ignore transient worker status and progress.
     const head=fingerprint([row.status,metadata.graphReleaseId??null,metadata.graph??null,
       metadata.productionArchitecture??metadata.production_architecture??null,
-      Array.from(active,u=>[u.id,u.kind,u.project_id,JSON.parse(u.metadata)])]);
+      resourcesDigest]);
     return {resourceId:id,head,generation:1};
   }
   const row=await db.query("SELECT head_id,generation FROM management_refs WHERE resource_id=?"+(lock?lockSuffix(db):"")).get(id);
@@ -118,13 +119,12 @@ async function assertSession(db:DB,id?:string,resources:string[]=[]) {
       session.project_id && session.project_id!==owner.project_id) rejectManagement("FOREMAN_SESSION_NOT_AVAILABLE");
   }
 }
-async function readVersions(db:DB,ids:string[]) {
-  const reads:Version[]=[];
-  for(const id of [...new Set(ids)].sort()) reads.push(await version(db,id,true));
-  return reads;
-}
-
 export class ResourceManager {
+  private async readVersions(db:DB,ids:string[]) {
+    const reads:Version[]=[];
+    for(const id of [...new Set(ids)].sort()) reads.push(await version(db,id,true,this.options.businessCatalog));
+    return reads;
+  }
   private opening?:Promise<void>;
   constructor(readonly ledger:CommandLedger, readonly blob:BlobProvider, readonly options:Options={}) {}
   get db(){return this.ledger.db;}
@@ -148,7 +148,7 @@ export class ResourceManager {
       const baseline=await version(db,target,true);
       // Previously declared edges always participate in the next edit, even if a client omits them.
       const previous:Version[]=baseline.head?JSON.parse((await revision(db,baseline.head,target)).inputs):[];
-      const reads=await readVersions(db,[...derived,...dependencies,...previous.map(r=>r.resourceId)].filter(id=>id!==target));
+      const reads=await this.readVersions(db,[...derived,...dependencies,...previous.map(r=>r.resourceId)].filter(id=>id!==target));
       const id=randomUuid();
       await db.query("INSERT INTO management_workspaces(id,resource_id,base_id,base_generation,reads_json,session_id,draft_id,created_at) VALUES (?,?,?,?,?,?,NULL,?)")
         .run(id,target,baseline.head,baseline.generation,canonicalJson(reads),input.sessionId??null,now);
@@ -202,7 +202,7 @@ export class ResourceManager {
       for(const p of parents) await recordLineage(db,p,id,"parent");
       for(const r of reads) if(r.head) await recordLineage(db,r.head,id,"uses");
       const actual=await version(db,target,true);
-      const observed=await readVersions(db,reads.map(r=>r.resourceId));
+      const observed=await this.readVersions(db,reads.map(r=>r.resourceId));
       const changed=actual.head!==ws.base_id||actual.generation!==Number(ws.base_generation)||canonicalJson(observed)!==canonicalJson(reads);
       const evidence={readSet:reads,writeSet:[{resourceId:target,expectedHead:ws.base_id,generation:ws.base_generation}],observed,actual};
       let conflict:{id:string;inboxId:string|null}|null=null;
@@ -226,7 +226,7 @@ export class ResourceManager {
     const session=prior?.session_id??await insertArbitrationSession(db,id,new Date(now).toISOString());
     const versions:Version[]=prior?JSON.parse(prior.baseline):[];
     const deps=[...new Set([...versions,...baseline].map(v=>v.resourceId))].filter(key=>key!==target);
-    const snapshot=target.startsWith("execution:")?[]:[await version(db,target,true),...await readVersions(db,deps)];
+    const snapshot=target.startsWith("execution:")?[]:[await version(db,target,true),...await this.readVersions(db,deps)];
     const next=canonicalJson([...candidates,...added]);
     // Coalesce bursts into the queued review. A claimed or completed turn may have
     // already inspected an earlier generation, so schedule its successor in the same session.
@@ -282,7 +282,7 @@ export class ResourceManager {
         if (item.owner_token?.startsWith(epoch+"/") && Number(item.expires_at)>now) rejectManagement("MANAGEMENT_ALREADY_CLAIMED");
         const token=epoch+"/"+randomUuid();
         const reads:Version[]=JSON.parse(item.baseline);
-        const actual=reads.length?[await version(db,item.resource_id,true),...await readVersions(db,reads.slice(1).map(r=>r.resourceId))]:[];
+        const actual=reads.length?[await version(db,item.resource_id,true),...await this.readVersions(db,reads.slice(1).map(r=>r.resourceId))]:[];
         const generation=Number(item.generation)+Number(canonicalJson(actual)!==item.baseline);
         await db.query("UPDATE management_conflicts SET owner_token=?,expires_at=?,generation=?,baseline=?,updated_at=? WHERE id=?")
           .run(token,now+60_000,generation,canonicalJson(actual),now,id);
@@ -345,7 +345,7 @@ export class ResourceManager {
         else if (action!=="escalate") rejectManagement("MANAGEMENT_DECISION_INVALID");
       } else {
         const actual=await version(db,resourceId,true);
-        const reads=await readVersions(db,baseline.slice(1).map(r=>r.resourceId));
+        const reads=await this.readVersions(db,baseline.slice(1).map(r=>r.resourceId));
         if(canonicalJson([actual,...reads])!==item.baseline) rejectManagement("MANAGEMENT_CONFLICT_MOVED");
         if(action==="prioritize") rejectManagement("MANAGEMENT_DECISION_INVALID");
         head=actual.head;

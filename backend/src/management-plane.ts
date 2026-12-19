@@ -114,7 +114,7 @@ export class ManagementPlane {
       if(this.mode==="ha" && (db.dialect==="sqlite"||blob.kind==="local"||secret.kind==="local"))
         rejectManagement("MANAGEMENT_HA_PROVIDERS_REQUIRED");
       const ledger=this.options.ledger?.()??new CommandLedger(db);
-      const resources=new ResourceManager(ledger,blob,{businessCatalog:true,notify,prioritize:(...args)=>plane.prioritize(...args)});
+      const resources=new ResourceManager(ledger,blob,{businessCatalog:this.options.ledger?"provider":"local",notify,prioritize:(...args)=>plane.prioritize(...args)});
       const plane:ExecutionPlane=new ExecutionPlane({db,blob,root,mode:this.mode,hostId:env.MAO_EXECUTION_HOST_ID,
         recordReceipt:recordExecutionHistory,recordProgress:recordExecutionHistory,authorityEpoch:tx=>ledger.authority(tx),
         onConflict:async(target,ids,tx)=>{

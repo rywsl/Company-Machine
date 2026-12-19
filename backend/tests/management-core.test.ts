@@ -336,7 +336,7 @@ test("registered project ownership captures catalog changes without relying on c
   const store=new AsyncBusinessStore(db);
   const system=await store.createBusinessSystem({name:"line"});
   const project=await store.createProject({name:"design",businessSystemId:system.id});
-  const scoped=new ResourceManager(r.ledger,r.blob,{businessCatalog:true});
+  const scoped=new ResourceManager(r.ledger,r.blob,{businessCatalog:"provider"});
   const {result:ws}=await scoped.checkout({requestId:"scope",resourceId:"project:"+project.id});
   expect(ws.reads.some(v=>v.resourceId==="catalog:"+system.id)).toBe(true);
   await store.createBusinessUnit({id:"new-unit",businessSystemId:system.id,projectId:project.id,
@@ -345,6 +345,35 @@ test("registered project ownership captures catalog changes without relying on c
   expect(write.result.status).toBe("conflict");
   expect(await scoped.resources()).toHaveLength(0);
 }));
+
+test("both catalog readers detect changed grants and invalidate arbitration after a skill change",async()=>{
+  for(const mode of ["sync","async"]){
+    const root=mkdtempSync(join(tmpdir(),"mao-catalog-"));
+    const app=mode==="sync"?createApp({dbPath:":memory:",legacyPath:":memory:",storageRoot:root,dispatchWork:false}):
+      createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"},dispatchers:{}});
+    try{
+      const store=await app.store;
+      const {resources,db}=await app.management.start();
+      const system=await store.createBusinessSystem({name:"scope"});
+      const project=store instanceof SqliteStore?store.createIntake({name:"job",business_system_id:system.id}):
+        await store.createProject({name:"job",businessSystemId:system.id});
+      await store.createBusinessUnit({id:"operator-a",name:"one",businessSystemId:system.id,projectId:project.id,
+        kind:"operator",status:"ready",metadata:{}});
+      const resourceId="project:"+project.id;
+      const {result:ws}=await resources.checkout({resourceId,requestId:"checkout"});
+      await db.exec("INSERT INTO business_resource_grants(unit_id,binding_name,kind,resource_id,updated_at) VALUES('operator-a','editor','secret','private-alias','1')");
+      const {result}=await resources.write({requestId:"submit",workspaceId:ws.workspaceId,expectedDraft:null,changes:{"a.ts":"one"},submit:true});
+      expect(result.status).toBe("conflict");
+      const id=result.conflict!.id;
+      const {result:claim}=await resources.claim(id,"claim");
+      expect(JSON.stringify(claim.baseline)).not.toContain("private-alias");
+      await db.exec("INSERT INTO operator_skill_heads(unit_id,skill_key,version_id,generation) VALUES('operator-a','editor','new',1)");
+      await expect(resources.decide(id,{requestId:"review",decision:"adopt",candidate:result.revisionId,
+        expectedGeneration:claim.generation,token:claim.token})).rejects.toMatchObject({code:"MANAGEMENT_CONFLICT_MOVED"});
+      expect(await resources.resources()).toHaveLength(0);
+    }finally{await app.shutdown();rmSync(root,{recursive:true,force:true,maxRetries:4});}
+  }
+});
 
 test("a retried delete returns its prior receipt and a merge needs a separately authored draft",()=>withResources(async r=>{
   const open=async(requestId:string)=>(await r.checkout({requestId,resourceId:"project:deletes"})).result.workspaceId;

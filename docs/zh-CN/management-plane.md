@@ -21,7 +21,7 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 向 `POST /api/v1/revisions` 发送工作区编号 workspaceId、expectedDraft、路径到文本或 null 的 changes 和 submit。
 初始草稿头为 null，连续编辑使用上一次草稿编号。请勿提交密钥、账号档案或凭据文件。
 提交后查看 `GET /api/v1/conflicts`。只有一个有效领取者可以结案，期间新增候选需要重新核对。
-管理目录的提交只推进目录自身的引用，业务上线仍需通过生产审批。
+即使修改的文件不同，相关工位的账号授权、技能版本或运行配置变化也可能使原草稿需要重新核对。管理目录的提交只推进目录自身的引用，业务上线仍需通过生产审批。
 
 ## 开启多主机
 
