@@ -1,6 +1,6 @@
 import { compatible, ownerMatches, record, staleMs, type Binding, type Host } from "./execution-model";
 import { digestBytes, randomUuid } from "./legacy/foundation";
-import { dbNow, lockSuffix, rejectManagement, type EffectClaim } from "./management-command";
+import { dbNow, fingerprint, lockSuffix, rejectManagement, type EffectClaim } from "./management-command";
 import type { AsyncStateDatabase as DB } from "./state-database";
 import type { Connection } from "./git-connections";
 import { deliverGitPush } from "./git-delivery";
@@ -16,9 +16,9 @@ function bound(host:Host|undefined,grant:Binding,now:number) {
     ||grant.action!=="git.fetch"&&grant.action!=="git.push")return;
   const git=host.capability.ownerResources?.find(r=>r.resourceId===grant.resourceId&&r.ownerVersion===grant.ownerVersion
     &&r.scope===grant.scope&&r.action===grant.action)?.git;
-  if(!git)return;
+  if(!git||(git.login==="deploy-key")!==!!git.deploy)return;
   const binding:GitBinding={hostId:host.hostId,resourceId:grant.resourceId,scope:grant.scope,expectedVersion:grant.version,
-    ownerVersion:grant.ownerVersion,branch:git.branch,action:grant.action};
+    ownerVersion:grant.ownerVersion,branch:git.branch,action:grant.action,...(git.deploy&&{deploy:git.deploy})};
   return {binding,repoId:git.repoId,login:git.login,name:host.name};
 }
 
@@ -31,7 +31,7 @@ export async function gitHostChoices(gateway:GitGateway) {
   for(const grant of await ledger.bindings()) {
     const entry=bound(hosts.get(grant.hostId),grant,now);
     if(!entry)continue;
-    const {expectedVersion,ownerVersion,...rest}=entry.binding;
+    const {expectedVersion,ownerVersion,deploy,...rest}=entry.binding;
     const items=choices.get(entry.repoId)??[];
     items.push({...rest,name:entry.name,version:expectedVersion,login:entry.login});
     choices.set(entry.repoId,items);
@@ -63,7 +63,7 @@ export async function verifyGitBinding(gateway:GitGateway,db:DB,id:string,remote
   const current=JSON.parse(hostRow.body);
   const entry=bound(current.host,JSON.parse(grantRow.body),await dbNow(db));
   if(!entry||current.epoch!==epoch||entry.login!==remote.login||entry.repoId!==id||
-    Object.entries(entry.binding).some(([key,value])=>b[key as keyof GitBinding]!==value))return denied();
+    fingerprint(entry.binding)!==fingerprint(b))return denied();
 }
 
 export async function transferGit(gateway:GitGateway,git:GitProjection,repo:Repository,remote:Connection,
@@ -74,7 +74,7 @@ export async function transferGit(gateway:GitGateway,git:GitProjection,repo:Repo
   const {resourceId,scope,expectedVersion,action}=b;
   const ref=branchName(b.branch);
   if(data.branch!==undefined&&branchName(data.branch)!==ref)return denied();
-  const target=gitTarget(repo.id,action,remote.login,remote.account,remote.url,ref);
+  const target=b.deploy?.target??gitTarget(repo.id,action,remote.login,remote.account,remote.url,ref);
   const invoke=(gitStep:"observe"|"fetch"|"download"|"stage"|"push",payload:Record<string,unknown>={},effect?:EffectClaim)=>
     plane.invoke({service:{service:"git",gitAction:action,gitStep,repoId:repo.id,connectionId:remote.id,...(effect&&{effect})},
       resourceId,scope,expectedVersion,requestId:effect?.effectId??randomUuid(),payload:{operation:"git."+gitStep,target,...payload}});

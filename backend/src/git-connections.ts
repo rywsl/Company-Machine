@@ -11,7 +11,7 @@ import type { SecretProvider } from "./providers";
 import type { AsyncStateDatabase as DB } from "./state-database";
 
 export type Connection={
-  id:string;url:string;account:string;login:"public"|"token"|"manager"|"ssh-agent"|"github-app"|"gitlab-oauth";write:boolean;expiresAt:number;
+  id:string;url:string;account:string;login:"public"|"token"|"manager"|"ssh-agent"|"deploy-key"|"github-app"|"gitlab-oauth";write:boolean;expiresAt:number;
   auth?:Authorization;
   hostBinding?:GitBinding;
   secretRef?:string;host?:string;autoFetchMinutes:number;nextAt:number;
@@ -23,9 +23,10 @@ export function parseRemote(raw:unknown,login:Connection["login"],account:string
   if(typeof raw!=="string" || raw.length>1000 || !/^(?:https|ssh):\/\/[a-zA-Z0-9_.:@-]+\/[a-zA-Z0-9_./-]+$/.test(raw)
     || raw.includes("..") || raw.includes("/./"))rejectManagement("GIT_REMOTE_INVALID");
   const url=new URL(raw);
+  const ssh=login==="ssh-agent"||login==="deploy-key";
   if(!url.hostname || url.password || url.search || url.hash || url.pathname==="/" || url.pathname.includes("//")
-    || login==="ssh-agent" && (url.protocol!=="ssh:" || url.username!==account)
-    || login!=="ssh-agent" && (url.protocol!=="https:" || url.username)) rejectManagement("GIT_REMOTE_INVALID");
+    || ssh && (url.protocol!=="ssh:" || url.username!==account)
+    || !ssh && (url.protocol!=="https:" || url.username)) rejectManagement("GIT_REMOTE_INVALID");
   return url.href.replace(/\/$/,"");
 }
 
@@ -65,6 +66,7 @@ export class GitConnections {
     await verifyGitBinding(this.gateway,db,repo.id,expected);
     if(locked)repo=await loadRepository(db,repo.id,true);
     if(!repo.remote || repo.remote.id!==expected.id || repo.remote.expiresAt<=await dbNow(db)
+      || expected.login==="deploy-key"&&!expected.hostBinding?.deploy
       || repo.remote.host && repo.remote.host!==this.host || write && !repo.remote.write) forbidden();
     return repo;
   }
@@ -89,11 +91,14 @@ export class GitConnections {
     let loginFlow:{url:string;cookie:string}|undefined;
     if(!disconnect) {
       const login=data.login;
-      if(login!=="public" && login!=="token" && login!=="manager" && login!=="ssh-agent"
+      if(login!=="public" && login!=="token" && login!=="manager" && login!=="ssh-agent"&&login!=="deploy-key"
         && login!=="github-app" && login!=="gitlab-oauth")rejectManagement("GIT_LOGIN_INVALID");
-      const account=login==="public"?"public":data.account;
-      if(typeof account!=="string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.@+-]{0,127}$/.test(account))rejectManagement("GIT_LOGIN_INVALID");
-      const url=parseRemote(data.url,login,account);
+      const deploy=login==="deploy-key";
+      if(deploy&&(!data.hostBinding||Object.keys(data).some(k=>!["repoId","requestId","login","write","hostBinding","ttlSeconds","autoFetchMinutes"].includes(k))))
+        rejectManagement("GIT_HOST_GRANT_INVALID");
+      const account=deploy?"":login==="public"?"public":data.account;
+      if(typeof account!=="string" || !deploy&&!/^[a-zA-Z0-9][a-zA-Z0-9_.@+-]{0,127}$/.test(account))rejectManagement("GIT_LOGIN_INVALID");
+      const url=deploy?"":parseRemote(data.url,login,account);
       const autoFetchMinutes=Number(data.autoFetchMinutes??0);
       const ttl=Number(data.ttlSeconds??86400);
       if(!Number.isInteger(autoFetchMinutes)||autoFetchMinutes<0||autoFetchMinutes>10080

@@ -15,6 +15,9 @@ export class OwnerResources {
 
   private async entries(kind:Service,only?:string):Promise<Approval[]> {
     const results:Approval[]=[];
+    const owners=new Map<string,string>();
+    const keyByResource=new Map<string,string>();
+    const duplicates=new Set<string>();
     if(!this.handlers[kind]) return results;
     try {
       const root=realpathSync(this.root);
@@ -24,7 +27,7 @@ export class OwnerResources {
       const config:unknown=JSON.parse(readFileSync(file,"utf8"));
       requireExecution(record(config));
       for(const [resourceId,row] of Object.entries(config)) {
-        if(only&&only!==resourceId) continue;
+        if(only&&only!==resourceId&&kind!=="git") continue;
         try {
           requireExecution(record(row));
           const context={root,hostId:this.hostId,resourceId:executionId(resourceId),scope:executionId(row.scope)};
@@ -45,6 +48,15 @@ export class OwnerResources {
             if(action!=="git.read") {
               requireExecution(typeof approved.repoId==="string");
               git={repoId:approved.repoId,branch:approved.ref.slice("refs/heads/".length),login:approved.login};
+              if(approved.identity) {
+                loginVersion=approved.identity.version;
+                git.deploy=approved.identity.deploy;
+                // Multiple branches and actions may share a key for one repository only.
+                const repository=hash([approved.repoId,approved.url]);
+                if(owners.has(loginVersion)&&owners.get(loginVersion)!==repository)duplicates.add(loginVersion);
+                owners.set(loginVersion,repository);
+                keyByResource.set(resourceId,loginVersion);
+              }
             }
           }
           const ownerVersion="sha256:"+createHmac("sha256",this.key)
@@ -53,7 +65,7 @@ export class OwnerResources {
         } catch { /* One invalid rule cannot enable a sibling or expose its contents. */ }
       }
     } catch { /* Missing, unreadable and malformed files grant no access. */ }
-    return results;
+    return results.filter(entry=>(!only||entry.resourceId===only)&&!duplicates.has(keyByResource.get(entry.resourceId)??""));
   }
 
   async report():Promise<OwnerResource[]> {

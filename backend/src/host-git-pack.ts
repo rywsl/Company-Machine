@@ -2,6 +2,7 @@ import { lstat, mkdir, open, readFile, realpath, rename, rm, writeFile, readdir 
 import { join } from "node:path";
 import { digest, hash, positive, requireExecution } from "./execution-model";
 import { hostGitEnv } from "./git-connections";
+import { deployGitEnv,deployIdentity } from "./host-git-deploy";
 import { gitOid, GitProjection, type GitEnv } from "./git-projection";
 import { gitChunk, gitLimit, gitTarget } from "./host-git-protocol";
 import type { approvedGit } from "./host-git";
@@ -90,7 +91,13 @@ export async function hostTransfer(directory:string,binding:ReturnType<typeof ap
   return GitProjection.with(blob,{refs:{},bundleRef:null},async git=>{
     const run=async(args:string[])=>{
       await authorize();
-      const bytes=await network(git,args,hostGitEnv(login,account),signal);
+      let env:GitEnv;
+      if(login==="deploy-key"){
+        const key=deployIdentity(directory,repoId);
+        requireExecution(binding.identity?.version===key.version);
+        env=deployGitEnv(key.path);
+      } else env=hostGitEnv(login,account);
+      const bytes=await network(git,args,env,signal);
       signal.throwIfAborted();
       return bytes;
     };

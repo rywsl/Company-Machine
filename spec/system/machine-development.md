@@ -30,6 +30,8 @@
 - 实现：`backend/src/git-promotion.ts#promoteGitCandidate`
 - 实现：`backend/src/git-delivery.ts#deliverGitPush`
 - 实现：`backend/src/host-git.ts#approvedGit`
+- 实现：`backend/src/host-git-deploy.ts#deployIdentity`
+- 实现：`backend/src/owner-resources.ts#OwnerResources`
 - 实现：`backend/src/host-git-protocol.ts#liveGitConnection`
 - 实现：`backend/src/git-host-transfer.ts#transferGit`
 - 实现：`backend/src/git-host-transfer.ts#verifyGitBinding`
@@ -68,7 +70,8 @@ Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管
 - `import` 指定 `resourceId`、`branch` 和 `expectedOid`。按拓扑顺序读取可达提交，使用第一父提交计算文件增量，同时保留原始顺序的全部父边。每个提交有独立修订号，同一棵树可复用，原始对象、签名和标签由隔离仓库的 Git 包保留。先准备文件 CAS，再在同一事务校验分支、登记修订、映射、工作区和唯一草稿。草稿保留共享基线且不推进发布。重复导入同一仓库、资源和对象时复用工作区。请求重放先核对已提交结果，新请求须重新核对当前分支。历史中存在无法物化的特殊模式、符号链接或子模块时停止转换。Git 仓库内的 LFS 指针保持原样。详见[用户指南](../../docs/zh-CN/git-history.md)。
 - `promote` 仅处理 `machine:<machineId>` 的已映射修订，管理员指定 `systemId`、`machineId`、`branch`、`expectedOid`、`revisionId`、`expectedHead`。远端追踪分支在导入和送审时均指定 `tracking=true`。比较完整目录索引，仅加载变更正文及运行清单，显式计算删项、内容与执行权限变化。重新生成的完整树摘要必须和导入修订一致，事务内复核映射、Git 引用与共享基线后登记待审代码申请。只在厂长通过 `machine.dev.decide` 批准后快进共享分支。外部入口审批和显式发布保持独立。
 - `connect` 使用 `url`、`account`、`login`、`ttlSeconds`、`write`、`autoFetchMinutes` 及按需的 `token`。支持 HTTPS 的 `public`、`token`、`manager` 和 SSH 的 `ssh-agent`。本机登录限制在登记它的控制面主机，按仓库路径匹配，SSH 必须已信任远端。令牌仅存在于保险箱，登录过期后需要重新授权。`disconnect` 取消对应连接。
-- 使用配对主机时，`repositories` 的 `hostBindings` 只列当前仓库在线且授权有效的选项。`connect` 额外指定 `hostBinding` 的 `resourceId`、`scope`、`expectedVersion` 和 `branch`。仅支持 `manager` 和 `ssh-agent`。主机策略、中心授权、仓库连接必须同时允许同一动作。拉取授权只允许单分支跟踪，推送授权只允许该分支的核对与受控快进，不能用来自动拉取。主机从本机策略构造 Git 参数，逐次核对目标摘要与授权版本。旧的 `git.read` 保持只读引用检查。
+- 使用配对主机时，`repositories` 的 `hostBindings` 只列当前仓库在线且授权有效的选项。`connect` 额外指定 `hostBinding` 的 `resourceId`、`scope`、`expectedVersion` 和 `branch`。支持 `manager`、`ssh-agent` 和 `deploy-key`。主机策略、中心授权、仓库连接必须同时允许同一动作。拉取授权只允许单分支跟踪，推送授权只允许该分支的核对与受控快进，不能用来自动拉取。主机从本机策略构造 Git 参数，逐次核对目标摘要与授权版本。旧的 `git.read` 保持只读引用检查。
+- `deploy-key` 仅限已授权的配对主机。主机所有者在 `git.json` 中给出 SSH 远端和账号，在节点目录的 `git-keys/<repoId>.key` 登记专用私钥。管理端只接收授权选择信息和目标摘要，不接受路径、密钥、账号或地址。换钥改变授权版本，同一节点用相同私钥登记不同仓库时停用冲突的授权。SSH 使用严格主机身份校验，禁用 Agent 回退和转发。
 - 主机受托传输按 512 KiB 分块，整包限 128 MiB，按 SHA-256 校验，双方在独立临时仓库校验可达历史。推送前先暂存所选分支可达对象，最后一步单独关联生效中的 `git.push` 领取、仓库连接、目标与预期引用。主机重新查询远端并检查快进，网络调用前再次续验。登录取消、主机撤销、授权变更、目标不符或断线均禁止改用其他登录。推送回执丢失进入待核对状态，重连后通过原目标的查询结果核对。
 - `login=github-app` 仅接受 github.com HTTPS 仓库，`account` 为仓库所有者。提供 `clientId`、数字 `installationId`、数字 `repositoryId` 和 RSA PEM `privateKey`。通过 `authorize` 或首次访问换取单仓库安装令牌，核对完整仓库名、仓库编号及内容权限。只允许附加只读元数据权限。
 - `login=gitlab-oauth` 使用 GitLab 公共 OAuth 应用、账号用户名和 `clientId`。浏览器发起 `connect` 后保留 HttpOnly Cookie，打开响应的 `authorizeUrl`。回调地址固定为当前管理入口的 `/git/oauth/<repo>/callback`。回调在十分钟内匹配浏览器、一次性状态和 PKCE 后，核对账号及 `read_user` 和所需的仓库读取或写入范围。
@@ -120,6 +123,7 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 
 - 验收：`backend/tests/git-gateway.test.ts#Git push preflight leaves no dispatch record and reconciles only provable descendants`
 - 验收：`backend/tests/host-git.test.ts#paired Git host transfers only the approved branch and reconciles a lost push reply after reconnect`
+- 验收：`backend/tests/host-git.test.ts#Deploy Key registration stays local and rotation or cross-repository reuse revokes the approval`
 
 - 验收：`backend/tests/machine-development.test.ts#resource trees reuse immutable files, preserve sparse paths and verify all referenced objects`
 - 验收：`backend/tests/machine-development.test.ts#resource tree replacements require explicit leaf deletes and preserve executable mode across sparse edits`

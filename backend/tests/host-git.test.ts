@@ -1,6 +1,6 @@
 import { test,expect } from "bun:test";
-import { randomBytes } from "node:crypto";
-import { mkdtemp,rm } from "node:fs/promises";
+import { generateKeyPairSync,randomBytes } from "node:crypto";
+import { mkdir,mkdtemp,rm,writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { viewerWebSocket } from "../src/browser-socket";
@@ -18,6 +18,53 @@ import { LocalBlobProvider,LocalSecretProvider } from "../src/providers";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { UnavailableVaultStore } from "../src/vault";
+import { OwnerResources } from "../src/owner-resources";
+import { capacity,localCapacity } from "../src/execution-model";
+import { deployGitEnv } from "../src/host-git-deploy";
+
+const fixtureKey=()=>generateKeyPairSync("ed25519",{publicKeyEncoding:{type:"spki",format:"pem"},
+  privateKeyEncoding:{type:"pkcs8",format:"pem"}}).privateKey;
+
+test("Deploy Key registration stays local and rotation or cross-repository reuse revokes the approval",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao deploy owner-")),dir=join(root,"git-keys");
+  const hostId="fixture-host",scope="orders",repoId="reports";
+  const keyPath=join(dir,repoId+".key"),key=fixtureKey();
+  const rule={login:"deploy-key",enabled:true,hostId,scope,repoId,account:"fixture",url:"ssh://fixture@example.invalid/team/reports.git",action:"git.fetch",branch:"main"};
+  const owner=new OwnerResources(root,hostId,"fixture-secret",{git:executeHostGit});
+  const policy=async(more:Record<string,unknown>={})=>Bun.write(join(root,"git.json"),JSON.stringify({reader:rule,...more}));
+  try {
+    await policy();
+    expect(await owner.report()).toHaveLength(0);
+    await mkdir(dir,{mode:0o700});
+    await writeFile(keyPath,key,{mode:0o600});
+    await policy({writer:{...rule,action:"git.push"},invalid:{...rule,keyPath},bad:{...rule,url:"https://example.invalid/team/reports.git"}});
+    const entries=await owner.report();
+    expect(entries).toHaveLength(2);
+    const first=entries[0];
+    expect(first.git).toMatchObject({login:"deploy-key",branch:"main",repoId});
+    const report=capacity({...localCapacity(),ownerResources:entries});
+    expect(report.ownerResources).toEqual(entries);
+    for(const privateData of [root,key,"git-keys",rule.url,"example.invalid","PRIVATE KEY"])expect(JSON.stringify(entries)).not.toContain(privateData);
+    const claim={kind:"host" as const,service:"git" as const,gitAction:"git.fetch" as const,resourceId:"reader",grantVersion:1,ownerVersion:first.ownerVersion};
+    await owner.check(claim,scope);
+    const env=deployGitEnv(keyPath);
+    expect(env.GIT_SSH_COMMAND).toContain("IdentitiesOnly=yes");
+    expect(env.GIT_SSH_COMMAND).toContain("IdentityAgent=none");
+    expect(env.GIT_SSH_COMMAND).toContain("StrictHostKeyChecking=yes");
+    expect(env.SSH_AUTH_SOCK).toBeUndefined();
+    expect(JSON.stringify(env)).not.toContain(key);
+    await writeFile(join(dir,"other.key"),key,{mode:0o600});
+    await policy({other:{...rule,repoId:"other",url:"ssh://fixture@example.invalid/team/other.git"}});
+    expect(await owner.report()).toHaveLength(0);
+    await expect(owner.check(claim,scope)).rejects.toHaveProperty("code","HOST_OWNER_REQUIRED");
+    await policy();
+    await writeFile(keyPath,fixtureKey(),{mode:0o600});
+    expect((await owner.report())[0].ownerVersion).not.toBe(first.ownerVersion);
+    await expect(owner.check(claim,scope)).rejects.toHaveProperty("code","HOST_OWNER_REQUIRED");
+    await rm(keyPath);
+    expect(await owner.report()).toHaveLength(0);
+  } finally {await rm(root,{recursive:true,force:true,maxRetries:4});}
+});
 
 test("paired Git host transfers only the approved branch and reconciles a lost push reply after reconnect",{timeout:300_000},async()=>{
   const root=await mkdtemp(join(tmpdir(),"mao-host-git-")),folder=join(root,"worker"),bare=join(root,"bare");

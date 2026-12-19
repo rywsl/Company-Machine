@@ -44,7 +44,7 @@ function ids(input: unknown) {
 export type Gpu = { id: string; memoryMiB: number; backend: string };
 export type OwnerResource = {
   resourceId:string; scope:string; action:"git.read"|"git.fetch"|"git.push"|"browser.check"|"browser.operator"|"harness.chat"|"harness.operator"|"harness.login"; ownerVersion:string;
-  git?:{repoId:string;branch:string;login:"manager"|"ssh-agent"};
+  git?:{repoId:string;branch:string;login:"manager"|"ssh-agent"|"deploy-key";deploy?:import("./host-git-protocol").DeployTarget};
 };
 export type Capacity = {
   ownerResources?:OwnerResource[];
@@ -153,11 +153,16 @@ export function capacity(input: unknown): Capacity {
     const result:OwnerResource={resourceId:executionId(item.resourceId),scope:executionId(item.scope),action:item.action,ownerVersion:digest(item.ownerVersion)};
     const git=item.git;
     if(git!==undefined) {
-      requireExecution((item.action==="git.fetch"||item.action==="git.push")&&record(git)&&Object.keys(git).length===3
+      requireExecution((item.action==="git.fetch"||item.action==="git.push")&&record(git)&&Object.keys(git).length===(git.login==="deploy-key"?4:3)
         &&typeof git.repoId==="string"&&/^[a-z0-9][a-z0-9_-]{0,95}$/.test(git.repoId)
         &&typeof git.branch==="string"&&/^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,159}$/.test(git.branch)
-        &&(git.login==="manager"||git.login==="ssh-agent"));
+        &&(git.login==="manager"||git.login==="ssh-agent"||git.login==="deploy-key"));
       result.git={repoId:git.repoId,branch:git.branch,login:git.login};
+      if(git.login==="deploy-key"){
+        const deploy=git.deploy;
+        requireExecution(record(deploy)&&Object.keys(deploy).length===3);
+        result.git.deploy={target:digest(deploy.target),branchId:digest(deploy.branchId),accountId:digest(deploy.accountId)};
+      }
     }
     return result;
   });

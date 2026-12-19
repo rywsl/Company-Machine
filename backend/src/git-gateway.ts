@@ -40,7 +40,7 @@ const asPublic=(repo:Repository,hostBindings:unknown[])=>({
     write:repo.remote.write,autoFetchMinutes:repo.remote.autoFetchMinutes,expiresAt:repo.remote.expiresAt,
     authorization:repo.remote.auth?.status,accessExpiry:repo.remote.auth?.accessExpiry},
 });
-function publicBinding({ownerVersion,...binding}:NonNullable<Connection["hostBinding"]>) {return binding;}
+function publicBinding({ownerVersion,deploy,...binding}:NonNullable<Connection["hostBinding"]>) {return binding;}
 
 export async function loadRepository(db:DB,id:string,locked=false):Promise<Repository> {
   const row=await db.query("SELECT * FROM management_git_repositories WHERE repo_id=?"+(locked?lockSuffix(db):"")).get(repoName(id));

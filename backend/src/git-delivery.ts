@@ -1,6 +1,7 @@
 import {loadRepository,type Repository} from "./git-gateway";
 import type {Connection} from "./git-connections";
 import {branchName,gitOid} from "./git-projection";
+import {gitDestination} from "./host-git-protocol";
 import type {ResourceManager} from "./management-resources";
 import {type EffectClaim,fingerprint,lockResources,lockSuffix,rejectManagement,requiredId} from "./management-command";
 import type {AsyncStateDatabase as DB} from "./state-database";
@@ -14,10 +15,12 @@ export type PushTransport={
 type Delivery={repo_id:string;connection_id:string;branch:string;target_oid:string;effect_id:string;destination_id:string|null;account_hash:string|null};
 
 function destination(connection:Connection,branch:string) {
-  const url=new URL(connection.url);
-  const path=url.pathname.replace(/\.git$/i,"");
-  const target=fingerprint([url.hostname,url.port || null,url.hostname==="github.com"?path.toLowerCase():path,branch]);
-  return {target,account:fingerprint([target,connection.account])};
+  if(connection.login==="deploy-key") {
+    const b=connection.hostBinding;
+    if(!b?.deploy||branchName(b.branch)!==branch)rejectManagement("GIT_HOST_GRANT_INVALID");
+    return {target:b.deploy.branchId,account:b.deploy.accountId};
+  }
+  return gitDestination(connection.url,connection.account,branch);
 }
 
 async function delivery(db:DB,id:string,repoId:string,connection:Connection) {
