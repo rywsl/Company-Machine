@@ -114,7 +114,8 @@ test("a browser health request crosses the node channel without disclosing the l
     await writeFile(join(root,"worker","browser.json"),JSON.stringify({[resourceId]:{hostId,scope,accountId:"different-account",
       target:"https://example.test/approved",marker:{selector:"#owner",text:"Different owner"}}}));
     const deadline=performance.now()+20000;
-    while(performance.now()<deadline&&!(await plane.ledger.bindings())[0].revoked) await Bun.sleep(200);
+    while(performance.now()<deadline&&!(await plane.ledger.bindings())[0].revoked)
+      await new Promise(resolve=>setTimeout(resolve,200));
     const [revoked]=await plane.ledger.bindings();
     expect(revoked).toMatchObject({revoked:true,version:grant.version+1});
     expect((await check())?.ok).toBe(false);
