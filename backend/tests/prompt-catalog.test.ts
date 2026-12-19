@@ -70,8 +70,11 @@ describe("locale settings and prompt catalog", () => {
       const [instructions, example] = staged.trimEnd().split("\n");
       expect(instructions).toContain("$&/{{path}}");
       expect(instructions).toContain("containerPath");
-      expect(JSON.parse(example)).toEqual({ type: "mao.record", record_type: "artifact", kind: "report.html",
-        ref: "report.html", summary: expect.any(String), files: [{ staged: "report.html", path: "report.html" }] });
+      const { summary, ...record } = JSON.parse(example);
+      expect(typeof summary).toBe("string");
+      expect(summary.trim()).toContain("HTML");
+      expect(record).toEqual({ type: "mao.record", record_type: "artifact", kind: "report.html",
+        ref: "report.html", files: [{ staged: "report.html", path: "report.html" }] });
     }
   });
 
