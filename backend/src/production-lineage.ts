@@ -97,9 +97,15 @@ export function freezeRunHistory(dialect:Dialect,run:BusinessRun,edges:unknown,u
   for(const skill of publication?.resources.skills??[])writes.push(link(dialect,"skill:"+skill.revision,releaseRef,"available"));
   for(const grant of publication?.resources.grants??[])writes.push(link(dialect,"grant:"+grant.binding,releaseRef,"authorized"));
   const projects=new Set<string>();
+  const machineIds=new Set(machines.map(machine=>machine.id));
   for(const {unit,unitRunId,revisionId,contractDigest} of units) {
     const ref="unit-run:"+unitRunId;
-    writes.push(link(dialect,runRef,ref,"executes"),link(dialect,unit.kind+":"+unit.id,ref,"implementation"));
+    const definition=unit.kind+":"+unit.id;
+    writes.push(link(dialect,runRef,ref,"executes"),link(dialect,definition,ref,"implementation"));
+    // The frozen manifest names these definitions. Keep that direct dependency
+    // so tracing the run never needs to reverse direction at a descendant.
+    if(unit.kind!=="machine"||!machineIds.has(unit.id))
+      writes.push(link(dialect,definition,releaseRef,"uses"));
     if(revisionId)writes.push(link(dialect,"revision:"+revisionId,releaseRef,"runtime"),link(dialect,"revision:"+revisionId,ref,"runtime"));
     if(contractDigest)writes.push(link(dialect,"contract:"+contractDigest,ref,"contract"));
     if(unit.projectId)projects.add(unit.projectId);

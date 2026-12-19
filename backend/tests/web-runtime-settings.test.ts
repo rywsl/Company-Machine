@@ -306,6 +306,34 @@ if (chrome) {
     await page.waitForFunction(() => !document.querySelector(".sidebar")!.getAnimations().length);
   };
 
+  test("run details show the frozen release and verified multi-hop lineage in the existing drawer",{timeout:45_000},()=>withPage(async(page,url,app)=>{
+    const system=app.store.createBusinessSystem({name:"批次核对"});
+    app.store.createIntake({business_system_id:system.id,name:"班组日志"});
+    app.store.createBusinessUnit({id:"reader",businessSystemId:system.id,name:"Log reader",kind:"operator",metadata:{},status:"ready"});
+    const run=app.store.createBusinessRun(system.id)!;
+    const frozen=app.store.db.query<{release_id:string}>("SELECT release_id FROM management_releases WHERE run_id=?").get(run.id);
+    expect(frozen?.release_id).toStartWith("sha256:");
+    await page.setViewport({width:1440,height:900});
+    await page.goto(url,{waitUntil:"domcontentloaded"});
+    await page.waitForSelector(".workarea-row");
+    await page.click(".workarea-row");
+    const button=".business-runs-panel .panel-head button[aria-expanded]";
+    await page.waitForSelector(button);
+    if(await page.$eval(button,el=>el.getAttribute("aria-expanded")==="false"))await page.click(button);
+    await page.waitForSelector(".business-run-actions button");
+    await page.click(".business-run-actions button");
+    const drawer=".run-detail-drawer .resource-lineage";
+    await page.waitForSelector(drawer+" summary");
+    await page.click(drawer+" summary");
+    await page.waitForSelector(drawer+" li");
+    expect(await page.$eval(drawer+" .context-line strong",el=>el.textContent)).toBe(frozen!.release_id);
+    const links=await page.$$eval(drawer+" li code",elements=>elements.map(el=>el.getAttribute("title")));
+    expect(links).toContain("release:"+frozen!.release_id);
+    expect(links).toContain("run:"+run.id);
+    expect(links).toContain("business:"+system.id);
+    expect(links).toContain("operator:reader");
+  }));
+
   test("web switches through nine languages without rewriting user content or resetting the prompt language", { timeout: 60_000 }, () => withPage(async (page, url, app) => {
     // A real unit deliberately has the same name as a built-in label.
     app.store.createBusinessSystem({ name: "名称" });

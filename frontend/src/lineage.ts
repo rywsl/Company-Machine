@@ -23,6 +23,16 @@ export function lineageVersion(id: string, page: LineagePage) {
 type Labels<T extends readonly string[]> = { readonly [I in keyof T]: string };
 const terms: Record<string, Labels<typeof locales>> = {
   partial: ["仅显示部分关联记录", "Some links are omitted", "一部の関連記録のみ表示", "일부 연결 기록만 표시됨", "Certains liens sont masqués", "Nur ein Teil der Verknüpfungen ist sichtbar", "Solo se muestran algunos vínculos", "Apenas alguns vínculos são exibidos", "Показана часть связей"],
+  registry: ["Registry 快照", "Registry snapshot", "レジストリのスナップショット", "레지스트리 스냅샷", "Instantané du registre", "Registry-Snapshot", "Instantánea del registro", "Instantâneo do registro", "Снимок реестра"],
+  "registry-line": ["生产配方", "Production recipe", "生産レシピ", "생산 레시피", "Recette de production", "Produktionsrezept", "Receta de producción", "Receita de produção", "Производственная рецептура"],
+  "registry-commit": ["Registry 提交", "Registry commit", "レジストリのコミット", "레지스트리 커밋", "Commit du registre", "Registry-Commit", "Commit del registro", "Commit do registro", "Коммит реестра"],
+  "registry-execution": ["执行快照", "Execution snapshot", "実行スナップショット", "실행 스냅샷", "Instantané d’exécution", "Ausführungs-Snapshot", "Instantánea de ejecución", "Instantâneo de execução", "Снимок выполнения"],
+  "registry-validation": ["验证快照", "Validation snapshot", "検証スナップショット", "검증 스냅샷", "Instantané de validation", "Validierungs-Snapshot", "Instantánea de validación", "Instantâneo de validação", "Снимок проверки"],
+  recipe: ["使用配方", "Uses recipe", "使用レシピ", "적용 레시피", "Recette utilisée", "Verwendetes Rezept", "Receta utilizada", "Receita utilizada", "Используемая рецептура"],
+  active: ["生效版本", "Active version", "有効なバージョン", "활성 버전", "Version active", "Aktive Version", "Versión activa", "Versão ativa", "Активная версия"],
+  candidate: ["候选版本", "Candidate version", "候補バージョン", "후보 버전", "Version candidate", "Versionskandidat", "Versión candidata", "Versão candidata", "Версия-кандидат"],
+  resolves: ["解析来源", "Resolved from", "解決元", "확인된 출처", "Source résolue", "Aufgelöste Quelle", "Origen resuelto", "Origem resolvida", "Источник разрешения"],
+  "external-reference": ["外部引用", "External reference", "外部参照", "외부 참조", "Référence externe", "Externe Referenz", "Referencia externa", "Referência externa", "Внешняя ссылка"],
   task: ["任务", "Task", "タスク", "작업", "Tâche", "Aufgabe", "Tarea", "Tarefa", "Задача"],
   allocation: ["执行分配", "Allocation", "実行割り当て", "실행 할당", "Affectation", "Zuweisung", "Asignación", "Alocação", "Назначение"],
   checkpoint: ["检查点", "Checkpoint", "チェックポイント", "체크포인트", "Point de reprise", "Prüfpunkt", "Punto de control", "Ponto de controle", "Контрольная точка"],

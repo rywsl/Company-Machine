@@ -36,6 +36,9 @@ test("lineage drawers localize record types, preserve IDs and select only the in
     expect(lineageNode("cas://sha256:opaque",locale)).toBe("cas://sha256:opaque");
     expect(lineageRelation("unknown_relation",locale)).toBe(tr(locale,"血缘"));
     expect(lineageRelation("partial",locale)).not.toBe("partial");
+    for(const prefix of ["registry","registry-line","registry-commit"])expect(lineageNode(prefix+":Line:ABC@1",locale)).toEndWith(" Line:ABC@1");
+    for(const kind of ["registry-execution","registry-validation","recipe","resolves","external-reference","active","candidate"])
+      expect(lineageRelation(kind,locale)).not.toBe(tr(locale,"血缘"));
     expect(lineageRelation("fulfilled",locale)).toBe(statusLabel("completed",locale));
   }
   expect(lineageNode("host:desktop", "zh-CN")).toBe("主机 desktop");
