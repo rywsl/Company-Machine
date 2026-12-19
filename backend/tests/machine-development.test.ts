@@ -34,7 +34,7 @@ test("resource trees reuse immutable files, preserve sparse paths and verify all
       head: (key: string) => store.head(key),
     };
     const files = new Map<string,Uint8Array>();
-    for (let i = 0; i < 256; i++) files.set("src/" + (i >> 4) + "/" + i + ".txt", Buffer.alloc(16 * 1024, i));
+    for (let i = 0; i < 256; i++) files.set("src/" + (i >> 4) + "/" + i + ".txt", new Uint8Array(16 * 1024).fill(i));
     const first = await writeResourceTree(blob, files);
     const old = await resourceTreeIndex(blob, first);
     expect(old.size).toBe(256);
