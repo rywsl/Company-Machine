@@ -33,7 +33,8 @@ import { handleMachineWebApi, machineWebApiPath, managementActor } from "./machi
 import { existsSync, lstatSync } from "node:fs";
 import { readGovernedRegistry } from "./legacy/registry-config";
 import { join, resolve } from "node:path";
-import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, type AsyncHarnessProfile, type RuntimeControlEffects } from "./async-db";
+import { sqlWriterIdentity } from "./management-writer";
+import { AsyncBusinessStore, packageAcceptanceTrigger, type AsyncHarnessProfile, type RuntimeControlEffects } from "./async-db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
 import { BusinessRunParameterError, businessRunParameterContract, businessRunParameters } from "./business-run-parameters";
@@ -85,7 +86,7 @@ import { ObjectiveTaskDispatchStore } from "./objective-dispatch";
 import { ObjectiveRuleStore } from "./objective-rules";
 import { commitObjectivePlan } from "./objective-plan-store";
 import { OfflineObjectiveWorkers, offlineObjectiveWorkerProfile } from "./objective-worker";
-import { asyncTableColumns } from "./state-database";
+import { AsyncProviderStateDatabase, asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
 import { readOperatorEvidence, readRunWorkLogAsync, workLogBefore } from "./run-work-log";
 import { foremanActionContext } from "./foreman-action-context";
@@ -413,10 +414,16 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const harnessDirectory = options.archiveHarnessProfiles && options.archiveHarnessSecretRef
     ? { profiles: options.archiveHarnessProfiles, secretRef: options.archiveHarnessSecretRef }
     : undefined;
-  let authority:CommandLedger;
-  const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider, harnessDirectory }).then(async store => {
-    authority=new CommandLedger(store.db);
+  const db=AsyncProviderStateDatabase.from(storage.state);
+  const ha=env.MAO_DEPLOYMENT_MODE==="ha";
+  const authority=new CommandLedger(db,ha?sqlWriterIdentity:undefined);
+  const checkAuthority=async()=>{
     if (!(await authority.status()).writer) throw new FactoryError("MANAGEMENT_FENCED","管理写入已冻结，请先核对恢复点");
+  };
+  const storePromise = (async()=>{
+    if(ha) await checkAuthority();
+    const store=await AsyncBusinessStore.open(db,{graphShadowProvider,harnessDirectory});
+    await checkAuthority();
     store.fenceWrites(tx=>authority.authority(tx));
     const saved = await store.getPlatformRecord("platform_settings");
     setActivePlatformSettingsOverride(stripRemovedPlatformSettings(saved?.value));
@@ -427,7 +434,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
     runtimeClock = store.clock;
     return store;
-  });
+  })();
   const management = new ManagementPlane({releaseStore:async()=>storePromise,root:asyncRoot, blob:storage.blob,secret:storage.secret,env,
     database:async()=>{await legacyPromise;return authority.db;}, ledger:()=>authority,
     notify:id=>{void Promise.all([storePromise,dispatchersPromise]).then(([store,d])=>dispatch("foreman",id,store,d)).catch(()=>undefined);}
@@ -3470,6 +3477,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           }
           if (error instanceof Error && error.message === upstreamInputUnavailable.code) return response(upstreamInputUnavailable, 409);
           if (error instanceof Error && error.message === rawInputUnavailable.code) return response(rawInputUnavailable, 409);
+          if (error instanceof FactoryError && error.code.startsWith("PRODUCTION_RELEASE_")) return response({code:error.code,message:"已发布资源无法重建或授权已变更，请核对后重新发布"},409);
           if (error instanceof Error && error.message === "FACTORY_LINE_SCOPE_REQUIRED") return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据需要产线上各生产单元的完整权限" }, 403);
           if (error instanceof FactoryError && error.code === "REGISTRY_ROUTE_CHANGED") return response({ code: error.code, message: error.message }, 409);
           if (error instanceof Error && error.message === "BUSINESS_ACCEPTANCE_REQUIRED") return response({ code: "BUSINESS_ACCEPTANCE_REQUIRED", message: "业务系统需要在当前环境通过买方验收" }, 409);

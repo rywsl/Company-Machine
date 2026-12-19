@@ -803,7 +803,7 @@ async function runStorageCommand(args: string[]): Promise<number> {
 
 async function openBusinessWriter(storage: ReturnType<typeof createAsyncStorageProviders>) {
   const db = AsyncProviderStateDatabase.from(storage.state);
-  const ledger = new CommandLedger(db);
+  const ledger = new CommandLedger(db,process.env.MAO_DEPLOYMENT_MODE==="ha"?(await import("./management-writer")).sqlWriterIdentity:undefined);
   if (!(await ledger.status()).writer) rejectManagement("MANAGEMENT_FENCED");
   const store = await AsyncBusinessStore.open(db);
   store.fenceWrites(tx => ledger.authority(tx));

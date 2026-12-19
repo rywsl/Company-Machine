@@ -125,7 +125,8 @@ async function main() {
   const storage=createAsyncStorageProviders({root,env});
   try {
     const db=AsyncProviderStateDatabase.from(storage.state);
-    const ledger=new CommandLedger(db);
+    const guard=env.MAO_DEPLOYMENT_MODE==="ha"&&action==="activate"?(await import("../backend/src/management-writer")).sqlWriterIdentity:undefined;
+    const ledger=new CommandLedger(db,guard);
     const flags=[destination,...extra];
     if(action==="freeze"){
       const value=await freezeAuthority(ledger);

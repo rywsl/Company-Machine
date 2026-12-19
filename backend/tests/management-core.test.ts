@@ -12,6 +12,46 @@ function open(path=":memory:") {
 const cmd={scope:"project:1",operation:"submit",requestId:"request1",actor:"foreman",intentId:"order:10",input:{amount:7}};
 const spec={kind:"delivery",target:"order:10",payload:{revision:1}};
 
+test("HA writer replacement suspends both commands and pending effects until verified activation",async()=>{
+  const db=open();
+  let identity:string|undefined="first";
+  const probe=async()=>identity;
+  const owner=new CommandLedger(db,probe);
+  try {
+    const before=await owner.status();
+    expect(before.writer).toBe(true);
+    const first=await owner.run(cmd,async ctx=>({result:{id:await ctx.effect(spec)}}));
+    const inFlight=await owner.claimEffect(first.result.id,spec,async()=>{});
+    const second=new CommandLedger(db,probe);
+    expect((await second.status()).writer).toBe(true);
+    identity="changed";
+    let wrote=false;
+    await expect(owner.run({...cmd,requestId:"next",intentId:"other"},async()=>{
+      wrote=true; return {result:true};
+    })).rejects.toMatchObject({code:"MANAGEMENT_FENCED"});
+    expect(wrote).toBe(false);
+    await expect(second.finishEffect(inFlight,"confirmed","received")).rejects.toMatchObject({code:"MANAGEMENT_FENCED"});
+    for(let n=0;n<50 && (await owner.status()).phase!=="frozen";n++)await new Promise(r=>setTimeout(r,5));
+    expect(await owner.status()).toMatchObject({phase:"frozen",writer:false});
+    expect(await db.query("SELECT state FROM management_effects WHERE effect_id=?").get(first.result.id)).toEqual({state:"uncertain"});
+    const maintenance=new CommandLedger(db,probe);
+    const proof={oldWriterIsolated:true,continuityVerified:true};
+    await expect(maintenance.activateNewAuthority(before.epoch,{...proof,continuityVerified:false}))
+      .rejects.toMatchObject({code:"MANAGEMENT_RECOVERY_REQUIRED"});
+    identity=undefined;
+    await expect(maintenance.activateNewAuthority(before.epoch,proof)).rejects.toMatchObject({code:"MANAGEMENT_RECOVERY_REQUIRED"});
+    expect((await maintenance.status()).phase).toBe("frozen");
+    identity="changed";
+    const after=await maintenance.activateNewAuthority(before.epoch,proof);
+    expect(after).not.toBe(before.epoch);
+    const fresh=new CommandLedger(db,probe);
+    expect(await fresh.status()).toMatchObject({writer:true,epoch:after});
+    expect((await fresh.run(cmd,async()=>{throw Error("unexpected replay");})).replay).toBe(true);
+    expect((await owner.status()).writer).toBe(false);
+    await expect(fresh.finishEffect(inFlight,"confirmed","old")).rejects.toMatchObject({code:"MANAGEMENT_FENCED"});
+  } finally {await db.close();}
+});
+
 test("management intent executes once for 1000 requests and rejects identity reuse or revoked access", {timeout:30000}, async()=>{
   const db=open(), ledger=new CommandLedger(db);
   try {

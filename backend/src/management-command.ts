@@ -1,3 +1,4 @@
+import { matchesSqlWriter, registerSqlWriter, type SqlWriterProbe } from "./management-writer";
 import { ProviderError } from "./provider-errors";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, canonicalJson, digestBytes, randomUuid } from "./legacy/foundation";
@@ -83,7 +84,19 @@ const authorityQuery = "SELECT incarnation,generation,phase FROM management_auth
 export class CommandLedger {
   private opening?:Promise<void>;
   private expected?:string;
-  constructor(readonly db: DB) {}
+  private writerRejected=false;
+  constructor(readonly db: DB,private readonly probe?:SqlWriterProbe) {}
+
+  private async writerMatches(db:DB,current:string) {
+    if(!this.probe)return true;
+    if(this.writerRejected)return false;
+    if(await matchesSqlWriter(db,current,this.probe))return true;
+    this.writerRejected=true;
+    // Reject this transaction before any action. Persist the hold in a separate
+    // transaction after rollback, since the rejected write cannot commit a freeze.
+    void this.freeze(current).catch(()=>{ /* a read-only or disconnected writer stays ineligible */ });
+    return false;
+  }
 
   open() {
     return this.opening ??= this.init().catch(error=>{this.opening=undefined;throw error;});
@@ -92,9 +105,16 @@ export class CommandLedger {
   private async init() {
     const initialize=async(db:DB)=>{
       for (const sql of managementSchema) await db.exec(sql);
-      await db.query(insertIgnore(db.dialect ?? "sqlite","management_authority",
-        ["id","incarnation","generation","phase","changed_at"],["id"])).run(1,randomUuid(),1,"active",await dbNow(db));
-      this.expected=epoch((await db.query<Authority>(authorityQuery).get())!);
+      const bootstrap=async(tx:DB)=>{
+        const seed=randomUuid();
+        await tx.query(insertIgnore(tx.dialect ?? "sqlite","management_authority",
+          ["id","incarnation","generation","phase","changed_at"],["id"])).run(1,seed,1,"active",await dbNow(tx));
+        const row=(await tx.query<Authority>(authorityQuery).get())!;
+        this.expected=epoch(row);
+        if(this.probe && row.incarnation===seed)await registerSqlWriter(tx,this.expected,this.probe);
+      };
+      if(this.probe)await db.transaction(bootstrap);
+      else await bootstrap(db);
     };
     if(this.db.dialect!=="sqlite")return initialize(this.db);
     for(let attempt=0;;attempt++) {
@@ -119,14 +139,19 @@ export class CommandLedger {
     // Shared read locks allow independent resource writes while excluding a concurrent freeze.
     const suffix = tx.dialect==="postgres"?" FOR SHARE":tx.dialect==="mysql"?" LOCK IN SHARE MODE":"";
     const row=await tx.query<Authority>(authorityQuery+suffix).get();
-    if (!row || row.phase!=="active" || epoch(row)!==this.expected) rejectManagement("MANAGEMENT_FENCED");
+    if (!row || row.phase!=="active" || epoch(row)!==this.expected || !await this.writerMatches(tx,epoch(row))) rejectManagement("MANAGEMENT_FENCED");
     return epoch(row);
   }
 
   async status() {
     await this.open();
-    const row=(await this.db.query<Authority>(authorityQuery).get())!;
-    return {epoch:epoch(row),phase:row.phase,writer:row.phase==="active" && epoch(row)===this.expected};
+    const read=async(db:DB)=>{
+      const row=await db.query<Authority>(authorityQuery).get();
+      if(!row)rejectManagement("MANAGEMENT_FENCED");
+      return {epoch:epoch(row),phase:row.phase,writer:row.phase==="active" && epoch(row)===this.expected
+        && await this.writerMatches(db,epoch(row))};
+    };
+    return this.probe?this.db.transaction(read):read(this.db);
   }
 
   /** Maintenance only. Proof is supplied by the operator's trusted failover procedure, never by a worker. */
@@ -157,6 +182,7 @@ export class CommandLedger {
         OR (state='authorized' AND (authority_epoch<>? OR fence<>0))`).run(now,next);
       await db.query("UPDATE management_authority SET incarnation=?,generation=generation+1,phase='active',changed_at=? WHERE id=1")
         .run(id,now);
+      if(this.probe)await registerSqlWriter(db,next,this.probe);
       // Even the caller must reopen its writer before taking any new work.
       return next;
     });
