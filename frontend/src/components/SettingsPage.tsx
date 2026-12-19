@@ -133,6 +133,7 @@ export function SettingsPage({
   const dependencies = bootstrap.dependencies ?? { harnesses: [], podman: { state: "unknown", message: tr(locale, "尚未读取") } };
   const harnessStatuses = bootstrap.harnesses;
   const bootstrapPlatform = bootstrap.platform_settings;
+  const canManageLanguages = bootstrap.languagePreferences?.canManage ?? Boolean(bootstrapPlatform);
   const [lastPlatform, setLastPlatform] = useState<PlatformSettings>();
   const platform = lastPlatform && (lastPlatform.updatedAt ?? "") >= (bootstrapPlatform?.updatedAt ?? "")
     ? lastPlatform
@@ -451,7 +452,7 @@ export function SettingsPage({
               onChange={event => {
                 const next = event.target.value;
                 if (!isLocale(next)) return;
-                if (!bootstrapPlatform) {
+                if (!canManageLanguages) {
                   onLocaleChange(next);
                   setSaveMessages(current => ({ ...current, language: tr(next, "界面语言已保存") }));
                   return;
@@ -463,7 +464,7 @@ export function SettingsPage({
           </label>
           <label className="config-field">
             <span>{t(locale, "promptLanguage")}</span>
-            <select name="prompt_locale" value={platform?.promptLocale ?? "zh-CN"} disabled={!bootstrapPlatform || Boolean(savingSection)}
+            <select name="prompt_locale" value={platform?.promptLocale ?? bootstrap.languagePreferences?.promptLocale ?? "zh-CN"} disabled={!canManageLanguages || Boolean(savingSection)}
               onChange={(event) => void handleSavePlatform("language", { prompt_locale: event.target.value }, tr(locale, "提示词语言已保存"))}>
               {locales.map(id => <option key={id} lang={id} value={id}>{localeNames[id]}</option>)}
             </select>

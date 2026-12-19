@@ -4479,8 +4479,8 @@ export function App(): ReactElement {
   const [selectedFactoryNodeIds, setSelectedFactoryNodeIds] = useState<string[]>([]);
   const [layout, setLayout] = useState<LayoutState>(initialLayout.current);
   const [theme, setTheme] = useState<ThemeMode>(initialLayout.current.theme ?? "light");
-  const locale = isLocale(layout.uiLocale) ? layout.uiLocale
-    : isLocale(bootstrap?.platform_settings?.uiLocale) ? bootstrap.platform_settings.uiLocale : "zh-CN";
+  const factoryLocale = bootstrap?.languagePreferences?.uiLocale ?? bootstrap?.platform_settings?.uiLocale;
+  const locale = isLocale(layout.uiLocale) ? layout.uiLocale : isLocale(factoryLocale) ? factoryLocale : "zh-CN";
   const [sidebarOpen, setSidebarOpen] = useState(initialLayout.current.sidebarCollapsed === false);
   const [sidebarDocking, setSidebarDocking] = useState(false);
   const [sidebarDock, setSidebarDock] = useState<"left" | "right">(initialLayout.current.sidebarDock ?? "left");

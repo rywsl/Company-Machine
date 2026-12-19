@@ -460,6 +460,34 @@ test("public artifact projection redacts metadata secrets", async () => {
   } finally { app.stop(); }
 });
 
+test("scoped bootstrap exposes language defaults independently of platform editing on both stores", async () => {
+  const oldScopes = process.env.MAO_AUTH_SCOPES_JSON;
+  for (const asynchronous of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-language-defaults-"));
+    const app = asynchronous ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" } })
+      : createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+    try {
+      const store = await app.store;
+      const settings = { uiLocale: "pt-BR", promptLocale: "ko-KR" };
+      await store.setPlatformRecord("platform_settings", settings);
+      process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ viewer: { role: "viewer", projects: [] }, admin: { role: "admin" } });
+      for (const token of ["viewer", "admin"]) {
+        const headers = { authorization: "Bearer " + token };
+        const result = await app.fetch(new Request("http://localhost/api/web/bootstrap", { headers }));
+        expect(result.status).toBe(200);
+        const data = await result.json();
+        expect(data.languagePreferences).toEqual({ ...settings, canManage: token === "admin" });
+        if (!asynchronous && token === "viewer") expect(data.platform_settings).toBeUndefined();
+      }
+    } finally {
+      if (oldScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+      else process.env.MAO_AUTH_SCOPES_JSON = oldScopes;
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("asset content is lazy, scoped, scrubbed and bounded on both stores", async () => {
   const oldScopes = process.env.MAO_AUTH_SCOPES_JSON;
   for (const asynchronous of [false, true]) {
