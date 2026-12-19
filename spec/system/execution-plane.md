@@ -91,11 +91,15 @@
 
 26. 内置执行节点与独立执行节点共享 `MAO_NODE_CAPABILITIES` 文件解析和能力校验。未指定时按原有方式探测。设备 ID 重复等非法清单不启动节点。文件不能登记私有登录、远程服务、离线许可或文件快照授权。设置 GPU 容量不授予应用使用权，Machine 仍需有效的独占设备和服务预留授权。
 
+27. 节点只可在分配和准备阶段拒绝任务。准备阶段退回已采用的检查点时，事务内清除旧分配的采用标记并保留原封存内容。重新分配后旧令牌不能启动任务。
+
 ## 6. 错误
 
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/execution-plane.test.ts#rejecting a prepared takeover returns the same checkpoint and fences the old allocation`
 
 - 验收：`backend/tests/execution-plane.test.ts#embedded and standalone nodes validate capacity files without importing delegated owner logins`
 

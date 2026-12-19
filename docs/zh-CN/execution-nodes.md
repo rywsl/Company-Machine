@@ -116,6 +116,8 @@ export default function run({ input, resume }) {
 
 执行期间使用管理接口 `POST /api/v1/allocations/{taskId}/pause` 请求在下一个安全点暂停，`resume` 可继续已暂停的任务。两者都需要发送 JSON 对象。当前调用的等待上限为 210 秒，调用方工位在恢复时仍须有效。
 
+节点已领取检查点、但在启动下一段程序前退回任务时，原检查点自动恢复为已封存状态，后续分配可以重新领取。程序启动后不能用退回任务的方式重试。
+
 如果节点在执行中失联，先查看 `GET /api/v1/allocations?taskId=任务编号`。节点重新连接后，尚未确认的本机结果可能出现在 `provisionalReceipt` 中供核对。不得仅因连接断开就认定外部操作未发生。若 `hold` 为 true，先在原主机确认进程已经停止，向 `POST /api/v1/allocations/{taskId}/release` 提交 `{"outcome":"stopped","allocationId":"原分配编号","evidenceRef":"停止凭据的 CAS 引用"}`。释放预留后，任务仍待核对。
 
 确认原操作没有外部生效且具备已封存检查点后，管理员才可向 `POST /api/v1/allocations/{taskId}/reconcile` 提交以下字段。

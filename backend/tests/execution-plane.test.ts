@@ -734,6 +734,38 @@ test("an unacknowledged native result survives node restart as evidence without 
   } finally {await close();}
 });
 
+test("rejecting a prepared takeover returns the same checkpoint and fences the old allocation",async()=>{
+  const db=openDb(),clock=new FakeClock();
+  try {
+    const ledger=new ExecutionLedger({db,clock});
+    await ledger.start();
+    const checkpoint={format:"mao.machine/1" as const,mode:"pure" as const,entrypoint:"job.ts",sourceDigest:hash("first")};
+    const service=await ledger.bind({resourceId:"machine:worker",hostId:"local",scope:"project-1",kind:"service",
+      action:"machine.call",expiresAt:clock.now().getTime()+100000,checkpoint});
+    const spec:ExecutionSpec={...task("reject-takeover",{hostId:"local",bindings:[service.resourceId]}),machineId:"worker",
+      action:"machine.call",serviceGrantVersion:service.version,operation:{kind:"machine",entrypoint:"job.ts",checkpoint}};
+    await ledger.submit(spec);
+    const first=await enter(ledger,spec.taskId);
+    const sealed=(await ledger.sealMachine(first,1,hash({step:1,state:{}}))).checkpoint;
+    const prepare=async()=>{
+      await ledger.dispatch();
+      const owner=(await ledger.task(spec.taskId))!.authority!;
+      await ledger.transition(owner,"accept");
+      expect((await ledger.adopt(owner)).checkpoint).toMatchObject({id:sealed!.id,adoptedBy:owner.allocationId});
+      return owner;
+    };
+    const rejected=await prepare();
+    const returned=await ledger.transition(rejected,"reject");
+    expect(returned.state).toBe("queued");
+    expect(returned.checkpoint).toEqual(sealed);
+    const next=await prepare();
+    expect(next.fencingToken).toBeGreaterThan(rejected.fencingToken);
+    await expect(ledger.transition(rejected,"start")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+    expect((await ledger.transition(next,"start")).state).toBe("running");
+    await expect(ledger.transition(next,"reject")).rejects.toHaveProperty("code","EXECUTION_FENCED");
+  } finally {await db.close();}
+});
+
 test("machine checkpoints reject a changed runtime, authorization, release or immutable input",async()=>{
   const db=openDb(),clock=new FakeClock();
   const ledger=new ExecutionLedger({db,clock});

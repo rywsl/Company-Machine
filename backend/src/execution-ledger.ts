@@ -138,13 +138,16 @@ function assertMachineCheckpoint(task:Allocation,host:Host,grants:Binding[]) {
     &&cp.bindingDigest===hash(grantVersions(spec,grants))&&cp.stateDigest
     &&cp.digest===hash([spec,cp.completed,cp.stateDigest,cp.runtimeFingerprint,cp.bindingDigest]));
 }
-function invalidate(task:Allocation,reason:string) {
+function returnCheckpoint(task:Allocation) {
   // Ownership expires, not the immutable checkpoint. A successor must be able to
   // adopt it again if the previous worker died before sealing another step.
   if (task.checkpoint?.status==="adopted"&&task.checkpoint.adoptedBy===task.authority?.allocationId) {
     task.checkpoint.status="sealed";
     delete task.checkpoint.adoptedBy;
   }
+}
+function invalidate(task:Allocation,reason:string) {
+  returnCheckpoint(task);
   if (task.hold) return;
   const beforeRun=task.state==="allocated"||task.state==="preparing";
   if (task.state==="cancelling") task.state=task.reason==="cancel_after_start"?"result_unknown":"cancelled";
@@ -741,6 +744,7 @@ export class ExecutionLedger {
         task.state="preparing";
       } else if (event==="reject") {
         authorize(["allocated","preparing"].includes(state));
+        returnCheckpoint(task);
         task.state="queued";
       } else if (event==="start") {
         authorize(state==="preparing"||state==="running");
