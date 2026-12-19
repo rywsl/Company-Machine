@@ -9,7 +9,8 @@ import { capacity, executionId, executionProtocol, executionVersion, frameLimit,
   type Allocation, type Capacity, type ExecutionAuthority, type Owner } from "./execution-model";
 import { serviceCapability, type HostHandlers } from "./host-service";
 import { OwnerResources } from "./owner-resources";
-import { ExecutionCache } from "./execution-transfer";
+import { ChunkSlots,ExecutionCache } from "./execution-transfer";
+import { transferBackoff,TransferBudget } from "./execution-bandwidth";
 import { offlineCapability, OfflineJournal } from "./execution-offline";
 import { readSeal, sealStream, uploadSnapshot, type SnapshotFiles } from "./execution-upload";
 import { ExecutionWorker, resultLimit } from "./execution-worker";
@@ -50,12 +51,14 @@ export class ExecutionNode {
   private stopped=false;
   private readonly cap:Capacity;
   private readonly clock=new SystemClock();
+  private readonly shutdown=new AbortController();
   constructor(private options:NodeOptions) {
     this.endpoint=endpoint(options.address);
     this.root=resolve(options.root);
     this.identityFile=join(this.root,"identity.json");
     this.offline=new OfflineJournal(this.root);
-    this.cache=new ExecutionCache(join(this.root,"cache"),options.cacheBytes);
+    const budget=TransferBudget.configured(process.env.MAO_NODE_TRANSFER_MIB_PER_SECOND);
+    this.cache=new ExecutionCache(join(this.root,"cache"),options.cacheBytes,new ChunkSlots(budget));
     this.cap=capacity(options.capability??localCapacity());
     delete this.cap.ownerResources;
     if(!this.cap.capabilities.includes(offlineCapability)) this.cap.capabilities.push(offlineCapability);
@@ -125,6 +128,19 @@ export class ExecutionNode {
     requireExecution(/^[a-f0-9-]{36}$/.test(id));
     return join(this.root,"receipts",id+".json");
   }
+  private async put(path:string,bytes:Uint8Array,headers:Record<string,string>,signal:AbortSignal) {
+    const budget=this.cache.slots.budget;
+    const url=this.endpoint+path;
+    if(!budget||!bytes.length)return fetch(url,{method:"PUT",headers,signal,redirect:"error",body:bytes as BodyInit});
+    const attempt=new AbortController();
+    try {
+      return await fetch(url,{method:"PUT",headers,signal,redirect:"error",
+        body:budget.body(bytes,AbortSignal.any([signal,attempt.signal]))});
+    } finally {
+      // Never leave a cancelled, failed or early-rejected sender in the FIFO.
+      attempt.abort();
+    }
+  }
   private async prepareReceipt(authority:ExecutionAuthority,bytes:Uint8Array) {
     const file=this.receiptFile(authority.allocationId),temp=file+"."+randomUuid()+".part";
     await mkdir(join(this.root,"receipts"),{recursive:true,mode:0o700});
@@ -142,6 +158,7 @@ export class ExecutionNode {
     const root=join(this.root,"receipts");
     if (!existsSync(root)) return;
     for (const name of await readdir(root)) {
+      this.shutdown.signal.throwIfAborted();
       if (!/^[a-f0-9-]{36}\.json$/.test(name)) continue;
       const file=join(root,name);
       try {
@@ -149,9 +166,9 @@ export class ExecutionNode {
         requireExecution(pending.hostId===auth.owner.hostId&&this.receiptFile(pending.allocationId)===file);
         const bytes=Buffer.from(pending.body,"base64");
         requireExecution(bytes.length<=resultLimit&&digestBytes(bytes)===pending.digest);
-        const response=await fetch(this.endpoint+"receipt",{method:"PUT",body:bytes,redirect:"error",
-          headers:{...hostHeaders(auth),"x-mao-task":executionId(pending.taskId),"x-mao-allocation":pending.allocationId,
-            "x-mao-result":pending.digest},signal:AbortSignal.timeout(10_000)});
+        const response=await this.put("receipt",bytes,{...hostHeaders(auth),"x-mao-task":executionId(pending.taskId),
+          "x-mao-allocation":pending.allocationId,"x-mao-result":pending.digest},
+          AbortSignal.any([AbortSignal.timeout(10_000),this.shutdown.signal]));
         if (response.status===204) await rm(file,{force:true});
       } catch {
         // Preserve corruption or missing acknowledgement for explicit local inspection.
@@ -207,8 +224,8 @@ export class ExecutionNode {
       offline:async proof=>{await this.offline.save(proof);this.flushOffline();},
       detached:()=>[...this.detached].flatMap(worker=>worker.detached()),
       snapshot:(task,signal)=>uploadSnapshot(task,signal,async(step,bytes)=>{
-        const response=await fetch(this.endpoint+"uploads/"+step,{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
-          headers:{...hostHeaders(auth,task.authority),...(step==="seal"&&{accept:sealStream})}});
+        const response=await this.put("uploads/"+step,bytes,
+          {...hostHeaders(auth,task.authority),...(step==="seal"&&{accept:sealStream})},signal);
         if (response.status>=500||response.status===429) throw new Error("upload interrupted");
         requireExecution(response.ok,"TRANSFER_DENIED","上传授权失效或文件校验失败");
         if(step==="seal"&&response.status===202)return readSeal(response);
@@ -225,9 +242,11 @@ export class ExecutionNode {
         for(let retry=0;;retry++) {
           signal.throwIfAborted();
           try {
-            return await this.cache.obtain(id,async part=>{
+            return await this.cache.obtain(id,async(part,range)=>{
               const url=this.endpoint+"objects/"+id+(part===undefined?"":"/"+part);
-              const response=await fetch(url,{headers:hostHeaders(auth,authority),redirect:"error",signal});
+              const headers=hostHeaders(auth,authority);
+              if(range)headers.range=range;
+              const response=await fetch(url,{headers,redirect:"error",signal});
               if(response.status>=500||response.status===429) {
                 await response.body?.cancel().catch(()=>undefined);
                 throw new Error("download interrupted");
@@ -237,18 +256,16 @@ export class ExecutionNode {
           } catch(error) {
             // A corrupt or denied input must never be retried under the same grant.
             if(signal.aborted||error instanceof FactoryError||retry>=10) throw error;
-            await new Promise(resolve=>setTimeout(resolve,Math.min(1000,100*2**retry)));
+            await transferBackoff(retry,signal);
           }
         }
       },
       checkpoint:async(authority,bytes,signal)=>{
-        const response=await fetch(this.endpoint+"checkpoint",{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
-          headers:hostHeaders(auth,authority)});
+        const response=await this.put("checkpoint",bytes,hostHeaders(auth,authority),signal);
         requireExecution(response.ok,"MACHINE_CHECKPOINT_INVALID","检查点尚未封存");
       },
       output:async(authority,bytes,signal)=>{
-        const response=await fetch(this.endpoint+"result",{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
-          headers:hostHeaders(auth,authority)});
+        const response=await this.put("result",bytes,hostHeaders(auth,authority),signal);
         requireExecution(response.ok,"EXECUTION_RESULT_REJECTED","未确认执行回执");
       },
     },()=>this.cap);
@@ -335,6 +352,7 @@ export class ExecutionNode {
   }
   async close() {
     this.stopped=true;
+    this.shutdown.abort();
     this.socket?.close(1000,"shutdown");
     await Promise.allSettled([this.worker?.close(),...[...this.detached].map(worker=>worker.close())]);
     await this.done;

@@ -3,12 +3,14 @@ import { join } from "node:path";
 import type { BlobProvider } from "./providers";
 import { digestBytes, digestFile, randomUuid } from "./legacy/foundation";
 import { digest, requireExecution } from "./execution-model";
+import type { TransferBudget } from "./execution-bandwidth";
 
 export const executionChunkSize=8*1024*1024;
 export type TransferPlan={digest:string;size:number;chunks:string[]};
 
 /** Share the four transfer slots across every active input and snapshot on one node. */
 export class ChunkSlots {
+  constructor(readonly budget?:TransferBudget) {}
   private free=4;
   private readonly waiting=new Set<()=>void>();
   async run<T>(signal:AbortSignal|undefined,work:()=>Promise<T>):Promise<T> {
@@ -57,6 +59,9 @@ async function block(file:string,index:number,size:number) {
 /** The authorization check belongs to the request, never to this shared byte cache. */
 export class ExecutionObjects {
   private plans=new Map<string,Promise<{file:string;plan:TransferPlan}>>();
+  // A paced download may request many slices of a block. Reuse only verified
+  // bytes, bounded to four blocks across all active range requests.
+  private readonly partial=new Map<string,Uint8Array<ArrayBuffer>>();
   constructor(private blob:BlobProvider,private root:string) {}
   private async build(id:string) {
     const meta=await this.blob.head(id);
@@ -80,14 +85,23 @@ export class ExecutionObjects {
     }
     const {file,plan}=await this.plans.get(id)!;
     if (index===undefined) return Response.json(plan,{headers:{"cache-control":"no-store"}});
-    const bytes=await block(file,index,plan.size);
-    requireExecution(digestBytes(bytes)===plan.chunks[index],"TRANSFER_CORRUPT","输入分块校验失败");
+    const key=plan.chunks[index];
+    let bytes=range&&this.partial.get(key);
+    if(!bytes){
+      bytes=await block(file,index,plan.size);
+      requireExecution(digestBytes(bytes)===key,"TRANSFER_CORRUPT","输入分块校验失败");
+    }
     const headers:Record<string,string>={"content-type":"application/octet-stream","cache-control":"no-store",
       "x-mao-chunk-sha256":plan.chunks[index],"accept-ranges":"bytes"};
     if (!range) return new Response(bytes,{headers});
     const match=/^bytes=(\d+)-(\d*)$/.exec(range);
     const start=Number(match?.[1]),end=match?.[2]?Number(match[2]):bytes.length-1;
     if (!match||start>end||end>=bytes.length) return new Response(null,{status:416,headers:{"content-range":"bytes */"+bytes.length}});
+    if(end+1===bytes.length)this.partial.delete(key);
+    else if(!this.partial.has(key)) {
+      if(this.partial.size>=4)this.partial.delete(this.partial.keys().next().value!);
+      this.partial.set(key,bytes);
+    }
     headers["content-range"]="bytes "+start+"-"+end+"/"+bytes.length;
     return new Response(bytes.slice(start,end+1),{headers,status:206});
   }
@@ -104,14 +118,14 @@ async function follow(work:Promise<string>,signal?:AbortSignal) {
   finally {signal.removeEventListener("abort",stop);}
 }
 
+type RequestBlock=(part?:number,range?:string)=>Promise<Response>;
 /** Verified blocks survive transport failure. The last rename publishes only the complete object. */
 export class ExecutionCache {
-  readonly slots=new ChunkSlots();
   private pending=new Map<string,Promise<string>>();
   private recent=new Set<string>();
   private readonly pins=new Map<string,number>();
   private eviction=Promise.resolve();
-  constructor(readonly root:string,private readonly maxBytes=20*1024**3) {
+  constructor(readonly root:string,private readonly maxBytes=20*1024**3,readonly slots=new ChunkSlots()) {
     requireExecution(Number.isSafeInteger(maxBytes)&&maxBytes>=0);
   }
   retain(inputs:string[]) {
@@ -150,7 +164,7 @@ export class ExecutionCache {
     }
   }
   cached() { return [...this.recent]; }
-  async obtain(id:string,request:(part?:number)=>Promise<Response>,signal?:AbortSignal) {
+  async obtain(id:string,request:RequestBlock,signal?:AbortSignal) {
     digest(id);
     const authorize=async()=>{
       signal?.throwIfAborted();
@@ -181,7 +195,7 @@ export class ExecutionCache {
       if (file) {await authorize();return file;}
     }
   }
-  private async download(id:string,plan:TransferPlan,request:(part?:number)=>Promise<Response>,signal?:AbortSignal) {
+  private async download(id:string,plan:TransferPlan,request:RequestBlock,signal?:AbortSignal) {
     const file=contentPath(this.root,id);
     if (!await intact(file,id,plan.size)) {
       await mkdir(this.root,{recursive:true,mode:0o700});
@@ -197,6 +211,27 @@ export class ExecutionCache {
           const size=Math.min(executionChunkSize,plan.size-index*executionChunkSize);
           if (await intact(path,key,size)) continue;
           await this.slots.run(signal,()=>publish(path,key,size,async temp=>{
+            const budget=this.slots.budget;
+            if(budget) {
+              const bytes=new Uint8Array(size);
+              for(let start=0;start<size;start+=budget.slice) {
+                const end=Math.min(size,start+budget.slice);
+                // Reserve before issuing the request, including failed attempts.
+                await budget.take(end-start,signal);
+                const response=await request(index,"bytes="+start+"-"+(end-1));
+                if(response.status!==206||response.headers.get("x-mao-chunk-sha256")!==key||
+                   response.headers.get("content-range")!=="bytes "+start+"-"+(end-1)+"/"+size) {
+                  await response.body?.cancel().catch(()=>{});
+                  requireExecution(false,"TRANSFER_CORRUPT","分块范围响应与清单不符");
+                }
+                const piece=await response.arrayBuffer();
+                requireExecution(piece.byteLength===end-start,"TRANSFER_CORRUPT","分块长度与清单不符");
+                bytes.set(new Uint8Array(piece),start);
+              }
+              signal?.throwIfAborted();
+              await Bun.write(temp,bytes);
+              return;
+            }
             const response=await request(index);
             requireExecution(response.status===200&&response.headers.get("x-mao-chunk-sha256")===key,
               "TRANSFER_CORRUPT","分块响应与清单不符");

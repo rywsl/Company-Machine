@@ -38,6 +38,8 @@
 - 实现：`backend/src/host-git.ts#executeHostGit`
 - 实现：`backend/src/execution-transfer.ts#ExecutionObjects`
 - 实现：`backend/src/execution-transfer.ts#ChunkSlots`
+- 实现：`backend/src/execution-bandwidth.ts#TransferBudget`
+- 实现：`backend/src/execution-bandwidth.ts#transferBackoff`
 - 实现：`backend/src/execution-transfer.ts#ExecutionCache`
 - 实现：`backend/src/execution-upload.ts#ExecutionUploads`
 - 实现：`backend/src/providers.ts#putChunks`
@@ -101,6 +103,8 @@
 18. 通过 HTTPS 身份验证的节点须成功激活同一代次的 WSS 连接才能接受工作。控制连接不可重复激活。缺失本机身份、配对未获批准或身份撤销时，常驻命令报告具体问题并退出。网络和服务暂时不可用时继续退避重连。
 19. 共享下载的等待者取消不会中断其他任务。原始下载失效时等待者重新核对自身授权后接续已校验分块。不同输入下载之一失败时先取消并等待其余下载结束，再释放任务预留。裁决期间退出的失败、取消和待核对任务不得重新排队或阻止仍有效的候选取得优先级。
 
+    独立执行节点可用 `MAO_NODE_TRANSFER_MIB_PER_SECOND` 配置每秒 MiB 正整数额度。省略时沿用完整分块请求和原始上传请求体。启用时，同一节点的全部传输槽、重试和重连共用一个单调时钟计量的先进先出队列。每次最多积累每秒额度的 1/16，且不超过 256 KiB。下载先扣额度再请求 HTTP Range，分片范围、分块及文件摘要都要核对。管理进程至多临时复用四个已校验分块，返回尾片后移除。快照清单、分块、检查点、结果和重连回执按流发送。失败已消耗的额度不返还，完成的缓存命中与已确认分块无需再次传输。取消应立即移除等待者并中止重试退避。心跳、续租、取消等控制消息不进入队列。
+
 20. 管理员通过 `POST /api/v1/allocations` 提交 `operation: "snapshot"`，只允许采集本机操作人列出的指定文件。运行规格固定资源、主机、业务、目录授权版本、长度和完整摘要。任务发起时不传递文件路径。节点和管理端共用上传协议，远程使用 `PUT /api/node/v1/uploads/{prepare|分块号|seal}`。单文件上限 16 GiB。CAS 先收分块，SQL 在核对本次有效分配后记录清单摘要和已确认位置。内容相同的分块只发送一次。丢失确认后重新核对进度，接管者必须满足原授权且重新校验本机文件。管理端逐块复核并按顺序合成，核验完整摘要且封存成功后才能提交完成回执。
     执行主机提交清单、发送每个分块和申请封存前分别核对本机文件登记、业务范围和文件身份。撤回登记或更换原文件时停止新的上传，已发出的分块仍由管理端按分配令牌核验。
     本地 CAS 直接在私有暂存文件中顺序写入已验证的分块。每 16 块向心跳和续租让出事件循环并重新检查执行授权。校验逻辑文件摘要、同步文件并从磁盘重新核对完整摘要后才原子发布。异常时清理本次暂存文件，保留已确认的分块。其他提供方仍可使用文件导入接口。
@@ -134,6 +138,10 @@
 凭据无效返回 `NODE_AUTH_INVALID`，执行所有权或授权已过期返回 `EXECUTION_FENCED`，任务标识与原请求不符返回 `EXECUTION_INTENT_CONFLICT`。未获得授权或资源不足不得静默改派到不符合约束的主机。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/execution-bandwidth.test.ts#node bandwidth uses one bounded FIFO and cancels pending work without holding tokens`
+- 验收：`backend/tests/execution-bandwidth.test.ts#paced downloads and upload streams pay for every retry and skip verified cache hits`
+- 验收：`backend/tests/execution-bandwidth.test.ts#a paired worker paces HTTP snapshot uploads and ranged downloads while preserving confirmed blocks`
 
 - 验收：`backend/tests/execution-plane.test.ts#an explicitly approved Machine hands sealed work to a second worker when the first drains`
 - 验收：`backend/tests/execution-plane.test.ts#a pure Machine changes hosts before start and retries a lost run only after explicit evidence`

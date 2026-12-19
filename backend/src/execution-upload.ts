@@ -8,6 +8,7 @@ import type { ExecutionLedger } from "./execution-ledger";
 import { digest, executionId, frameLimit, hash, heartbeatMs, positive, record, requireExecution, requirements,
   type Allocation, type ExecutionAuthority, type ExecutionSpec } from "./execution-model";
 import { ChunkSlots, executionChunkSize, type TransferPlan } from "./execution-transfer";
+import { transferBackoff } from "./execution-bandwidth";
 
 const limit=16*1024**3;
 const count=(size:number)=>Math.ceil(size/executionChunkSize);
@@ -222,7 +223,7 @@ export async function uploadSnapshot(task:Allocation,signal:AbortSignal,send:Sna
         return;
       } catch(error) {
         if(signal.aborted||error instanceof FactoryError||retry>=10) throw error;
-        await new Promise(resolve=>setTimeout(resolve,Math.min(1000,100*2**retry)));
+        await transferBackoff(retry,signal);
       }
     }
   } finally {await file.close();}

@@ -53,6 +53,7 @@ async function probe(path:string,root:string,address:string,command:"check"|"pro
   const child=Bun.spawn([process.execPath,"--no-install","--no-env-file",path,command,address],{
     cwd:root,env:{MAO_NODE_ROOT:root,MAO_NODE_CAPABILITIES:process.env.MAO_NODE_CAPABILITIES&&resolve(process.env.MAO_NODE_CAPABILITIES),
       MAO_NODE_CACHE_MIB:process.env.MAO_NODE_CACHE_MIB,
+      MAO_NODE_TRANSFER_MIB_PER_SECOND:process.env.MAO_NODE_TRANSFER_MIB_PER_SECOND,
       NODE_EXTRA_CA_CERTS:process.env.NODE_EXTRA_CA_CERTS,SystemRoot:process.env.SystemRoot,PATH:process.env.PATH},
     stdin:"ignore",stdout:"pipe",stderr:"ignore",timeout:60_000,
   });
