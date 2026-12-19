@@ -92,6 +92,27 @@ bun --no-env-file tools/execution-node.ts activate $manager $release $digest
 
 节点只接受本机操作人指定并验证的升级包。管理端不会静默安装新版本。主机绑定资源保留在原机，升级本身不会移动个人登录、SSH Agent、浏览器档案和显存。
 
+## 高可用控制面的本机 Harness 登录
+
+仅在允许某个 HA 控制面使用本机已有登录时配置此项。由该机所有者将 `MAO_NODE_RESOURCES` 设为本机只读 JSON 文件的绝对路径。文件上限 64 KiB，最多 128 项。不要写入登录令牌、密码或 Cookie。下例中的主机、配置 ID、运行时和服务地址需与实际配置一致。使用默认地址时填写空字符串。
+
+```json
+{
+  "login:foreman:principal": {
+    "enabled": true, "hostId": "control-a", "scope": "factory",
+    "runtime": "codex", "baseUrl": "", "revision": "approval-1"
+  },
+  "login:operator:reader": {
+    "enabled": true, "hostId": "control-a", "scope": "business-01",
+    "runtime": "codex", "baseUrl": "", "revision": "approval-2"
+  }
+}
+```
+
+从 `GET /api/v1/hosts` 的目标主机 `capability.ownerResources` 中取得对应资源。管理员将原样的 `resourceId`、`ownerVersion`、`scope` 和 `action: "harness.login"` 连同 `kind: "harness"`、`hostId`、`limit` 和过期时间 `expiresAt` 提交至 `POST /api/v1/resource-bindings`。厂长全局登录仅限 `factory`，Operator 只能使用指定业务。普通容量文件和独立执行节点不提供这项权限。
+
+变更账号时先将对应项改为 `"enabled": false` 并撤销管理端授权。完成本机登录后更换 `revision` 标识，再按新的 `ownerVersion` 和当前绑定版本重新授权。请勿向其他主机复制原生登录目录。此机制核对的是本机使用许可，不能判断第三方登录是否已过期。
+
 ## 让 Bun Machine 保存长期计算的进度
 
 仅为已经验证没有外部写入、能够分段运行的程序启用检查点。管理端创建 Machine 服务绑定时，在原有字段之外提供 `checkpoint`，其中 sourceDigest 是该发布的完整源文件归档摘要，entrypoint 是程序真实入口。

@@ -1684,6 +1684,65 @@ test("both Machine entrypoints recheck completed allocations and atomically appl
   }
 });
 
+test("HA native logins require matching host policy, local identity and a live administrator binding",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-native-login-")),file=join(root,"local-resources.json");
+  const db=openDb(),clock=new FakeClock(),hostId="control-a";
+  const policy={enabled:true,hostId,scope:"factory",runtime:"codex",baseUrl:"https://local.invalid/model",revision:"owner-1"};
+  const resourceId="login:foreman:principal",operatorId="login:operator:reader";
+  const profile={id:"principal",role:"foreman",runtime:"codex",base_url:policy.baseUrl};
+  const local=new ExecutionLedger({db,clock,hostId,mode:"ha",localResources:file});
+  const peer=new ExecutionLedger({db,clock,hostId:"control-b",mode:"ha",localResources:file});
+  const save=(revision:string)=>writeFile(file,JSON.stringify({
+    [resourceId]:{...policy,revision},[operatorId]:{...policy,scope:"production",baseUrl:""},
+    "login:operator:global":policy,"login:foreman:cross":{...policy,scope:"production"},
+    "login:foreman:extra":{...policy,credential:"synthetic"},"login:foreman:disabled":{...policy,enabled:false},
+  }));
+  try {
+    await save("owner-1");
+    await local.start();await peer.start();
+    const report=async()=>(await local.hosts()).find(item=>item.hostId===hostId)!.capability.ownerResources!;
+    const initial=await report();
+    expect(initial.map(item=>item.resourceId)).toEqual([resourceId,operatorId]);
+    expect(JSON.stringify(await local.hosts())).not.toContain(policy.baseUrl);
+    expect(JSON.stringify(initial)).not.toContain("owner-1");
+    const grant={...initial[0],hostId,kind:"harness",expiresAt:clock.now().getTime()+90_000,limit:2};
+    const check=()=>local.nativeHarnessGrant(null,profile,"factory");
+    expect(await check()).toBeUndefined();
+    await expect(peer.bind({...grant,hostId:"control-b"})).rejects.toHaveProperty("code","HOST_OWNER_REQUIRED");
+    await expect(local.bind({...grant,action:"harness.chat"})).rejects.toHaveProperty("code","HOST_OWNER_REQUIRED");
+    await expect(local.bind({...grant,ownerVersion:hash("fake")})).rejects.toHaveProperty("code","HOST_OWNER_REQUIRED");
+    const binding=await peer.bind(grant);
+    expect((await local.hosts()).find(host=>host.hostId===hostId)?.homeScope).toBeUndefined();
+    const approved=(await check())!;
+    expect(approved).toEqual({version:binding.version,ownerVersion:binding.ownerVersion,hostId,limit:2});
+    expect(await db.transaction(tx=>local.nativeHarnessGrant(tx,profile,"factory",approved))).toEqual(approved);
+    expect(await peer.nativeHarnessGrant(null,profile,"factory",approved)).toBeUndefined();
+    expect(await local.nativeHarnessGrant(null,profile,"production")).toBeUndefined();
+    for(const changed of [{role:"operator"},{runtime:"other"},{base_url:"https://different.invalid"},{id:"other"}])
+      expect(await local.nativeHarnessGrant(null,{...profile,...changed},"factory")).toBeUndefined();
+    const operator={id:"reader",role:"operator",runtime:"codex",baseUrl:""};
+    await local.bind({...grant,...initial[1]});
+    expect(await local.nativeHarnessGrant(null,operator,"factory")).toBeUndefined();
+    expect(await local.nativeHarnessGrant(null,operator,"production")).toMatchObject({hostId,limit:2});
+    await local.hostAction(hostId,"drain");
+    expect(await check()).toBeUndefined();
+    await local.hostAction(hostId,"resume");
+    await save("owner-2");
+    expect(await check()).toBeUndefined();
+    await local.heartbeat(local.localOwner);
+    const withdrawn=(await local.binding(resourceId))!;
+    expect(withdrawn.revoked).toBe(true);
+    await local.bind({...grant,...(await report())[0],expectedVersion:withdrawn.version});
+    expect(await local.nativeHarnessGrant(null,profile,"factory",approved)).toBeUndefined();
+    expect(await check()).toMatchObject({hostId,version:withdrawn.version+1});
+    await local.revoke(resourceId);
+    expect(await check()).toBeUndefined();
+    clock.advance(91);
+    await local.heartbeat(local.localOwner);
+    expect(await local.nativeHarnessGrant(null,operator,"production")).toBeUndefined();
+  } finally {await db.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
+});
+
 test("embedded and standalone nodes validate capacity files without importing delegated owner logins",{timeout:60_000},async()=>{
   const root=await mkdtemp(join(tmpdir(),"mao-capacity-"));
   const db=openDb(),path=join(root,"node.json"),env={MAO_NODE_CAPABILITIES:path};

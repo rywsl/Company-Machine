@@ -43,7 +43,7 @@ function ids(input: unknown) {
 
 export type Gpu = { id: string; memoryMiB: number; backend: string };
 export type OwnerResource = {
-  resourceId:string; scope:string; action:"git.read"|"git.fetch"|"git.push"|"browser.check"|"browser.operator"|"harness.chat"|"harness.operator"; ownerVersion:string;
+  resourceId:string; scope:string; action:"git.read"|"git.fetch"|"git.push"|"browser.check"|"browser.operator"|"harness.chat"|"harness.operator"|"harness.login"; ownerVersion:string;
   git?:{repoId:string;branch:string;login:"manager"|"ssh-agent"};
 };
 export type Capacity = {
@@ -254,6 +254,9 @@ export function browserRoute(id:string) {
 
 export function ownerMatches(host:Host,grant:Binding) {
   const kind=grant.kind;
+  if(grant.action==="harness.login"||grant.resourceId.startsWith("login:"))return kind==="harness"&&host.local&&grant.hostId===host.hostId
+    &&grant.action==="harness.login"&&host.capability.ownerResources?.some(row=>row.resourceId===grant.resourceId
+      &&row.action===grant.action&&row.scope===grant.scope&&row.ownerVersion===grant.ownerVersion)===true;
   if(kind!=="git"&&kind!=="browser"&&kind!=="harness") return !grant.ownerVersion;
   if(kind==="git"&&!["git.read","git.fetch","git.push"].includes(grant.action))return false;
   const action=kind==="git"?grant.action:kind==="browser"?browserAction(grant.resourceId):harnessAction(grant.resourceId);

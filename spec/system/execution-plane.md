@@ -7,6 +7,8 @@
 ## 2. 依赖
 
 - 实现：`backend/src/execution-ledger.ts#ExecutionLedger`
+- 实现：`backend/src/execution-native.ts#nativeHarnessApprovals`
+- 实现：`backend/src/execution-ledger.ts#nativeHarnessGrant`
 - 实现：`backend/src/execution-model.ts#rankHost`
 - 实现：`backend/src/execution-model.ts#allocationFits`
 - 实现：`backend/src/execution-model.ts#scopeMatches`
@@ -107,6 +109,7 @@
 29. 原主机不可用时，准备中的纯计算任务可以在新令牌下改派。支持检查点的程序只在退出并封存后从兼容主机恢复，检查点绑定整个授权范围和冻结规格。已启动任务失联仍进入 `result_unknown`。停止证据只释放预留，确认未生效须单独提供 CAS 证据。显式批准的纯计算任务在无检查点且无待确认结果时才可以省略检查点 ID 从头重算。取消、版本变化、原授权过期、主机撤销和管理权威切换均不能通过旧许可重试。
 
 30. `browser.operator` 与 `browser.check` 分别授权。前者始终核对活动工位、任务尝试、发布和设备本机登记，提交动作另验外部操作领取。Git 拉取或推送须核对当前连接，推送前再次核对目标和生效中的副作用领取。开放写入前由节点主动续约并复核本机许可。设备不得通过普通健康检查接口提交浏览器表单或执行 Git 同步。
+31. HA 控制面的本机 Harness 登录通过独立的 `MAO_NODE_RESOURCES` 文件登记。设备仅公开资源 ID、范围、动作 `harness.login` 和策略摘要。登录原文与配置地址不得写入能力清单。远程节点不能登记该动作。管理员对报告的版本签发绑定后，消费方在同一事务内锁定主机与授权，核对控制面代次、主机、时效、角色、配置 ID、运行时、地址和当前文件。厂长全局登录只允许 `factory`，不占业务委托名额。Operator 登录只接受具体业务范围。主机排空、文件失效或绑定撤销后，拒绝新的登录使用。
 
 ## 6. 错误
 
@@ -121,6 +124,7 @@
 - 验收：`backend/tests/execution-plane.test.ts#rejecting a prepared takeover returns the same checkpoint and fences the old allocation`
 
 - 验收：`backend/tests/execution-plane.test.ts#embedded and standalone nodes validate capacity files without importing delegated owner logins`
+- 验收：`backend/tests/execution-plane.test.ts#HA native logins require matching host policy, local identity and a live administrator binding`
 
 - 验收：`backend/tests/execution-plane.test.ts#both Machine entrypoints recheck completed allocations and atomically apply business state and receipts`
 

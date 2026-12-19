@@ -7,6 +7,7 @@ import { dbNow, writeTransaction } from "./management-command";
 import { hostCaller, liveOperator, type OperatorClaim } from "./host-service";
 import { browserRoute, ownerMatches } from "./execution-model";
 import { checkOffline, offlineProof } from "./execution-offline";
+import { nativeHarnessApprovals, type NativeGrant, type NativeProfile } from "./execution-native";
 import { approvePlacement, placementGrants, replicaApproval, requestedReplicas } from "./execution-portability";
 import { decodePinnedMachine } from "./production-lineage";
 import {
@@ -22,6 +23,7 @@ export type ExecutionStoreOptions = {
   onConflict?:(resourceId:string,taskIds:string[],tx:DB)=>Promise<void|(()=>void)>;
   recordProgress?:(db:DB,task:Allocation)=>Promise<void>;
   localCapacity?:Capacity;
+  localResources?:string;
   recordReceipt?:(db:DB,task:Allocation)=>Promise<void>;
 };
 type Tx = {db:DB; epoch:string; now:number; progress?:ExecutionStoreOptions["recordProgress"]};
@@ -29,6 +31,7 @@ type HostEntry = {host:Host; publicKey:string; tokenHash:string; challenge:strin
 type Row = {body:string};
 const parsed = <T>(row:Row):T => JSON.parse(row.body);
 const token = randomBearerToken;
+const factoryLogin=(grant:Binding)=>grant.action==="harness.login"&&grant.scope==="factory";
 const hostKey = (key:string) => "host-" + hash(key).slice(7,39);
 
 const invalid = (value:unknown) => requireExecution(value,"NODE_AUTH_INVALID","节点身份不可用");
@@ -247,6 +250,9 @@ export class ExecutionLedger {
     if(db.dialect==="sqlite")await db.transaction(create);
     else await create(db);
     const entry=localEntry(this.localId,hostname(),capacity(this.options.localCapacity??localCapacity()));
+    delete entry.host.capability.ownerResources;
+    if(this.options.mode==="ha"&&this.options.localResources)
+      entry.host.capability.ownerResources=nativeHarnessApprovals(this.options.localResources,this.localId);
     this.localOwner=await this.write(async tx=>{
       const inserted=await tx.db.query(insertIgnore(tx.db.dialect??"sqlite","execution_hosts",["host_id","body"],["host_id"]))
         .run(this.localId,JSON.stringify(entry));
@@ -260,6 +266,7 @@ export class ExecutionLedger {
         entry.fence=previous.fence??0;
         if (previous.host.homeScope) entry.host.homeScope=previous.host.homeScope;
         entry.host.state=previous.host.state==="draining"?"draining":"ready";
+        if(previous.host.capability.ownerResources?.length)await this.withdrawMissing(tx,entry.host);
       }
       entry.epoch=tx.epoch;
       entry.host.lastSeen=tx.now;
@@ -414,7 +421,15 @@ export class ExecutionLedger {
     return this.write(async tx=>{
       const entry=await this.owned(tx,owner);
       entry.host.lastSeen=tx.now;
-      if (cap) {
+      const native=entry.host.local&&owner.hostId===this.localId&&this.options.mode==="ha"&&this.options.localResources;
+      if(native) {
+        const next=nativeHarnessApprovals(native,this.localId);
+        const prior=entry.host.capability.ownerResources??[];
+        const value=cap?capacity(cap):entry.host.capability;
+        entry.host.capability={...value,ownerResources:next};
+        if(hash(prior)!==hash(next))await this.withdrawMissing(tx,entry.host);
+        if(cap)await recheckOffers(tx,entry.host);
+      } else if (cap) {
         const next=capacity(cap);
         const prior=entry.host.capability;
         if(next.ownerResources!==undefined||prior.ownerResources!==undefined) {
@@ -447,7 +462,7 @@ export class ExecutionLedger {
       requireExecution(!["pending","revoked"].includes(entry.host.state)&&input.expectedScope===(entry.host.homeScope??null),
         "BINDING_CONFLICT","主机所属业务空间已变化");
       if(entry.host.homeScope===scope) return entry.host;
-      const grants=(await readGrants(tx.db,hostId)).filter(g=>!g.revoked&&g.expiresAt>tx.now);
+      const grants=(await readGrants(tx.db,hostId)).filter(g=>!factoryLogin(g)&&!g.revoked&&g.expiresAt>tx.now);
       requireExecution(grants.every(g=>g.shared?g.scope!==scope:g.scope===scope)
         &&!(await activeTasks(tx.db,hostId)).length,
         "BINDING_BUSY","变更所属空间前需要排空任务并撤销冲突授权");
@@ -507,7 +522,8 @@ export class ExecutionLedger {
         requireExecution(host.capability.gpus.some(g=>g.id===deviceId&&supportedGpu(g.backend))&&!grants.some(g=>g.kind==="gpu"&&g.resourceId!==resourceId
           &&!g.revoked&&g.expiresAt>tx.now&&(g.deviceId??g.resourceId)===deviceId),"BINDING_CONFLICT","设备不可用或已绑定");
       }
-      const valid=grants.filter(g=>g.resourceId!==resourceId&&!g.revoked&&g.expiresAt>tx.now);
+      const valid=grants.filter(g=>!factoryLogin(g)&&g.resourceId!==resourceId&&!g.revoked&&g.expiresAt>tx.now);
+      const globalLogin=input.action==="harness.login"&&scope==="factory";
       let home=host.homeScope??valid.find(g=>!g.shared)?.scope;
       if (kind==="service"&&resourceId.startsWith("machine:")) {
         const catalog=tx.db.dialect==="sqlite"?"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='business_units'":
@@ -518,8 +534,8 @@ export class ExecutionLedger {
           if (row&&!home&&input.shared!==true) home=row.business_system_id;
         }
       }
-      const shared=!!(input.shared??existing?.shared)||!!home&&home!==scope;
-      if (!home&&!shared) home=scope;
+      const shared=!globalLogin&&(!!(input.shared??existing?.shared)||!!home&&home!==scope);
+      if (!home&&!shared&&!globalLogin) home=scope;
       const running=await activeTasks(tx.db,hostId);
       if (home&&!host.homeScope) {
         requireExecution(!running.some(task=>task.spec.scope!==home&&!task.spec.requirements.bindings.length),
@@ -530,7 +546,7 @@ export class ExecutionLedger {
       // Revocation prevents future access, but does not release a running
       // process or a held reservation in the previous shared space.
       const occupied=running.filter(task=>task.spec.requirements.bindings.length).map(task=>task.spec.scope);
-      const additional=new Set([...valid.map(g=>g.scope),...occupied,scope].filter(id=>id!==home));
+      const additional=new Set([...valid.map(g=>g.scope),...occupied,...(globalLogin?[]:[scope])].filter(id=>id!==home));
       requireExecution(additional.size<=1,"EXECUTION_SHARED_SCOPE","主机已有其他有效共享范围");
       requireExecution(kind!=="browser"&&kind!=="gpu" || (input.limit??1)===1);
       const reservationVersions=reservation?approveReservation(host,valid,scope,reservation):undefined;
@@ -584,6 +600,25 @@ export class ExecutionLedger {
   async binding(resourceId:string) {
     const row=await this.options.db.query<Row>("SELECT body FROM execution_bindings WHERE resource_id=?").get(resourceId);
     return row ? parsed<Binding>(row) : undefined;
+  }
+  async nativeHarnessGrant(transaction:DB|null,profile:NativeProfile,scope:string,
+    expected?:Omit<NativeGrant,"limit">):Promise<NativeGrant|undefined> {
+    if(this.options.mode!=="ha"||!this.options.localResources||!this.localOwner)return;
+    const verify=async(tx:Tx)=>{
+      const {host,epoch}=await lockHost(tx,this.localId);
+      if(host.state!=="ready"||epoch!==tx.epoch||host.lastSeen+staleMs<=tx.now||
+        !sameOwner(ownerFor(host,epoch),this.localOwner))return;
+      const resourceId="login:"+profile.role+":"+profile.id;
+      const grant=(await readGrants(tx.db,this.localId)).find(g=>g.resourceId===resourceId);
+      if(!grant||grant.kind!=="harness"||grant.action!=="harness.login"||grant.revoked||grant.expiresAt<=tx.now||
+        !grant.ownerVersion||grant.scope!==scope||!ownerMatches(host,grant))return;
+      if(expected&&(expected.hostId!==this.localId||expected.version!==grant.version||expected.ownerVersion!==grant.ownerVersion))return;
+      const [approval]=nativeHarnessApprovals(this.options.localResources,this.localId,profile);
+      if(!approval||approval.scope!==scope||approval.ownerVersion!==grant.ownerVersion)return;
+      return {hostId:this.localId,version:grant.version,ownerVersion:grant.ownerVersion,limit:grant.limit};
+    };
+    return transaction?verify({db:transaction,epoch:await this.options.authorityEpoch?.(transaction)??"standalone",
+      now:this.options.clock?.now().getTime()??await dbNow(transaction)}):this.write(verify);
   }
   async operatorAuthority(initial:Binding,operator:OperatorClaim,digest:string,transaction?:DB) {
     const verify=async(tx:Tx)=>{
