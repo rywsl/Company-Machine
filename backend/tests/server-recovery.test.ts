@@ -212,8 +212,7 @@ test("dispatches a business run queued by the separate factory CLI", { timeout: 
     expect(calls).toHaveLength(1);
     expect(calls[0]).toContain("cas://trigger");
   } finally {
-    await app.operator.close();
-    app.stop();
+    await app.shutdown();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -269,7 +268,7 @@ test("serving resumes queued work from SQLite without replaying unresolved work"
     const completed = seed.store.claimUnitRun(progressed.id, source, "completed-session")!;
     seed.store.completeUnitRun(completed.id, "completed", ["cas://completed-upstream"]);
 
-    seed.stop();
+    await seed.shutdown();
     const foremanCalls: string[] = [];
     const operatorCalls: string[] = [];
     resumed = startServer({
@@ -320,9 +319,9 @@ test("serving resumes queued work from SQLite without replaying unresolved work"
     if (resumed) {
       await resumed.operator.close();
       await resumed.foreman.close();
-      resumed.stop();
+      await resumed.shutdown();
     }
-    seed.stop();
+    await seed.shutdown();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -387,7 +386,7 @@ test("recovers only authorized resource waiters with fully available project req
     if (resumed) {
       await resumed.operator.close();
       await resumed.foreman.close();
-      resumed.stop();
+      await resumed.shutdown();
     }
     seed.close();
     await rm(root, { recursive: true, force: true });
@@ -515,7 +514,7 @@ test("keeps containerized Operators queued offline and resumes their DAG once af
     await waitFor(() => store.getBusinessRun(run.id)?.status === "completed");
   } finally {
     settleNative();
-    if (app) { await app.operator.close(); app.stop(); }
+    await app?.shutdown();
     seed.close();
     await rm(root, { recursive: true, force: true });
   }
@@ -558,7 +557,7 @@ test("keeps an Operator queued until runtime readiness completes", async () => {
     expect(launches).toBe(1);
   } finally {
     resolveReady();
-    if (app) { await app.operator.close(); app.stop(); }
+    await app?.shutdown();
     seed.close();
     await rm(root, { recursive: true, force: true });
   }
