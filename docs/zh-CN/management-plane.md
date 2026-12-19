@@ -93,6 +93,8 @@ bun --no-env-file tools/management-cutover.ts stage D:\MAO\factory D:\Archive\ch
 ```
 
 stage 的第 5 个参数可指定旧业务库路径。拆分数据库时，将 BUSINESS_DB_PATH 指向报告中的 dbPath。
+保留完整的 `report.json`。命令支持 UTF-8 以及 Windows PowerShell 重定向生成的带字节序标记的 UTF-16LE。请勿在激活前修改副本中的数据库、CAS 或 Machine 仓库，包括空仓。激活和迁往共享存储前均会重新核对这些内容。使用旧工具生成、缺少副本校验标记的转换报告时，请回到原先排空且停写的来源重新执行 `stage`。不要从待核对副本重新生成证明。
+
 完成上述独立核验后，维护人员可以在目标环境中执行以下操作。两个选项是操作人对已完成检查的声明，MAO 还会在事务内复算冻结时的管理记录摘要。缺少证明或摘要不符时保持冻结。
 
 ```powershell

@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { RuntimeRevisionStore } from "../src/runtime-revisions";
@@ -20,7 +20,69 @@ import { ResourceManager } from "../src/management-resources";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { createAsyncStorageProviders } from "../src/storage-factory";
 import { migrateStorage,readActiveStoragePointer } from "../src/storage-migration";
-import { freezeAuthority,acceptAuthority } from "../../tools/management-cutover";
+import { freezeAuthority,acceptAuthority,stageCutover } from "../../tools/management-cutover";
+
+test("a local stage rechecks the split warehouse and exact retained CAS before activation or migration",{timeout:30000},async()=>{
+  const temp=await mkdtemp(join(tmpdir(),"mao-stage-split-"));
+  const source=join(temp,"original"),root=join(temp,"restored");
+  const file=join(source,"factory.db"),business=join(temp,"business.sqlite");
+  const target=createAsyncStorageProviders({root:join(temp,"target"),env:{} as NodeJS.ProcessEnv});
+  try {
+    const context=Context.open(source);
+    const old=new SqliteStore(business,file);
+    old.createBusinessSystem({name:"workspace"});
+    old.close();
+    context.close();
+    const warehouse=new ManagedDatabase(file);
+    warehouse.exec("CREATE TABLE local_editions(id TEXT PRIMARY KEY,edition TEXT); INSERT INTO local_editions VALUES('a','one')");
+    warehouse.close();
+    const orphan=Buffer.from("retained but not yet classified");
+    const key=await new LocalBlobProvider(join(source,"cas")).put(orphan);
+    const report=await stageCutover(source,join(temp,"backup"),root,business);
+    expect(report.dbPath).toBe(join(root,"business.db"));
+    const staged=createAsyncStorageProviders({root,env:{BUSINESS_DB_PATH:report.dbPath} as NodeJS.ProcessEnv});
+    const factory=join(root,"factory.db");
+    try {
+      const ledger=new CommandLedger(AsyncProviderStateDatabase.from(staged.state));
+      const activate=()=>acceptAuthority(ledger,report.receipt,{oldWriterIsolated:true,continuityVerified:true},staged);
+      const reject=async()=>{
+        await expect(activate()).rejects.toMatchObject({code:"MANAGEMENT_RECOVERY_REQUIRED"});
+        expect((await ledger.status()).phase).toBe("frozen");
+        await expect(migrateStorage({root,target,asyncTarget:true})).rejects.toThrow();
+        expect(readActiveStoragePointer(root)).toBeUndefined();
+        expect(await target.state.query("SELECT name FROM sqlite_master WHERE type='table'")).toEqual([]);
+      };
+      await rm(staged.blob.blobPath(key));
+      await reject();
+      await staged.blob.put(orphan);
+      await staged.state.execute("UPDATE business_systems SET name='modified'");
+      await reject();
+      await staged.state.execute("UPDATE business_systems SET name='workspace'");
+      await rename(factory,join(temp,"withheld.db"));
+      await reject();
+      await rename(join(temp,"withheld.db"),factory);
+      const active=new ManagedDatabase(factory);
+      try {
+        active.exec("PRAGMA journal_mode=WAL; UPDATE local_editions SET edition='two'");
+        await reject();
+        active.exec("UPDATE local_editions SET edition='one'");
+      } finally {active.close();}
+      expect((await migrateStorage({root,target,asyncTarget:true,dryRun:true})).consolidated).toBe(true);
+      expect(await activate()).not.toBe(report.receipt.epoch);
+      // A later migration is bound to its own snapshot, not the preceding
+      // stage. Make a new write, then stage and migrate a fresh drained copy.
+      await staged.blob.put(Buffer.from("new data after first activation"));
+      await freezeAuthority(new CommandLedger(AsyncProviderStateDatabase.from(staged.state)));
+      const next=join(temp,"second");
+      await stageCutover(root,join(temp,"backup-2"),next,report.dbPath);
+      const migration=await migrateStorage({root:next,target,asyncTarget:true});
+      expect(migration.receipt?.format).toBe("mao.frozen-authority/2");
+      expect(await target.state.query("SELECT * FROM management_fences WHERE lock_id LIKE 'stage:%'")).toEqual([]);
+      const consumer=new CommandLedger(AsyncProviderStateDatabase.from(target.state));
+      await acceptAuthority(consumer,migration.receipt!,{oldWriterIsolated:true,continuityVerified:true},target);
+    } finally {await staged.state.close();}
+  } finally {await target.state.close();await rm(temp,{recursive:true,force:true,maxRetries:4});}
+});
 
 test("split migration preserves distinct typed rows and refuses conflicting schemas, keys and constraints",{timeout:30000},async()=>{
   const root=await mkdtemp(join(tmpdir(),"mao-split-"));

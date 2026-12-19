@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { managementInventory } from "./management-inventory";
@@ -24,9 +24,10 @@ import { mkdirSync,writeFileSync } from "node:fs";
 import { SqliteStore } from "../backend/src/db";
 import { MachineGit } from "../backend/src/machine-git";
 import { LocalBlobProvider } from "../backend/src/providers";
-import { acceptAuthority,stageCutover } from "./management-cutover";
+import { acceptAuthority,freezeAuthority,stageCutover } from "./management-cutover";
 import { managementDatabase } from "../backend/src/management-plane";
 import { CommandLedger } from "../backend/src/management-command";
+import { restoreBackup } from "../backend/src/backup";
 
 test("maintenance rejects a running Machine and unresolved effects even when no unit is marked running",async()=>{
   const tmp=mkdtempSync(join(tmpdir(),"mao-drain-"));
@@ -59,6 +60,62 @@ test("maintenance rejects a running Machine and unresolved effects even when no 
     await expect(stageCutover(root,join(tmp,"backup"),join(tmp,"candidate"))).rejects.toMatchObject({code:"MANAGEMENT_DRAIN_REQUIRED"});
     expect(readFileSync(path).equals(before)).toBe(true);
   }finally {rmSync(tmp,{recursive:true,force:true});}
+});
+
+test("planned staging cancels only current unsent pushes while a historical restore keeps all results uncertain",{timeout:30000},async()=>{
+  const tmp=mkdtempSync(join(tmpdir(),"mao staged proof "));
+  const source=join(tmp,"live"),target=join(tmp,"copy"),backup=join(tmp,"checkpoint"),historical=join(tmp,"history");
+  const file=join(source,"factory.db");
+  try {
+    const old=new SqliteStore(file,file);
+    const db=managementDatabase(old);
+    let original;
+    try {
+      const ledger=new CommandLedger(db);
+      const record=async(requestId:string,kind="git.push")=>
+        (await ledger.run({operation:"test",actor:"administrator",scope:"staging",requestId,input:{}},
+          async ctx=>({result:await ctx.effect({kind,target:requestId,payload:{}})}))).result;
+      await record("unsent");
+      await record("unknown","delivery");
+      await db.query("UPDATE management_effects SET authority_epoch='previous' WHERE effect_id=?").run(await record("historical"));
+      await db.query("UPDATE management_effects SET fence=1 WHERE effect_id=?").run(await record("claimed"));
+      original=await freezeAuthority(ledger);
+    } finally {await db.close();old.close();}
+    const report=await stageCutover(source,backup,target);
+    await restoreBackup(backup,historical);
+    const states=(root:string)=>{
+      const DB=new Database(join(root,"factory.db"),{readonly:true});
+      try {
+        return Object.fromEntries(DB.query("SELECT target_id,state FROM management_effects").all().map(row=>[row.target_id,row.state]));
+      } finally {DB.close();}
+    };
+    expect(states(source)).toEqual({unsent:"authorized",unknown:"authorized",historical:"authorized",claimed:"authorized"});
+    expect(states(target)).toEqual({unsent:"cancelled",unknown:"uncertain",historical:"uncertain",claimed:"uncertain"});
+    expect(states(historical)).toEqual({unsent:"uncertain",unknown:"uncertain",historical:"uncertain",claimed:"uncertain"});
+    const receipt=join(tmp,"source.json");
+    const activate=async(root:string,proof:unknown,dbRoot=target)=>{
+      writeFileSync(receipt,"\uFEFF"+JSON.stringify(proof),"utf16le");
+      const child=Bun.spawn([process.execPath,"--no-install","--no-env-file",join(import.meta.dir,"management-cutover.ts"),
+        "activate",root,receipt,"--old-writer-isolated","--continuity-verified"],{
+        cwd:tmp,env:{PATH:process.env.PATH,SYSTEMROOT:process.env.SYSTEMROOT,HOME:tmp,USERPROFILE:tmp,
+          FACTORY_ROOT:root,MAO_STORAGE_MODE:"local",BUSINESS_DB_PATH:join(dbRoot,"factory.db")},
+        stderr:"pipe",stdout:"pipe",timeout:15_000});
+      const [code,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
+      return {code,stdout,stderr};
+    };
+    // A first-generation report has no local proof and cannot pass as an
+    // ordinary maintenance receipt. A mismatched factory root must also fail.
+    const legacy=await activate(source,{...report,receipt:original},source);
+    expect(legacy.code).not.toBe(0);
+    expect(legacy.stderr).toContain("MANAGEMENT_RECOVERY_REQUIRED");
+    expect((await activate(join(tmp,"different"),report)).code).not.toBe(0);
+    const alias=join(tmp,"alternate location");
+    symlinkSync(target,alias,process.platform==="win32"?"junction":"dir");
+    const success=await activate(alias,report);
+    expect(success.stderr).toBe("");
+    expect(success.code).toBe(0);
+    expect(JSON.parse(success.stdout).phase).toBe("active");
+  } finally {rmSync(tmp,{recursive:true,force:true,maxRetries:5});}
 });
 
 test("maintenance rehearses legacy Machine conversion in a frozen copy and rejects altered continuity proofs",{timeout:30000},async()=>{
@@ -108,10 +165,44 @@ test("maintenance rehearses legacy Machine conversion in a frozen copy and rejec
       copy.db.exec("UPDATE management_git_destinations SET destination_id='changed'");
       await expect(acceptAuthority(ledger,report.receipt,verified)).rejects.toThrow();
       copy.db.exec("UPDATE management_git_destinations SET destination_id='protected'");
+      const staged=new LocalBlobProvider(join(target,"cas"));
+      const repository=new MachineGit(target,unit.id,staged,false);
+      const emptyRepository=new MachineGit(target,empty.id,staged,false);
+      const refuse=async()=>{
+        await expect(acceptAuthority(ledger,report.receipt,verified)).rejects.toMatchObject({code:"MANAGEMENT_RECOVERY_REQUIRED"});
+        expect((await ledger.status()).phase).toBe("frozen");
+      };
+      const object=join(repository.path,"objects",first.commit.slice(0,2),first.commit.slice(2));
+      const corrupt=async(file:string)=>{
+        const saved=readFileSync(file);
+        expect(saved.byteLength).toBeGreaterThan(0);
+        const changed=Buffer.from(saved);
+        changed[0]^=1;
+        writeFileSync(file,changed);
+        await refuse();
+        unlinkSync(file);
+        await refuse();
+        writeFileSync(file,saved);
+      };
+      await corrupt(object);
+      await corrupt(join(repository.path,"refs","heads","main"));
+      await corrupt(join(emptyRepository.path,"HEAD"));
+      await corrupt(staged.blobPath(versions.objectRoot));
+      renameSync(repository.path,join(tmp,"disabled"));
+      await refuse();
+      await expect(stageCutover(target,join(tmp,"new-checkpoint"),join(tmp,"changed"))).rejects.toMatchObject({code:"MANAGEMENT_RECOVERY_REQUIRED"});
+      renameSync(join(tmp,"disabled"),repository.path);
       const epoch=await acceptAuthority(ledger,report.receipt,verified);
+      expect(epoch.startsWith("stage-")).toBe(false);
+      expect(copy.db.query("SELECT * FROM management_fences WHERE lock_id LIKE 'stage:%'").all()).toEqual([]);
       expect((await new CommandLedger(db).status()).epoch).toBe(epoch);
       expect((await ledger.status()).writer).toBe(false);
       await expect(acceptAuthority(ledger,report.receipt,verified)).rejects.toThrow();
+      await staged.put(Buffer.from("next release"));
+      const owner=new CommandLedger(db);
+      const receipt=await freezeAuthority(owner);
+      expect(receipt.format).toBe("mao.frozen-authority/1");
+      expect(await acceptAuthority(owner,receipt,verified)).not.toBe(epoch);
     }finally{await db.close();copy.close();}
   }finally{rmSync(tmp,{recursive:true,force:true});}
 });

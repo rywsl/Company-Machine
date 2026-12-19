@@ -1,6 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { providerProfilesSchema, providerRunPlansSchema } from "./provider-business-schema";
 import { assertObjectiveOperationsResolved } from "./backup";
 import { FactoryError } from "./legacy/errors";
@@ -21,6 +21,9 @@ export type FrozenReceipt={epoch:string;digest:string} & (
   {format:"mao.frozen-authority/1"} | {format:"mao.frozen-authority/2";storageDigest:string}
 );
 const mismatch=():never=>rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
+const rowFingerprint=(row:Record<string,unknown>)=>fingerprint(Object.entries(row).sort(([a],[b])=>a<b?-1:a>b?1:0)
+  .map(([column,value])=>[column,typeof value==="bigint"?{bigint:String(value)}:
+    value instanceof Uint8Array?{binary:Buffer.from(value).toString("base64")}:value]));
 export async function frozenAuthorityReceipt(db:AsyncStateDatabase, inspect?:(name:string,rows:Array<Record<string,unknown>>)=>void):Promise<FrozenReceipt> {
   const a=await db.query("SELECT * FROM management_authority WHERE id=1"+(db.dialect==="sqlite"?"":lockSuffix(db))).get();
   if(a?.phase!=="frozen") return mismatch();
@@ -39,9 +42,7 @@ export async function frozenAuthorityReceipt(db:AsyncStateDatabase, inspect?:(na
       const entry=rows.find(item=>item.epoch===epoch);
       if(entry)storageDigest=fingerprint(entry.manifest);
     }
-    const hashes=Array.from(rows,row=>fingerprint(Object.entries(row).sort(([a],[b])=>a<b?-1:a>b?1:0)
-      .map(([column,value])=>[column,typeof value==="bigint"?{bigint:String(value)}:
-        value instanceof Uint8Array?{binary:Buffer.from(value).toString("base64")}:value])));
+    const hashes=Array.from(rows,rowFingerprint);
     inspect?.(name,Array.from(rows,row=>({...row})));
     evidence.push([name,fingerprint(hashes.sort())]);
   }
@@ -103,6 +104,10 @@ function fenceSnapshot(tables: TableSnapshot[], now: number, requireAuthority:bo
     || rows("deliveries").some(row=>row.status==="delivering")
     || rows("foreman_outbox").some(row=>row.status==="claimed"||row.status==="processing"))stopMigration("execution_not_drained");
   const sourceEpoch = authority.incarnation+"."+authority.generation;
+  if(sourceEpoch.startsWith("stage-")) {
+    const locks=tables.find(t=>t.table.name==="management_fences")!;
+    locks.rows=locks.rows.filter(row=>!String(row.lock_id).startsWith("stage:"));
+  }
   authority.incarnation = (requireAuthority?"cutover-":"")+randomUuid();
   authority.generation = Number(authority.generation) + 1;
   authority.changed_at = now;
@@ -324,6 +329,64 @@ function projectProviderState(tables:TableSnapshot[],now:string) {
 }
 
 const sourceSignature=(tables:TableSnapshot[])=>digest(tables.map(t=>[t.table,t.uniqueIndexes,tableDigest(t.rows)]));
+
+function stagedDatabaseDigest(file:string,epoch?:string) {
+  const db=new ManagedDatabase(file,{readonly:true,safeIntegers:true});
+  try {
+    db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON");
+    return db.transaction(()=>{
+      if(db.query("PRAGMA quick_check").get()?.quick_check!=="ok")return mismatch();
+      const schema=db.query("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").all();
+      return fingerprint(schema.map(entry=>{
+        if(entry.type!=="table")return [rowFingerprint(entry),null];
+        const rows=db.query(`SELECT * FROM ${identifier(entry.name)}`).all();
+        // The seal is written together with its stage incarnation. Canonicalize
+        // those two fields only to avoid a circular dependency on the seal.
+        const hashes:string[]=[];
+        for(const row of rows) {
+          if(epoch&&entry.name==="management_fences"&&String(row.lock_id).startsWith("stage:"))continue;
+          if(epoch&&entry.name==="management_authority"&&Number(row.id)===1)row.incarnation=epoch.split(".")[0];
+          hashes.push(rowFingerprint(row));
+        }
+        return [rowFingerprint(entry),fingerprint(hashes.sort())];
+      }));
+    })();
+  } finally {db.close();}
+}
+
+/** Seal only the restored copy. The epoch binds this marker to its SQL receipt.
+ * Compare logical SQLite contents, including WAL records, not database file bytes. */
+export async function localStageMarker(root:string,business:string,epoch:string) {
+  try {
+    const factory=join(root,"factory.db");
+    // SQLite may canonicalize the parent directory (e.g. /var to /private/var).
+    // Keep the final file itself subject to lstat, including for split stores.
+    const location=relative(realpathSync(root),join(realpathSync(dirname(business)),basename(business)));
+    const split=location==="business.db";
+    if(!split&&location!=="factory.db")return mismatch();
+    for(const file of new Set([business,factory])) {
+      if(!lstatSync(file).isFile()||!(await managementRetention(root,file)).ok)return mismatch();
+    }
+    const warehouse=split?stagedDatabaseDigest(factory):null;
+    const state=stagedDatabaseDigest(business,epoch);
+    // Retention verifies every physical digest. Include the exact retained set,
+    // so deletion of an optional historical object is detected as well.
+    const objects=blobRecords(join(root,"cas")).map(item=>[item.digest,item.size]);
+    const repos:Array<[string,string]>=[];
+    const visit=async(relative:string)=>{
+      const path=join(root,relative);
+      const item=lstatSync(path,{throwIfNoEntry:false});
+      if(!item&&relative==="machine-git")return;
+      if(item?.isFile())repos.push([relative,await digestFile(path)]);
+      else if(item?.isDirectory()) {
+        repos.push([relative,"directory"]);
+        for(const name of readdirSync(path).sort())await visit(relative+"/"+name);
+      } else return mismatch();
+    };
+    await visit("machine-git");
+    return "stage:"+fingerprint([epoch,state,warehouse,objects,repos]).slice(7);
+  } catch {return mismatch();}
+}
 
 /** Merge only proven identities. A conflicting legacy key must never replace a business row. */
 function consolidateSnapshots(business:TableSnapshot[],factory:TableSnapshot[]) {
@@ -610,6 +673,17 @@ export async function migrateStorage(options: (StorageMigrationOptions & { async
       })();
     });
     const original=fullCopy?snapshots.map(sourceSignature):[];
+    const authority=snapshots[0].find(t=>t.table.name==="management_authority")?.rows[0];
+    const stageLocks=snapshots[0].find(t=>t.table.name==="management_fences")?.rows
+      .filter(row=>String(row.lock_id).startsWith("stage:"))??[];
+    if(authority&&String(authority.incarnation).startsWith("stage-")) {
+      const epoch=authority.incarnation+"."+authority.generation;
+      const marker=await localStageMarker(root,sourceDatabase,epoch);
+      if(relative(realpathSync(sourceCas),realpathSync(join(root,"cas")))!==""||
+        relative(realpathSync(factory),realpathSync(join(root,"factory.db")))!==""||
+        stageLocks.length!==1||stageLocks[0].lock_id!==marker||stageLocks[0].generation!==1)
+        stopMigration("stage_content_changed");
+    } else if(stageLocks.length)stopMigration("stage_content_changed");
     const tables=split?consolidateSnapshots(snapshots[0],snapshots[1]):snapshots[0];
     if(!options.dryRun&&(options.asyncTarget||options.target.config.state!=="sqlite"))
       fenceSnapshot(tables,clock.now().getTime(),Boolean(options.asyncTarget));

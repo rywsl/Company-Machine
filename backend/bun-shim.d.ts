@@ -29,7 +29,7 @@ declare module "bun:sqlite" {
   }
 
   export class Database {
-    constructor(path: string, options?: number | { create?: boolean; readonly?: boolean });
+    constructor(path: string, options?: number | { create?: boolean; readonly?: boolean; safeIntegers?: boolean });
     static deserialize(bytes: Uint8Array, readonly?: boolean): Database;
     exec(sql: string): void;
     transaction<T>(callback: () => T): { (): T; immediate(): T };

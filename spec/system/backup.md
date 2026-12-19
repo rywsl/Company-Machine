@@ -10,6 +10,9 @@
 - 实现：`backend/src/backup.ts#verifyBackup`
 - 实现：`backend/src/backup.ts#restoreBackup`
 - 实现：`backend/src/backup.ts#stageDrainedBackup`
+- 实现：`backend/src/storage-migration.ts#localStageMarker`
+- 实现：`tools/management-cutover.ts#stageCutover`
+- 实现：`tools/management-cutover.ts#acceptAuthority`
 - 实现：`backend/src/backup-recovery.ts#holdRestoredWork`
 - 实现：`backend/src/backup-recovery.ts#maintenanceDrain`
 - 实现：`backend/src/delivery-webhooks.ts#holdHistoricalDelivery`
@@ -68,6 +71,10 @@ Git 网关仓库随 SQL 与 CAS 恢复。离线审计、备份、校验和恢复
 5. 历史恢复将待派发、在途的工位及厂长轮次和 Webhook 转入核对，包含没有管理账本的旧工厂。原领取者失效。工位核对后仍保留权限等待及业务暂停。厂长消息按消息编号和原文摘要核对，不能借继续会话清除待核对状态。已生效的轮次终结，未生效须另行继续。外部结果先核对再显式重试。恢复证据写入 CAS，提交时再次检查状态与代次。历史恢复保留备份的投递事件上界。异步投递扫描通过这个上界识别旧事件，按订阅和事件唯一登记待核对记录，禁止自动投递。再次恢复时，先前确认未生效、尚可手动继续的厂长轮次和投递也需重新核对。
 6. 仅维护窗口中的 `stage` 可以从排空的原厂重新制作并校验副本，保留尚未领取的排队意图。历史备份不能选择这条路径。原环境须保持隔离，核验恢复收据后激活。只读盘点和转换前的目标副本共用排空检查，按业务、工位、Machine、厂长消息、投递、待核对动作和执行分配计数。副本含未完成执行时不得清理旧领取信息后继续切换。
 
+计划内转换时，仅原写端同代、从未领取的 `git.push` 可直接取消，后续推送须重新授权。旧代次和既往领取过的操作保持待核对。历史备份中的未决推送全部待核对。Webhook 队列与发送授权分别处理，转换时不转移在途发送权。
+
+转换后的 SQL 收据包含本次本机副本的完整性标记。激活或迁往共享存储前重新校验业务库、可选的独立工厂库、全部保留对象及 Machine 裸仓。标记覆盖空仓目录、HEAD、分支、对象和相对路径，拒绝目录内的链接。普通同库维护保留原协议。转换副本不能通过再次执行 `stage` 重建标记。历史恢复会废止旧标记并遵守待核对流程。
+
 ### 平台恢复
 
 1. 导出时核对所选成员，备齐业务文档、已登记 Machine 状态及修订、已完成入站幂等身份、系统连线及引用文件，包括绑定 Registry。排除源活动队列、会话、宿主连接和密钥值。先写临时目录，校验后发布。
@@ -107,6 +114,9 @@ ZIP 在导入事务中将安装 ID、固定成员集合和状态记录到 `archi
 ## 7. 验收测试
 
 工具回归 `tools/management-inventory.test.ts` 中的 `maintenance rejects a running Machine and unresolved effects even when no unit is marked running` 核对数量、脱敏与原厂保持不变。
+同文件的 `maintenance rehearses legacy Machine conversion in a frozen copy and rejects altered continuity proofs` 验证裸仓及 CAS 篡改和缺失，`planned staging cancels only current unsent pushes while a historical restore keeps all results uncertain` 核对 Git 未发授权、历史恢复和命令行激活。
+
+- 验收：`backend/tests/storage-cutover.test.ts#a local stage rechecks the split warehouse and exact retained CAS before activation or migration`
 
 - 验收：`backend/tests/backup.test.ts#historical replay quarantines unscanned events once and reopens stale negative reviews`
 - 验收：`backend/tests/backup.test.ts#historical recovery holds queued and in-flight units, Foreman turns and deliveries until verified`

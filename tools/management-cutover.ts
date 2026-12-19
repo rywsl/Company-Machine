@@ -1,15 +1,15 @@
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { stageDrainedBackup } from "../backend/src/backup";
 import { SqliteStore } from "../backend/src/db";
 import { AsyncBusinessStore } from "../backend/src/async-db";
 import { CommandLedger, rejectManagement } from "../backend/src/management-command";
-import { frozenAuthorityReceipt, verifyCutoverStorage, type FrozenReceipt } from "../backend/src/storage-migration";
+import { frozenAuthorityReceipt, localStageMarker, verifyCutoverStorage, type FrozenReceipt } from "../backend/src/storage-migration";
 import { ResourceManager } from "../backend/src/management-resources";
 import { MachineGit } from "../backend/src/machine-git";
 import type { MachineDevelopmentState } from "../backend/src/machine-development-types";
-import { managementRetention } from "../backend/src/management-retention";
+import { randomUuid } from "../backend/src/legacy/foundation";
 import { LocalBlobProvider } from "../backend/src/providers";
 import { AsyncProviderStateDatabase } from "../backend/src/state-database";
 import { BunSqliteStateProvider } from "../backend/src/storage-bun-sql";
@@ -35,6 +35,16 @@ export async function acceptAuthority(ledger:CommandLedger,expected:FrozenReceip
     const checked=await frozenAuthorityReceipt(tx);
     if(checked.format!==expected.format||checked.epoch!==expected.epoch||checked.digest!==expected.digest||
       checked.format==="mao.frozen-authority/2" && (expected.format!=="mao.frozen-authority/2"||checked.storageDigest!==expected.storageDigest))return mismatch();
+    if(checked.epoch.startsWith("stage-")) {
+      if(tx.dialect!=="sqlite")return mismatch();
+      const file=(await tx.query<{name:string;file:string}>("PRAGMA database_list").all()).find(r=>r.name==="main")?.file;
+      if(!file)return mismatch();
+      const root=dirname(file);
+      if(storage&&(!(storage.blob instanceof LocalBlobProvider)||!existsSync(join(root,"cas"))||!existsSync(storage.blob.root)||
+        relative(realpathSync(storage.blob.root),realpathSync(join(root,"cas")))!==""))return mismatch();
+      const marker=await localStageMarker(root,file,checked.epoch);
+      if(!(await tx.query("DELETE FROM management_fences WHERE lock_id=? AND generation=1").run(marker)).changes)return mismatch();
+    }
     return ledger.activateNewAuthority(checked.epoch,proof,tx);
   });
 }
@@ -44,6 +54,10 @@ function inspectSource(path:string) {
   try {
     const tables=new Set(db.query("SELECT name FROM sqlite_schema WHERE type='table'").all().map(r=>r.name));
     if(!tables.has("business_systems"))return mismatch();
+    // A partially restored or damaged stage cannot renew its own proof by
+    // being staged again. Start with the original drained source.
+    if(tables.has("management_authority")&&String(db.query("SELECT * FROM management_authority WHERE id=1").get()?.incarnation).startsWith("stage-"))
+      return mismatch();
     return tables.has("async_unit_execution");
   } finally {db.close();}
 }
@@ -86,11 +100,20 @@ export async function stageCutover(root:string,checkpoint:string,target:string,b
         converted++;
       }
     }
-    if(!(await managementRetention(target,path)).ok)return mismatch();
     const after=await managementInventory(target,path);
     for(const [table,count] of Object.entries(before.counts))if(after.counts[table]!==count)return mismatch();
     for(const prior of before.history)if(prior.bare && prior.digest!==after.history.find(h=>h.key===prior.key)?.digest)return mismatch();
-    const frozen=await freezeAuthority(ledger);
+    const incarnation="stage-"+randomUuid();
+    const [prior,generation]=authority.epoch.split(".");
+    const marker=await localStageMarker(target,path,incarnation+"."+generation);
+    const frozen=await db.transaction(async tx=>{
+      const change=await tx.query("UPDATE management_authority SET incarnation=? WHERE id=1 AND phase='frozen' AND incarnation=? AND generation=?")
+        .run(incarnation,prior,generation);
+      if(change.changes!==1)return mismatch();
+      await tx.query("DELETE FROM management_fences WHERE lock_id LIKE 'stage:%'").run();
+      await tx.query("INSERT INTO management_fences(lock_id,generation) VALUES(?,1)").run(marker);
+      return frozenAuthorityReceipt(tx);
+    });
     return {format:"mao.staged-factory/1",converted,pending:[],receipt:frozen,counts:after.counts,
       inventory:{before:before.inventory,after:after.inventory},
       historyVerified:true,missingSecrets:restored.secrets_missing.length,dbPath:path};
@@ -126,8 +149,10 @@ async function main() {
       writeFileSync(path,JSON.stringify(value)+"\n",{flag:"wx",mode:0o600});
       console.log(JSON.stringify({phase:"frozen",epoch:value.epoch}));
     }else{
-      const value=JSON.parse(readFileSync(path,"utf8"));
+      const bytes=readFileSync(path);
+      const value=JSON.parse(bytes.toString(bytes[0]===0xff&&bytes[1]===0xfe?"utf16le":"utf8").replace(/^\uFEFF/,""));
       if(value.schema==="mao.storage-migration/1" && value.receipt?.format!=="mao.frozen-authority/2")return mismatch();
+      if(value.format==="mao.staged-factory/1"&&!value.receipt?.epoch?.startsWith("stage-"))return mismatch();
       const epoch=await acceptAuthority(ledger,value.receipt??value,{oldWriterIsolated:flags.includes("--old-writer-isolated"),
         continuityVerified:flags.includes("--continuity-verified")},storage);
       console.log(JSON.stringify({phase:"active",epoch}));

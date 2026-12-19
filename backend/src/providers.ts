@@ -132,7 +132,7 @@ async function digestFile(path: string): Promise<string> {
 /** Local content-addressed storage. It performs no network access. */
 export class LocalBlobProvider implements BlobProvider {
   readonly kind = "local" as const;
-  private readonly root: string;
+  readonly root: string;
   constructor(root = join(process.env.FACTORY_ROOT ?? ".factory", "cas")) {
     this.root = resolve(root);
     mkdirSync(this.root, { recursive: true });

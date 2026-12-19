@@ -836,6 +836,14 @@ function clearHostState(stage: string, name: string, at: string, historical:bool
       }
       const generation = resetObjectiveState(db, known, at);
       if(known.has("management_authority")){
+        // Only the drained source proves this old Git outbox entry was never
+        // claimed. Its remote login is revoked below. Never infer this from
+        // a historical backup or transfer a worker's former dispatch token.
+        if(!historical&&known.has("management_effects"))db.query(`UPDATE management_effects
+          SET state='cancelled',expires_at=NULL,updated_at=? WHERE state='authorized' AND operation='git.push' AND fence=0
+          AND authority_epoch=(SELECT incarnation||'.'||generation FROM management_authority WHERE id=1 AND phase='frozen')`)
+          .run(Date.parse(at));
+        if(historical&&known.has("management_fences"))db.exec("DELETE FROM management_fences WHERE lock_id LIKE 'stage:%'");
         db.query("UPDATE management_authority SET incarnation=?,generation=generation+1,phase='frozen',changed_at=? WHERE id=1").run(randomUuid(),Date.parse(at));
         if(known.has("management_effects"))db.exec("UPDATE management_effects SET state='uncertain' WHERE state IN ('dispatching','authorized')");
         if(known.has("management_conflicts"))db.exec("UPDATE management_conflicts SET owner_token=NULL,expires_at=NULL");

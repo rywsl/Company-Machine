@@ -15,6 +15,7 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 - 实现：`backend/src/provider-business-schema.ts#providerRunPlansSchema`
 - 实现：`backend/src/provider-business-schema.ts#providerProfilesSchema`
 - 实现：`backend/src/storage-migration.ts#frozenAuthorityReceipt`
+- 实现：`backend/src/storage-migration.ts#localStageMarker`
 - 实现：`backend/src/storage-migration.ts#verifyCutoverStorage`
 - 实现：`backend/src/storage-factory.ts#locationDigest`
 - 实现：`backend/src/state-database.ts#fenceLocalWrites`
@@ -59,6 +60,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 
 只在冻结的当前写入端迁移时取消同代次且从未领取的 Git 推送。旧代次、已领取和从历史备份恢复的未决推送仍须核对远端。
 
+计划内本机转换使用独立的 `stage-` 身份。第一版 SQL 收据覆盖 `management_fences` 中的 `stage:` 标记。标记绑定本代次、业务库与工厂库的逻辑快照、保留对象集合和 Machine 仓库。逻辑摘要包含模式与 WAL 中已提交的数据，计算时排除标记本身。激活时重算并在事务内消费标记。跨存储迁移在复制前核对相同证明，目标使用新的第二版收据。常规维护冻结不受旧标记约束。
+
 跨存储迁移的 `mao.frozen-authority/2` 收据同时绑定 SQL 快照和目标清单。清单保存位置指纹、对象摘要与长度、保险箱引用及其整体 HMAC，校验密钥只写入目标保险箱。激活时按当前连接复核位置，逐个从原始存储读取并校验内容，重新计算保险箱凭据证明，最后在 SQL 事务内复核清单和全表摘要。对象存储校验不复用本机缓存。任何差异均阻止切换。普通的同库维护和旧本机转换保留第一版收据。历史迁移报告缺少存储证明时必须重新迁移。
 
 1. 本地和 S3 都按 SHA-256 发布不可变内容，重复写入相同字节保持幂等。文件传输须核对摘要，大文件分片上传失败应中止。OpenBao 就绪检查还要验证应用令牌。
@@ -91,6 +94,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 未知模式或不合法的配置为 `PROVIDER_CONFIG_INVALID`，服务不可用为 `PROVIDER_UNAVAILABLE`。迁移并发为 `MIGRATE_IN_PROGRESS`，存在不支持的外键环或未移交目标为 `MIGRATE_UNSUPPORTED`，目标核验失败为 `MIGRATE_VERIFY_FAILED`。失败时不得切换指针。替换或已唤醒的复查不能再取消，返回 `OPERATOR_FAULT_WAIT_NOT_CANCELLABLE`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/storage-cutover.test.ts#a local stage rechecks the split warehouse and exact retained CAS before activation or migration`
 
 - 验收：`backend/tests/storage-providers.test.ts#local storage configuration never selects external providers`
 - 验收：`backend/tests/storage-bun-sql.test.ts#async storage factory cannot regress to synchronous CLI SQL`
