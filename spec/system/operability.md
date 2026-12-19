@@ -36,11 +36,15 @@
 5. 主机维护服务的候选工作区禁止访问 `prompts/`、`evals/`、`tools/` 以及后端的 `prompt-*.ts` 提示词模块。即使候选目录覆盖 `backend/src`，厂长也不能经维护邮箱改写自己的指令来源。提示词随仓库正常修订发布。
 6. `bun run verify:local --install` 将后端源码、`shared/`、`prompts/` 和整个 `skills/` 复制到隔离目录，在包源不可用的情况下检查同步和异步入口启动，确认只有一个就绪内置节点，本机配对接口返回 404。复用同一份发行文件执行 `tools/execution-node.ts check`，确认执行协议为 `mao.execution/1`，且未生成 `node_modules`。另加 `--chrome` 时，实际启动浏览器并核对驱动版本。测试矩阵还在隔离的 PATH 中验证三个主动连接的执行进程、主机授权、封存交接和失联核对，以及发布后修改实时脚本和 Machine 仍按发布内容运行。远程对话使用合成登录，不调用模型。
 
+7. 三系统 CI 在本机工作流后独立执行 `tools/management-inventory.test.ts`，验证只读盘点、排空检查和隔离副本的激活条件。副本验证和当前生产工厂的切换分别记录。
+
 ## 6. 错误
 
 未登记资源、非本地探针、修订与清单不符、检查点缺失或验收未完成时拒绝操作。候选身份或业务探针不符不能视为切换成功。
 
 ## 7. 验收测试
+
+工作流还运行工具用例 `tools/management-inventory.test.ts` 中的 `maintenance rehearses legacy Machine conversion in a frozen copy and rejects altered continuity proofs`。
 
 - 验收：`backend/tests/execution-plane.test.ts#node memory checks distinguish reclaimable macOS pages from exhausted or invalid samples`
 - 验收：`backend/tests/execution-plane.test.ts#node memory checks enforce both the live estimate and the configured limit before starting`

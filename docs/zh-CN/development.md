@@ -32,6 +32,8 @@ bun run verify:bun
 
 三系统矩阵还验证执行节点在准备时复查容量，多台主机分别拒绝任务后独立等待。macOS 日志会列出当时的空闲内存和估算可用量，单位为 MiB。该采样只供诊断，每次任务仍按本机实时状态判断。
 
+工作流随后运行 `bun test --no-env-file ./tools/management-inventory.test.ts`。这个独立步骤在临时目录中生成旧版工厂数据，检查运行中的业务会阻止切换，并演练副本转换和激活。它不会停用或转换现用工厂。
+
 Linux 真实浏览器验收为 Chrome 启动脚本单独提供系统中的 `readlink`、`dirname`、`mkdir`、`touch` 和 `cat`。测试分别检查普通环境和浏览器环境均找不到 Node、npm、npx、Git 和容器工具。
 
 本机验收还会检查平台与受管 Harness 的依赖清单和锁文件是否引入 Node 运行包。源码发布前核对实际文件，发现 Node 可执行文件或缺少 Harness 启动脚本时停止发布。已有版本仍可按原清单回滚。
