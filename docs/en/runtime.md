@@ -33,6 +33,8 @@ The built-in browser has separate settings and always runs on the MAO host. The 
 
 MAO periodically checks open Operator tabs without refreshing pages or extending sign-in. In `browser.session.list`, `health` reports a fresh check and `lastCheck` shows the most recent background result. A reachable page can still require sign-in. When `recoverable=true`, call `browser.session.observe` with the existing `sessionId` to reopen the registered entry in the same dedicated account. Request a new authorization only when sign-in or renewed confirmation is required. Save progress and stop if the site restricts access.
 
+After a browser restart, the first observation waits for the original tab's document to load on the approved site. If you see `BROWSER_SESSION_LOADING`, observe the same session again after a short wait. This status alone requires no new sign-in. MAO never replays earlier clicks or typing during recovery.
+
 For Podman, use these commands to create the first default VM on Windows or macOS. Start an existing VM with `podman machine start` when needed. On Linux check rootless Podman directly. Set `MAO_PODMAN_EXECUTABLE` if the service cannot find the executable.
 
 ```bash
