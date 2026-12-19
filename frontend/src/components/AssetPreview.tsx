@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { getAssetContent, type WebScope } from "../api";
 import type { Locale } from "../i18n";
@@ -43,19 +43,27 @@ export function AssetPreviewDialog({ title, kind, locale, children, onClose, fil
   );
 }
 
-const labels = new Map(Object.entries({
-  topic: "主题", focus: "关注点", insights: "发现", findings: "发现", records: "记录", items: "条目", data: "数据",
-  results: "结果", notes: "笔记", summary: "摘要", description: "说明", text: "正文", content: "内容", title: "标题",
-  finding: "发现", value: "内容", name: "名称", key: "标识", type: "类型", date: "日期", author: "作者", time: "时间",
-  coverage: "采集范围与缺口", exhaustive: "穷尽采集", complete: "完整", unique: "去重后候选", details: "实读",
-  merged: "合并", read: "已读", duplicates: "重复", stopReason: "停止原因", gaps: "缺口", log: "记录",
-  sources: "来源", source: "来源", source_urls: "来源链接", evidence: "证据", url: "链接", locator: "位置",
-  kind: "类型", excerpt: "摘录", progress: "进展", newCandidates: "新增候选", at: "时间", comments: "评论",
-}));
-const label = (key: string, locale: Locale) => locale === "zh-CN" ? labels.get(key) ?? key : key;
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const nested = (value: unknown) => value !== null && typeof value === "object";
+
+// Only explicit, data-only display hints can assign meaning to fields.
+const FieldLabels = createContext(new Map<string, string>());
+function caption(value: unknown) {
+  return typeof value === "string" && value.trim() && value.length <= 128 ? value : undefined;
+}
+function previewHints(content: Record<string, unknown> | unknown[]) {
+  const spec = !Array.isArray(content) && object(content.$preview) && content.$preview.version === 1
+    ? content.$preview : undefined;
+  const labels = new Map<string, string>();
+  if (object(spec?.labels)) {
+    for (const [key, value] of Object.entries(spec.labels)) {
+      const text = caption(value);
+      if (text) labels.set(key, text);
+    }
+  }
+  return { spec, labels };
+}
 
 function webLink(value: unknown) {
   if (typeof value !== "string" || !/^https?:\/\/[^\s]+$/i.test(value)) return;
@@ -77,11 +85,12 @@ function Scalar({ value, locale }: { value: unknown; locale: Locale }) {
 }
 
 function Fields({ data, locale, depth }: { data: Record<string, unknown>; locale: Locale; depth: number }) {
+  const labels = useContext(FieldLabels);
   const entries = Object.entries(data);
   return <div className="asset-fields">
     {entries.filter(([, value]) => !nested(value)).map(([key, value]) =>
       <div className="asset-field" key={key}>
-        <span title={key}>{label(key, locale)}</span><div><Scalar value={value} locale={locale} /></div>
+        <span title={key}>{labels.get(key) ?? key}</span><div><Scalar value={value} locale={locale} /></div>
       </div>)}
     {entries.filter(([, value]) => nested(value)).map(([key, value]) =>
       <Branch key={key} name={key} value={value} depth={depth + 1} locale={locale} />)}
@@ -90,35 +99,46 @@ function Fields({ data, locale, depth }: { data: Record<string, unknown>; locale
 
 function Branch({ name, value, depth, locale }: { name: string; value: unknown; depth: number; locale: Locale }) {
   const [open, setOpen] = useState(false);
+  const labels = useContext(FieldLabels);
   return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary title={name}>{label(name, locale)}{Array.isArray(value) && <span> {value.length}</span>}</summary>
+    <summary title={name}>{labels.get(name) ?? name}{Array.isArray(value) && <span> {value.length}</span>}</summary>
     {open && <PreviewValue value={value} locale={locale} depth={depth} />}
   </details>;
 }
 
-function RecordView({ row, locale, depth }: { row: Record<string, unknown>; locale: Locale; depth: number }) {
-  const heading = ["finding", "title", "name", "excerpt"].find(key => typeof row[key] === "string" && row[key]);
-  const body = heading && ["value", "description", "text", "content"].find(key => typeof row[key] === "string" && row[key]);
-  const link = Array.isArray(row.sources) && row.sources.length === 1 ? webLink(row.sources[0]) : undefined;
-  const evidence = Array.isArray(row.evidence) && row.evidence.length > 0;
-  const rest = Object.fromEntries(Object.entries(row).filter(([key]) =>
-    key !== heading && key !== body && !(link && key === "sources") && !(evidence && key === "evidence") &&
-    !(heading && evidence && key === "key" && typeof row.key === "string")));
+function RecordView({ row, layout, locale, depth }: {
+  row: Record<string, unknown>; layout?: Record<string, unknown>; locale: Locale; depth: number;
+}) {
+  const labels = useContext(FieldLabels);
+  const field = (name: unknown) => typeof name === "string" && Object.hasOwn(row, name) ? name : undefined;
+  const textField = (name: unknown) => {
+    const key = field(name);
+    return key && typeof row[key] === "string" && row[key] ? key : undefined;
+  };
+  const heading = textField(layout?.title);
+  const body = textField(layout?.body);
+  const key = field(layout?.link);
+  const target = key && row[key];
+  const link = webLink(Array.isArray(target) && target.length === 1 ? target[0] : target);
+  const rest = Object.fromEntries(Object.entries(row).filter(([name]) =>
+    name !== heading && name !== body && !(link && name === key)));
   return <>
-    {heading && <h3>{String(row[heading])}</h3>}
-    {body && <p>{String(row[body])}</p>}
+    {heading && <h3 title={heading}>{String(row[heading])}</h3>}
+    {body && body !== heading && <p title={body}>{String(row[body])}</p>}
     <Fields data={rest} locale={locale} depth={depth} />
-    {(link || evidence) && <div className="asset-sources">
-      {link && <a href={link.href} target="_blank" rel="noopener noreferrer" title={link.href}>
-        {locale === "zh-CN" ? "查看原文" : "View source"} ↗
-      </a>}
-      {evidence && <Branch name="evidence" value={row.evidence} depth={depth + 1} locale={locale} />}
+    {link && key && key !== heading && key !== body && <div className="asset-link">
+      <a href={link.href} target="_blank" rel="noopener noreferrer" title={link.href}>
+        {caption(layout?.linkLabel) ?? labels.get(key) ?? key} ↗
+      </a>
     </div>}
   </>;
 }
 
 const pageSize = 40;
-function PreviewValue({ value, locale, depth = 0 }: { value: unknown; locale: Locale; depth?: number }) {
+function PreviewValue({ value, locale, depth = 0, layout }: {
+  value: unknown; locale: Locale; depth?: number; layout?: Record<string, unknown>;
+}) {
+  const labels = useContext(FieldLabels);
   const [limit, setLimit] = useState(pageSize);
   const zh = locale === "zh-CN";
   if (!nested(value)) return <Scalar value={value} locale={locale} />;
@@ -127,19 +147,19 @@ function PreviewValue({ value, locale, depth = 0 }: { value: unknown; locale: Lo
   if (!Array.isArray(value) || !value.length) return <p>{zh ? "暂无内容" : "No content"}</p>;
   const rows = value.slice(0, limit);
   const columns = object(rows[0]) ? Object.keys(rows[0]) : [];
-  const table = columns.length > 0 && columns.length <= 8 && rows.length > 1 && rows.every(row =>
+  const table = !layout && columns.length > 0 && columns.length <= 8 && rows.length > 1 && rows.every(row =>
     object(row) && Object.keys(row).length === columns.length && columns.every(key =>
       Object.hasOwn(row, key) && !nested(row[key]) && String(row[key]).length <= 100));
   return <>
     {table ? <div className="asset-table-scroll"><table>
-      <thead><tr>{columns.map(key => <th scope="col" key={key} title={key}>{label(key, locale)}</th>)}</tr></thead>
+      <thead><tr>{columns.map(key => <th scope="col" key={key} title={key}>{labels.get(key) ?? key}</th>)}</tr></thead>
       <tbody>{rows.map((row, i) => <tr key={i}>{columns.map(key => <td key={key}>
         <Scalar value={row[key]} locale={locale} />
       </td>)}</tr>)}</tbody>
     </table></div> : <ol className="asset-records">
       {rows.map((item, i) => <li key={i}>
         {object(item) && Object.keys(item).length
-          ? <RecordView row={item} locale={locale} depth={depth + 1} />
+          ? <RecordView row={item} layout={layout} locale={locale} depth={depth + 1} />
           : <PreviewValue value={item} locale={locale} depth={depth + 1} />}
       </li>)}
     </ol>}
@@ -155,18 +175,21 @@ export function StructuredPreview({ content, truncated, locale, raw }: {
   const zh = locale === "zh-CN";
   const [json, setJson] = useState(false);
   const [index, setIndex] = useState(0);
-  const entries = Array.isArray(content) ? [] : Object.entries(content);
+  const { spec, labels } = previewHints(content);
+  const entries = Array.isArray(content) ? [] : Object.entries(content).filter(([key]) => !spec || key !== "$preview");
   const groups = entries.filter(([, value]) => nested(value));
   const summary = Object.fromEntries(entries.filter(([, value]) => !nested(value)));
   const group = groups[index] ?? groups[0];
-  const coverage = !Array.isArray(content) && object(content.coverage) ? content.coverage : undefined;
-  const counts = coverage ? Object.entries(coverage).filter(([, value]) => typeof value === "number" && value > 0).slice(0, 5) : [];
-  return <div className="asset-structured">
+  const layout = group && object(spec?.groups) && Object.hasOwn(spec.groups, group[0]) ? spec.groups[group[0]] : undefined;
+  const metrics = groups.find(([key]) => key === spec?.summary && key !== group?.[0])?.[1];
+  const values = object(metrics) ? Object.entries(metrics).filter(([, value]) =>
+    typeof value === "boolean" || typeof value === "number").slice(0, 8) : [];
+  return <FieldLabels.Provider value={labels}><div className="asset-structured">
     <div className="asset-group-bar">
       {groups.length ? groups.map(([key, value], i) =>
         <button type="button" key={key} title={key} aria-pressed={!json && i === index}
           onClick={() => { setIndex(i); setJson(false); }}>
-          {label(key, locale)}{Array.isArray(value) && <span> {value.length}</span>}
+          {labels.get(key) ?? key}{Array.isArray(value) && <span> {value.length}</span>}
         </button>) : <button type="button" aria-pressed={!json} onClick={() => setJson(false)}>{zh ? "内容" : "Content"}</button>}
       <button type="button" aria-pressed={json} onClick={() => setJson(true)}>JSON</button>
     </div>
@@ -175,15 +198,15 @@ export function StructuredPreview({ content, truncated, locale, raw }: {
       {json ? <pre>{raw ?? JSON.stringify(content, null, 2)}</pre> :
         group ? <>
           <Fields data={summary} locale={locale} depth={0} />
-          {coverage && group[0] !== "coverage" && (counts.length > 0 || coverage.exhaustive === false) &&
-            <div className="asset-coverage">
-              {counts.map(([key, value]) => <span key={key} title={key}>{label(key, locale)} <strong>{String(value)}</strong></span>)}
-              {coverage.exhaustive === false && <span className="asset-partial">{zh ? "非穷尽" : "Non-exhaustive"}</span>}
-            </div>}
-          <PreviewValue value={group[1]} locale={locale} />
-        </> : <PreviewValue value={content} locale={locale} />}
+          {values.length > 0 && <div className="asset-metrics">
+            {values.map(([key, value]) => <span key={key} title={key}>{labels.get(key) ?? key} <strong>
+              <Scalar value={value} locale={locale} />
+            </strong></span>)}
+          </div>}
+          <PreviewValue value={group[1]} locale={locale} layout={object(layout) ? layout : undefined} />
+        </> : <PreviewValue value={Array.isArray(content) ? content : summary} locale={locale} />}
     </div>
-  </div>;
+  </div></FieldLabels.Provider>;
 }
 
 export function AssetContentPreview({ asset, title, locale, scope }: {

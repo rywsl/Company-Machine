@@ -485,9 +485,9 @@ test("asset content is lazy, scoped, scrubbed and bounded on both stores", async
       const request = (path: string, token = "viewer") => app.fetch(new Request("http://remote.example/api/web/" + path,
         { headers: { authorization: "Bearer " + token } }));
       const detail = (id: string, scope = "", token = "viewer") => request("assets/" + id + "/content" + scope, token);
-      const fields = { topic: "survey", focus: "人均 80 元/人", coverage: { complete: false }, evidence: { count: 1 },
+      const fields = { $preview: { version: 1, labels: { focus: "Objective" } }, topic: "survey", focus: "人均 80 元/人", coverage: { complete: false }, evidence: { count: 1 },
         insights: [{ title: "Observation", source: "https://example.org/note?id=1", replies: [null, 0, "a/b"] }] };
-      await add("result:1", own, { ...fields, schema: "test", machine_output: true, portId: "out", validation_epoch: "e1",
+      await add("result:1", own, { ...fields, $preview: { ...fields.$preview, token: "hidden" }, schema: "test", machine_output: true, portId: "out", validation_epoch: "e1",
         apiKey: "hidden", insights: [{ ...fields.insights[0], source: "https://hidden:hidden@example.org/note?id=1&access_token=hidden&sig=hidden#session=hidden", cookies: "hidden" }],
         evidence: { ...fields.evidence, session_id: "hidden", accountId: "hidden", path: "C:\\hidden\\file", comment: "Bearer hidden",
           progress: "返回会话 01234567-89ab-cdef-0123-456789abcdef，已停止" } });

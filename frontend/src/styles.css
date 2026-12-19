@@ -3816,7 +3816,7 @@ html:has(.asset-preview-modal-backdrop[open]) { overflow: hidden; }
 }
 .asset-document a, .asset-document summary { color: var(--blue); }
 .asset-document a { text-underline-offset: 3px; }
-.asset-coverage {
+.asset-metrics {
   display: flex;
   gap: 6px 20px;
   flex-wrap: wrap;
@@ -3824,12 +3824,11 @@ html:has(.asset-preview-modal-backdrop[open]) { overflow: hidden; }
   color: var(--muted);
   font-size: 13px;
 }
-.asset-coverage strong { color: var(--ink); margin-left: 3px; }
-.asset-partial { color: var(--amber); }
-.asset-sources { margin-top: 6px; font-size: 13px; }
-.asset-sources > a { float: right; text-decoration: none; }
-.asset-sources > a:hover { text-decoration: underline; }
-.asset-sources::after { content: ""; display: block; clear: both; }
+.asset-metrics strong { color: var(--ink); margin-left: 3px; }
+.asset-link { margin-top: 6px; font-size: 13px; }
+.asset-link > a { float: right; text-decoration: none; }
+.asset-link > a:hover { text-decoration: underline; }
+.asset-link::after { content: ""; display: block; clear: both; }
 .asset-document summary { cursor: pointer; font-size: 13px; }
 .asset-document details[open] > summary { margin-bottom: 6px; }
 .asset-fields { display: grid; gap: 8px; }
