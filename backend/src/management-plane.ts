@@ -6,6 +6,7 @@ import { ExecutionPlane } from "./execution-plane";
 import { configuredCapacity } from "./execution-model";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid } from "./legacy/foundation";
+import { sqlWriterIdentity } from "./management-writer";
 import { CommandLedger, managementSchema, rejectManagement, requiredId } from "./management-command";
 import type { SqliteStore } from "./db";
 import type { AsyncBusinessStore } from "./async-db";
@@ -119,7 +120,8 @@ export class ManagementPlane {
     try {
       if(this.mode==="ha" && (db.dialect==="sqlite"||blob.kind==="local"||secret.kind==="local"))
         rejectManagement("MANAGEMENT_HA_PROVIDERS_REQUIRED");
-      const ledger=this.options.ledger?.()??new CommandLedger(db);
+      const ledger=this.options.ledger?.()??new CommandLedger(db,this.mode==="ha"?sqlWriterIdentity:undefined);
+      if(db.dialect!=="sqlite" && !(await ledger.status()).writer)rejectManagement("MANAGEMENT_FENCED");
       const resources=new ResourceManager(ledger,blob,{businessCatalog:this.options.ledger?"provider":"local",notify,prioritize:(...args)=>plane.prioritize(...args)});
       const plane:ExecutionPlane=new ExecutionPlane({db,blob,root,commands:ledger,mode:this.mode,hostId:env.MAO_EXECUTION_HOST_ID,
         localCapacity:await configuredCapacity(env.MAO_NODE_CAPABILITIES),

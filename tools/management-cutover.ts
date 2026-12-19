@@ -20,7 +20,7 @@ const mismatch=():never=>rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
 
 export async function freezeAuthority(ledger:CommandLedger) {
   const status=await ledger.status();
-  if(status.writer)await ledger.freeze(status.epoch);
+  if(status.phase==="active")await ledger.freeze(status.epoch);
   return ledger.db.transaction(frozenAuthorityReceipt);
 }
 
@@ -125,7 +125,7 @@ async function main() {
   const storage=createAsyncStorageProviders({root,env});
   try {
     const db=AsyncProviderStateDatabase.from(storage.state);
-    const guard=env.MAO_DEPLOYMENT_MODE==="ha"&&action==="activate"?(await import("../backend/src/management-writer")).sqlWriterIdentity:undefined;
+    const guard=env.MAO_DEPLOYMENT_MODE==="ha"?(await import("../backend/src/management-writer")).sqlWriterIdentity:undefined;
     const ledger=new CommandLedger(db,guard);
     const flags=[destination,...extra];
     if(action==="freeze"){

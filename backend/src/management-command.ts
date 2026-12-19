@@ -1,4 +1,4 @@
-import { matchesSqlWriter, registerSqlWriter, type SqlWriterProbe } from "./management-writer";
+import { matchesSqlWriter, registerSqlWriter, requiresSqlWriter, type SqlWriterProbe } from "./management-writer";
 import { ProviderError } from "./provider-errors";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, canonicalJson, digestBytes, randomUuid } from "./legacy/foundation";
@@ -85,16 +85,20 @@ export class CommandLedger {
   private opening?:Promise<void>;
   private expected?:string;
   private writerRejected=false;
+  private pendingHold?:Promise<void>;
+  private requiresProbe=false;
   constructor(readonly db: DB,private readonly probe?:SqlWriterProbe) {}
 
   private async writerMatches(db:DB,current:string) {
-    if(!this.probe)return true;
-    if(this.writerRejected)return false;
-    if(await matchesSqlWriter(db,current,this.probe))return true;
-    this.writerRejected=true;
-    // Reject this transaction before any action. Persist the hold in a separate
-    // transaction after rollback, since the rejected write cannot commit a freeze.
-    void this.freeze(current).catch(()=>{ /* a read-only or disconnected writer stays ineligible */ });
+    if(!this.probe)return !this.requiresProbe;
+    if(!this.writerRejected) {
+      try { if(await matchesSqlWriter(db,current,this.probe))return true; }
+      catch { /* An unavailable identity cannot authorize writes. */ }
+      this.writerRejected=true;
+    }
+    // A failing command must roll back its own transaction. Persist the hold
+    // separately and retry on the next check if the writer is still read-only.
+    this.pendingHold??=this.freeze(current).catch(()=>{}).finally(()=>{this.pendingHold=undefined;});
     return false;
   }
 
@@ -103,27 +107,50 @@ export class CommandLedger {
   }
 
   private async init() {
+    const bind=async(db:DB,row:Authority)=>{
+      this.expected=epoch(row);
+      // A non-HA process cannot downgrade this epoch. An activation changes
+      // the epoch, so a cached admission never covers a subsequent writer.
+      this.requiresProbe=!this.probe && await requiresSqlWriter(db,row.incarnation);
+    };
     const initialize=async(db:DB)=>{
       for (const sql of managementSchema) await db.exec(sql);
       const bootstrap=async(tx:DB)=>{
-        const seed=randomUuid();
+        const seed=(this.probe?"ha-":"")+randomUuid();
         await tx.query(insertIgnore(tx.dialect ?? "sqlite","management_authority",
           ["id","incarnation","generation","phase","changed_at"],["id"])).run(1,seed,1,"active",await dbNow(tx));
         const row=(await tx.query<Authority>(authorityQuery).get())!;
-        this.expected=epoch(row);
-        if(this.probe && row.incarnation===seed)await registerSqlWriter(tx,this.expected,this.probe);
+        if(row.incarnation===seed) {
+          if(await tx.query(`SELECT 1 WHERE EXISTS(SELECT 1 FROM management_fences)
+            OR EXISTS(SELECT 1 FROM management_commands) OR EXISTS(SELECT 1 FROM management_intents)
+            OR EXISTS(SELECT 1 FROM management_effects) OR EXISTS(SELECT 1 FROM management_authority WHERE id<>1)`).get())
+            rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
+          if(this.probe)await registerSqlWriter(tx,epoch(row),this.probe);
+        }
+        await bind(tx,row);
       };
-      if(this.probe)await db.transaction(bootstrap);
-      else await bootstrap(db);
+      if(db.dialect==="sqlite")await bootstrap(db);
+      else await db.transaction(bootstrap);
     };
-    if(this.db.dialect!=="sqlite")return initialize(this.db);
+    if(this.db.dialect!=="sqlite") {
+      const ready=await this.db.query(this.db.dialect==="postgres"
+        ? `SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN
+          ('management_authority','management_commands','management_intents','management_fences','management_effects')`
+        : `SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name IN
+          ('management_authority','management_commands','management_intents','management_fences','management_effects')`).get();
+      if(Number(ready?.n)===managementSchema.length) {
+        const row=await this.db.query<Authority>(authorityQuery).get();
+        if(row)return bind(this.db,row);
+      }
+      return initialize(this.db);
+    }
     for(let attempt=0;;attempt++) {
       try {
         const ready=await this.db.query(`SELECT COUNT(*) AS n FROM sqlite_schema WHERE type='table' AND name IN
           ('management_authority','management_commands','management_intents','management_fences','management_effects')`).get();
         if(Number(ready?.n)===managementSchema.length) {
           const row=await this.db.query<Authority>(authorityQuery).get();
-          if(row){this.expected=epoch(row);return;}
+          if(row)return await bind(this.db,row);
         }
         // This work contains only repeatable DDL and the singleton insert.
         await this.db.transaction(initialize);
@@ -151,7 +178,15 @@ export class CommandLedger {
       return {epoch:epoch(row),phase:row.phase,writer:row.phase==="active" && epoch(row)===this.expected
         && await this.writerMatches(db,epoch(row))};
     };
-    return this.probe?this.db.transaction(read):read(this.db);
+    const status=await (this.probe?this.db.transaction(read):read(this.db));
+    // Only wait once the read transaction has released its SQL connection.
+    if(this.writerRejected && status.phase==="active" && status.epoch===this.expected) {
+      await this.pendingHold;
+      const row=await this.db.query<Authority>(authorityQuery).get();
+      if(!row)rejectManagement("MANAGEMENT_FENCED");
+      return {epoch:epoch(row),phase:row.phase,writer:false};
+    }
+    return status;
   }
 
   /** Maintenance only. Proof is supplied by the operator's trusted failover procedure, never by a worker. */
@@ -172,7 +207,8 @@ export class CommandLedger {
     return writeTransaction(database,async db=>{
       const row=(await db.query<Authority>(authorityQuery+lockSuffix(db)).get())!;
       if (row.phase!=="frozen" || epoch(row)!==expectedEpoch) rejectManagement("MANAGEMENT_FENCED");
-      const id=randomUuid(),now=await dbNow(db);
+      if(!this.probe && await requiresSqlWriter(db,row.incarnation))rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
+      const id=(this.probe?"ha-":"")+randomUuid(),now=await dbNow(db);
       const next=id+"."+(Number(row.generation)+1);
       // A proven-contiguous primary can adopt an unsent outbox entry. claimEffect still
       // checks current permissions and payload. Never transfer a live or historical claim.

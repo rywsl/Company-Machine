@@ -9,6 +9,7 @@
 - 实现：`backend/src/management-command.ts#CommandLedger`
 - 实现：`backend/src/management-writer.ts#sqlWriterIdentity`
 - 实现：`backend/src/management-writer.ts#registerSqlWriter`
+- 实现：`backend/src/management-writer.ts#requiresSqlWriter`
 - 实现：`backend/src/management-writer.ts#matchesSqlWriter`
 - 实现：`backend/src/db.ts#SqliteStore`
 - 实现：`backend/src/management-command.ts#lockResources`
@@ -45,7 +46,7 @@
 
 管理工作区保留初始共享版本和私有草稿头。提交、领取与裁决前重新检查已登记的上游依赖及目标引用。对已登记的项目、工位及业务，系统按实际归属自动核对生产目录摘要，包括工位配置、有效资源授权、技能版本、匹配的 Harness 配置与活动运行修订。裁决基线只包含摘要，不包含凭据或账号。竞争修订进入同一裁决案件，新增候选使旧领取失效。领取限时 60 秒，决议再次核验管理代次、基线和候选。资源目录不直接激活生产配置，正式生效仍须业务审批。
 
-HA 的写端指纹以 `writer:` 为前缀保存在 `management_fences`，和普通资源锁的 `sha256:` 命名空间独立。首次建立管理身份或受信维护激活时，在同一事务中登记数据库实例指纹与权威代次。每次核验通过同一 SQL 连接检查可写性与指纹。已存在的权威缺少指纹时不自动补签。检测到不匹配后，当前控制面立即停止授权，独立事务尝试持久化冻结与在途核对。数据库不可达时拒绝写入。新权威必须核对恢复收据并确认旧写端已隔离、历史连续。相同实例标识的历史回退仍依赖数据库或恢复流程发现，不能凭指纹自动证明复制连续。
+HA 的写端指纹以 `writer:` 为前缀保存在 `management_fences`，和普通资源锁的 `sha256:` 命名空间独立。首次建立管理身份或受信维护激活时，在同一事务中登记数据库实例指纹与权威代次。每次核验通过同一 SQL 连接检查可写性与指纹。已存在的权威缺少指纹时不自动补签。新 HA 权威标识包含 `ha-` 前缀，旧标识通过已有写端指纹识别。未启用核验的进程无权写入、领取或重新激活此类数据库，也不会因普通请求误冻结仍正常工作的其他控制面。仅当账本不存在历史命令、动作、锁或其他身份时允许首次生成身份。检测到不匹配或探测异常后，当前控制面立即停止授权，独立事务尝试持久化冻结与在途核对。数据库不可达时拒绝写入。新权威必须核对恢复收据并确认旧写端已隔离、历史连续。相同实例标识的历史回退仍依赖数据库或恢复流程发现，不能凭指纹自动证明复制连续。
 
 会话检出、写入及重放回执时重新核对继承依赖的项目和业务归属。已开放或转人工案件的后续共享提交即使基线最新，也须作为候选加入原案件。私有草稿仍可编辑。裁决会话重读已变化的依赖时刷新案件基线和代次，保留管理员有效领取。所有候选均核对完整后才能直接结案。预览超过 100 个文件、24 KiB 内容或含不可读二进制时，标记 `complete=false`，保留转人工入口。
 
@@ -54,6 +55,11 @@ HA 的写端指纹以 `writer:` 为前缀保存在 `management_fences`，和普�
 同键异参拒绝。动作超期后不能直接重领。只有外部证据可以结算待核对的动作。数据库回退后须重建管理代次。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/management-writer.test.ts#omitting HA mode cannot authorize management, claim an effect or downgrade a frozen writer`
+- 验收：`backend/tests/management-writer.test.ts#HA recovery retains the writer requirement with a missing marker or a legacy incarnation`
+- 验收：`backend/tests/management-writer.test.ts#a missing authority row cannot silently bootstrap over an existing ledger`
+- 验收：`backend/tests/management-writer.test.ts#an inconclusive writer probe persists a hold and quarantines already dispatched work`
 
 - 验收：`backend/tests/management-core.test.ts#HA writer replacement suspends both commands and pending effects until verified activation`
 

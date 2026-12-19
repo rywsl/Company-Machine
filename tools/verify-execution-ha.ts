@@ -60,6 +60,18 @@ if(argv[0]==="child") {
   };
   try {
     for(const id of ["A","B","C"]) await start(id);
+    const {BunSqlStateProvider}=await import("../backend/src/storage-bun-sql");
+    const {AsyncProviderStateDatabase}=await import("../backend/src/state-database");
+    const {CommandLedger}=await import("../backend/src/management-command");
+    const accidental=new CommandLedger(AsyncProviderStateDatabase.from(new BunSqlStateProvider(provider)));
+    try {
+      const state=await accidental.status();
+      requireTest(!state.writer && state.phase==="active","An unguarded process can downgrade HA");
+      let entered=false;
+      const denied=await accidental.run({scope:"ha",requestId:run,operation:"probe",actor:"fixture",input:{}},
+        async()=>{entered=true;return {result:false};}).then(()=>false,error=>error?.code==="MANAGEMENT_FENCED");
+      requireTest(denied&&!entered,"An unguarded command reached the database");
+    } finally {await accidental.db.close();}
     const hosts=await Promise.all(controllers.map((_,i)=>call(i,"hosts")));
     requireTest(hosts.every(h=>h.items.filter((item:any)=>item.state==="ready").length===3),"Shared hosts missing");
     const key="project:"+run;
@@ -121,7 +133,7 @@ if(argv[0]==="child") {
     const secondView=await call(2,"revisions/"+secondRevision.result.revisionId+"?path=version.txt");
     requireTest(secondView.files["version.txt"]==="v2","Survivors diverged");
     console.log(JSON.stringify({platform:process.platform,bun:Bun.version,provider,controllers:3,stopped:1,
-      committedReplays:2,postFailureDecisions:1,concurrentSessions:3,retainedCandidates:2,validArbitrators:1,
+      unguardedWriterRejected:true,committedReplays:2,postFailureDecisions:1,concurrentSessions:3,retainedCandidates:2,validArbitrators:1,
       replayedArbitrationDecisions:1,verifiedSharedStorage:["SQL","S3","OpenBao"]}));
   } finally {
     for(const child of children) if(child.exitCode===null) child.kill();

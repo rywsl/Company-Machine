@@ -421,7 +421,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (!(await authority.status()).writer) throw new FactoryError("MANAGEMENT_FENCED","管理写入已冻结，请先核对恢复点");
   };
   const storePromise = (async()=>{
-    if(ha) await checkAuthority();
+    if(ha || db.dialect!=="sqlite") await checkAuthority();
     const store=await AsyncBusinessStore.open(db,{graphShadowProvider,harnessDirectory});
     await checkAuthority();
     store.fenceWrites(tx=>authority.authority(tx));

@@ -21,6 +21,13 @@ export async function sqlWriterIdentity(tx:DB) {
 // This namespace cannot collide with ordinary sha256: resource locks. It is
 // covered by the existing whole-database cutover receipt, including the epoch.
 const marker=(epoch:string,identity:string)=>"writer:"+digestBytes(canonicalBytes([epoch,identity])).slice(7);
+// The prefix survives accidental loss of the fingerprint. Older HA installations
+// have an ordinary UUID and can still be recognized by their writer marker.
+export async function requiresSqlWriter(tx:DB,incarnation:string) {
+  return incarnation.startsWith("ha-") ||
+    !!await tx.query("SELECT 1 FROM management_fences WHERE lock_id LIKE 'writer:%' LIMIT 1").get();
+}
+
 export async function registerSqlWriter(tx:DB,epoch:string,probe:SqlWriterProbe) {
   const identity=await probe(tx);
   if(!identity) throw new FactoryError("MANAGEMENT_RECOVERY_REQUIRED","当前数据库没有可确认的写端");
