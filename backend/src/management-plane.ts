@@ -68,6 +68,8 @@ async function payload(request:Request) {
 export class ManagementPlane {
   readonly mode:"distributed"|"ha"|"local";
   private pending?:ReturnType<ManagementPlane["initialize"]>;
+  private gitTimer?:ReturnType<typeof setInterval>;
+  private fetching?:Promise<void>;
   private stopped=false;
   private closing?:Promise<void>;
   constructor(private options:Configuration) {
@@ -91,8 +93,13 @@ export class ManagementPlane {
         recordReceipt:recordExecutionHistory,authorityEpoch:tx=>ledger.authority(tx),onConflict:async(target,ids)=>{await resources.contention(target,ids);}});
       await resources.open();
       await ledger.recoverEffects();
+      const {createGitGateway}=await import("./git-gateway");
+      const git=await createGitGateway(db,blob,secret,root,ledger,resources);
       await plane.start();
-      return {db,ledger,resources,plane};
+      if(!this.stopped) this.gitTimer=setInterval(()=>{
+        this.fetching??=git.syncDue().then(()=>undefined).catch(()=>undefined).finally(()=>{this.fetching=undefined;});
+      },60_000);
+      return {db,ledger,resources,plane,git};
     } catch (error) {if(this.options.ownsDatabase) await db.close();throw error;}
   }
   start() {
@@ -104,11 +111,16 @@ export class ManagementPlane {
     return this.closing??=(async()=>{
       const value=await this.pending?.catch(()=>undefined);
       if(!value) return;
-      await value.plane.close();
+      clearInterval(this.gitTimer);
+      await Promise.all([value.plane.close(),this.fetching]);
       if(this.options.ownsDatabase) await value.db.close();
     })();
   }
   async execution(){return (await this.start()).plane;}
+  async smartGit(request:Request) {
+    if (!new URL(request.url).pathname.startsWith("/git/")) return notFound();
+    return await (await this.start()).git.handle(request,false)??notFound();
+  }
   async node(request:Request) {
     if(this.mode==="local") return notFound();
     return (await this.execution()).node(request);
@@ -120,7 +132,8 @@ export class ManagementPlane {
   async admin(request:Request,allowed:boolean) {
     if(!allowed || request.headers.has("x-mao-host") || /^Node /i.test(request.headers.get("authorization")??""))return json({code:"FORBIDDEN_ROLE"},403);
     try {
-      const {resources,db,ledger,plane}=await this.start();
+      const {resources,db,ledger,plane,git}=await this.start();
+      if(new URL(request.url).pathname.startsWith("/api/v1/git/"))return await git.handle(request,true)??notFound();
       const nodeResponse=await plane.admin(request);
       if(nodeResponse)return nodeResponse;
       const url=new URL(request.url);

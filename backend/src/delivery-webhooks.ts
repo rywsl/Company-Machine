@@ -4,7 +4,53 @@ import type { EventBus } from "./event-bus";
 import type { SqliteStore } from "./db";
 import type { SecretProvider } from "./providers";
 import type { AsyncBusinessStore } from "./async-db";
+import { CommandLedger, dbNow, fingerprint, lockResources, lockSuffix, rejectManagement } from "./management-command";
+import type { AsyncStateDatabase } from "./state-database";
 import { SystemClock, type Clock } from "./legacy/foundation";
+
+type LedgerSource=()=>Promise<CommandLedger>;
+class DeliveryUncertain extends Error {}
+
+// The delivery outbox is committed with the event. Fence the physical HTTP request separately.
+// A crash after a successful remote write must never cause the lease sweeper to issue it again.
+export async function sendWebhook(ledgerSource:LedgerSource|undefined,request:typeof fetch,subscription:DeliveryWebhookSubscription,
+  id:string,token:string,init:RequestInit) {
+  if(!ledgerSource)return request(subscription.targetUrl,init);
+  const ledger=await ledgerSource();
+  const target="delivery:"+id;
+  const spec={kind:"webhook",target,payload:{body:fingerprint(init.body),url:fingerprint(subscription.targetUrl),subscription:subscription.id}};
+  const authorize=async(db:AsyncStateDatabase)=>{
+    await lockResources(db,[target]);
+    const row=await db.query(`SELECT d.claim_token,d.claim_until,w.target_url,w.secret_ref,w.auth_kind FROM deliveries d
+      JOIN delivery_webhooks w ON d.subscription_id=w.id WHERE d.id=? AND w.id=? AND d.status='delivering' AND w.enabled=1`+lockSuffix(db))
+      .get(id,subscription.id);
+    if(!row||row.claim_token!==token||!(Date.parse(row.claim_until)>await dbNow(db))||row.target_url!==subscription.targetUrl||row.secret_ref!==subscription.secretRef||row.auth_kind!==subscription.authKind)
+      rejectManagement("MANAGEMENT_WEBHOOK_REVOKED");
+    init.signal?.throwIfAborted();
+  };
+  const {result}=await ledger.run({requestId:token,scope:target,operation:"delivery.dispatch",actor:"delivery",input:spec.payload},async ctx=>{
+    const prior=await ctx.db.query("SELECT state,spec_hash FROM management_effects WHERE operation='webhook' AND target_id=? AND state IN ('confirmed','uncertain','dispatching')"+lockSuffix(ctx.db)).all(target);
+    if(prior.some(item=>item.state==="confirmed"&&item.spec_hash===fingerprint(spec.payload)))return {result:{id:"",confirmed:true}};
+    if(prior.length)throw new DeliveryUncertain();
+    return {result:{id:await ctx.effect(spec),confirmed:false}};
+  },authorize);
+  if(result.confirmed)return new Response(null,{status:204});
+  const claim=await ledger.claimEffect(result.id,spec,authorize,(subscription.timeoutSeconds+30)*1000);
+  let response:Response;
+  try {
+    response=await request(subscription.targetUrl,{...init,redirect:"error"});
+  }catch {
+    await ledger.finishEffect(claim,"uncertain").catch(()=>undefined);
+    throw new DeliveryUncertain();
+  }
+  try {
+    await ledger.finishEffect(claim,response.ok?"confirmed":"failed","http:"+response.status);
+  } catch {
+    // Retain the dispatching record. Expiry enters reconciliation, never a fresh send.
+    throw new DeliveryUncertain();
+  }
+  return response;
+}
 
 export type DeliveryAuthKind = "hmac-sha256" | "bearer";
 export type DeliveryStatus = "queued" | "delivering" | "delivered" | "failed" | "cancelled";
@@ -97,6 +143,7 @@ export class DeliveryWebhookManager {
     private readonly secrets: SecretProvider,
     private readonly fetcher: typeof fetch = fetch,
     clock: Clock = new SystemClock(),
+    private readonly ledger?:LedgerSource,
   ) {
     this.clock = clock;
     this.ensureSchema();
@@ -384,10 +431,11 @@ export class DeliveryWebhookManager {
       let result: Response;
       let summary: string;
       try {
-        result = await this.fetcher(subscription.targetUrl, { method: "POST", headers, body, signal: controller.signal });
+        result = await sendWebhook(this.ledger,this.fetcher,subscription,record.id,token,{ method: "POST", headers, body, signal: controller.signal });
         summary = redact((await result.text()).replaceAll(secret, "[REDACTED]").replace(/[\r\n]+/g, " ")).slice(0, 500);
         controller.signal.throwIfAborted();
-      } catch {
+      } catch (error) {
+        if(error instanceof DeliveryUncertain){settle(token,{status:"failed",error:"result_unknown"});return;}
         fail(controller.signal.aborted ? "delivery request interrupted" : "delivery request failed");
         return;
       } finally { clearTimeout(timer); }
@@ -412,7 +460,7 @@ export class AsyncDeliveryWebhookManager {
   private wakeRequested = false;
   private closed = false;
 
-  constructor(private readonly store: AsyncBusinessStore, private readonly secrets: SecretProvider, private readonly fetcher: typeof fetch = fetch) {
+  constructor(private readonly store: AsyncBusinessStore, private readonly secrets: SecretProvider, private readonly fetcher: typeof fetch = fetch, private readonly ledger?:LedgerSource) {
     this.unsubscribe = store.onEvent(() => this.wake());
     this.poller = setInterval(() => this.wake(), 1_000);
     (this.poller as unknown as { unref?(): void }).unref?.();
@@ -620,10 +668,14 @@ export class AsyncDeliveryWebhookManager {
     let outcome: { status: number; ok: boolean; summary: string };
     try {
       controller.signal.throwIfAborted();
-      const response = await this.fetcher(subscription.targetUrl, { method: "POST", headers, body, signal: controller.signal });
+      const response = await sendWebhook(this.ledger,this.fetcher,subscription,record.id,token,{ method: "POST", headers, body, signal: controller.signal });
       const summary = redact((await response.text()).replaceAll(secret, "[REDACTED]").replace(/[\r\n]+/g, " ")).slice(0, 500);
       outcome = { status: response.status, ok: response.ok, summary };
-    } catch {
+    } catch (error) {
+      if(error instanceof DeliveryUncertain){
+        await this.store.settleDelivery(record.id,token,{status:"failed",error:"result_unknown"},eventData);
+        return;
+      }
       await fail(controller.signal.aborted ? "delivery request interrupted" : "delivery request failed");
       return;
     } finally {

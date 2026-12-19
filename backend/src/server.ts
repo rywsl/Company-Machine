@@ -512,7 +512,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const browserWorkbench = new BrowserWorkbench(managedBrowser, store, storage.secret, id => dispatchOperatorRun(id), { publicOrigin: process.env.MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback });
   const events = new EventBus(store);
   const unsubscribeAuthorization = events.subscribe(event => browserWorkbench.onBusinessEvent(event));
-  const deliveries = new DeliveryWebhookManager(store, events, storage?.secret ?? new LocalSecretProvider(vault), globalThis.fetch, store.clock);
+  const deliveries = new DeliveryWebhookManager(store, events, storage?.secret ?? new LocalSecretProvider(vault), globalThis.fetch, store.clock, async () => (await management.start()).ledger);
   const runtimeRevisions = new RuntimeRevisionStore(store);
   const operatorSkills = new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString());
   const readPlatformSettings = () => {
@@ -744,6 +744,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }),
     readSecret: (ref) => storage.secret.get(ref),
     factoryEnv: { FACTORY_ROOT: storageRoot, FACTORY_DB_PATH: databasePath(store.legacyPath), BUSINESS_DB_PATH: databasePath(store.dbPath) },
+    arbitrationLedger: async () => (await management.start()).ledger,
     fetchBusiness: (request) => {
       foremanMailboxRequests.add(request);
       return fetch(request);
@@ -1269,6 +1270,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const handleRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     if (url.pathname.startsWith(nodePath)) return management.node(request);
+    if (url.pathname.startsWith("/git/")) return management.smartGit(request);
     if (url.pathname === browserCallbackPath) return browserWorkbench.callback(request);
     if (archiveRoutesAvailable && isArchiveRoute(url.pathname)) return archiveRequest(request);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...defaultHeaders(), "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS", "access-control-allow-headers": "authorization,content-type,last-event-id,x-mao-csrf" } });

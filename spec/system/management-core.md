@@ -13,6 +13,7 @@
 - 实现：`backend/src/production-lineage.ts#freezeRunHistory`
 - 实现：`backend/src/production-lineage.ts#recordExecutionHistory`
 - 实现：`backend/src/production-lineage.ts#artifactHistory`
+- 实现：`backend/src/delivery-webhooks.ts#sendWebhook`
 - 实现：`backend/src/management-resources.ts#recordLineage`
 - 实现：`tools/management-inventory.ts#managementInventory`
 
@@ -43,6 +44,7 @@
 - 验收：`backend/tests/management-core.test.ts#draft heads keep their shared baseline and changed contracts invalidate a pending decision`
 - 验收：`backend/tests/management-core.test.ts#both control entrypoints share business SQL with host registration and independently reject node credentials`
 - 验收：`backend/tests/management-core.test.ts#run creation freezes release identities and links only recorded producers on both repositories`
+- 验收：`backend/tests/management-core.test.ts#lost webhook acknowledgements block retries until reconciliation and reuse confirmed results`
 
 ## 8. 错误示范与正确示范
 

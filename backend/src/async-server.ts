@@ -492,7 +492,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       projectId: project.id, systemId: project.businessSystemId, ...authoredProjectSourceReceipt(snapshot ? project.sources[0] : undefined),
     } : undefined;
   };
-  const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
+  const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret, globalThis.fetch, async () => (await management.start()).ledger));
   const objectiveEnabled = async () => (await readAssetFactoryConfig(asyncRoot))?.continuity?.enabled === true;
   let objectiveDispatches: ObjectiveTaskDispatchStore | undefined;
   let objectiveWorkers: OfflineObjectiveWorkers | undefined;
@@ -557,6 +557,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     ensureRuntime, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
     prepareHarnessImage: options.spawn || options.acpSpawn ? undefined : (profile, settings) => prepareHarnessImage(store, profile, settings),
     prepareSources,
+    arbitrationLedger: async () => (await management.start()).ledger,
     foremanFetch: (request) => {
       mailboxRequests.add(request);
       return fetch(request);
@@ -849,6 +850,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const serveRequest = async (request: Request, mailboxTransaction?: MailboxTransaction): Promise<Response> => {
     const url = new URL(request.url);
     if (url.pathname.startsWith(nodePath)) return management.node(request);
+    if (url.pathname.startsWith("/git/")) return management.smartGit(request);
     // Keep the async control plane reachable from clients that already use the
     // main API prefix while the legacy synchronous station routes are retired.
     if (url.pathname.startsWith("/api/v1/")) url.pathname = `/api/async/${url.pathname.slice("/api/v1/".length)}`;

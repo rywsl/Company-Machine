@@ -183,3 +183,29 @@ test("run creation freezes release identities and links only recorded producers 
     }finally{await store.close();}
   }
 });
+
+import { sendWebhook, type DeliveryWebhookSubscription } from "../src/delivery-webhooks";
+
+test("lost webhook acknowledgements block retries until reconciliation and reuse confirmed results",()=>withResources(async(r,db)=>{
+  const now="2026-10-10T12:00:00.000Z";
+  const subscription:DeliveryWebhookSubscription={id:"destination",businessSystemId:"business",eventTypes:["run.created"],authKind:"bearer",
+    enabled:true,targetUrl:"https://receiver.invalid/events",secretRef:"secret://fixture",createdAt:now,updatedAt:now,maxAttempts:5,backoffSeconds:1,timeoutSeconds:5};
+  await db.query("INSERT INTO delivery_webhooks(id,business_system_id,target_url,event_types,secret_ref,auth_kind,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)")
+    .run(subscription.id,subscription.businessSystemId,subscription.targetUrl,"[]",subscription.secretRef,subscription.authKind,now,now);
+  await db.query("INSERT INTO deliveries(id,subscription_id,event_id,event_type,payload,status,attempts,created_at,updated_at,claim_token,claim_until) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+    .run("item",subscription.id,"evt","run.created","{}","delivering",1,now,now,"first","2099-10-10T12:00:00.000Z");
+  let calls=0;
+  const send=(token:string)=>sendWebhook(async()=>r.ledger,async()=>{calls++;throw Error("lost response");},
+    subscription,"item",token,{body:"fixture",method:"POST"});
+  await expect(send("first")).rejects.toThrow();
+  const effect=await db.query("SELECT * FROM management_effects WHERE operation='webhook'").get();
+  expect(effect.state).toBe("uncertain");
+  await db.query("UPDATE deliveries SET claim_token=? WHERE id=?").run("next","item");
+  await expect(send("next")).rejects.toThrow();
+  expect(calls).toBe(1);
+  await r.ledger.reconcileEffect(effect.effect_id,"confirmed","proof:evt");
+  expect((await send("next")).status).toBe(204);
+  expect(calls).toBe(1);
+  await db.query("UPDATE delivery_webhooks SET enabled=0 WHERE id=?").run(subscription.id);
+  await expect(send("next")).rejects.toMatchObject({code:"MANAGEMENT_WEBHOOK_REVOKED"});
+}));

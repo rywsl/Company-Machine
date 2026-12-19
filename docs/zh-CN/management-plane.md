@@ -35,3 +35,9 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 
 通过 `GET /api/v1/releases?businessId=业务编号` 查看新运行的图版本、工位配置摘要、运行时修订和生产契约。该清单记录创建运行时的事实。未设置的修订显示为空，历史运行没有清单时不进行推定。
 通过 `GET /api/v1/lineage?resourceId=run:运行编号` 查询直接关联。使用返回的 source_id 或 target_id 继续追踪。可按 project、business、artifact、unit-run、task、allocation、host 或 node 前缀查询。
+
+## 投递结果核对
+
+若接收端断开且响应无法确认，投递失败详情显示 `result_unknown`。先查看 `GET /api/v1/effects`，按投递 ID 和对端事件号核对。
+管理员取得证据后向 `POST /api/v1/effects/{effectId}/reconcile` 提交 state（confirmed 或 failed）和 evidenceRef。确认已送达的投递再次处理时复用结果，确认未生效后才可重新发起。
+核对前不会再次发送同一投递。仅凭超时或管理员希望重试，无法推断对端是否已生效。
