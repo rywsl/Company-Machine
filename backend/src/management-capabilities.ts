@@ -1,4 +1,5 @@
 import { getActivePlatformSettings, type PlatformLocale } from "./platform-settings";
+import { baseLocale } from "../../shared/locales";
 import { prompts } from "./prompt-library";
 import { productionExamples } from "./production-arguments";
 import { resourceSchemas } from "./resource-arguments";
@@ -279,7 +280,7 @@ export const managementCapabilities = new Map(entries["zh-CN"].map((entry) => [e
 
 export function managementCapabilityDocument(query: { op?: string; prefix?: string }, available?: (entry: Capability) => boolean,
   locale: PlatformLocale = getActivePlatformSettings().promptLocale, library = prompts) {
-  const items = (library === prompts ? entries[locale] : capabilityEntries(locale, library)).filter(({ op }) => (!query.op || query.op === op) && (!query.prefix || op.startsWith(query.prefix)))
+  const items = (library === prompts ? entries[baseLocale(locale)] : capabilityEntries(locale, library)).filter(({ op }) => (!query.op || query.op === op) && (!query.prefix || op.startsWith(query.prefix)))
     .map(entry => ({ ...entry, ...(available && { available: available(entry) }) }));
   return {
     schema: "mao.management-capabilities/1",

@@ -1,5 +1,5 @@
 id: foreman.currentMessage
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 当前来信
@@ -38,3 +38,10 @@ content:
     {{message}}
 
     Keep the current business context and continue this turn.
+  ja-JP: "現在のメッセージ\n{{message}}\n\n業務の文脈を維持して今回の作業を続けてください。"
+  ko-KR: "현재 메시지\n{{message}}\n\n현재 업무 맥락을 유지하며 이번 작업을 계속하세요."
+  fr-FR: "Message actuel\n{{message}}\n\nConservez le contexte métier et poursuivez ce tour."
+  de-DE: "Aktuelle Nachricht\n{{message}}\n\nFahren Sie im aktuellen Geschäftskontext fort."
+  es-ES: "Mensaje actual\n{{message}}\n\nMantén el contexto de trabajo y continúa este turno."
+  pt-BR: "Mensagem atual\n{{message}}\n\nMantenha o contexto do trabalho e continue este turno."
+  ru-RU: "Текущее сообщение\n{{message}}\n\nПродолжайте работу, сохраняя текущий контекст."

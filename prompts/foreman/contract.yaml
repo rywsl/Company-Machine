@@ -1,5 +1,5 @@
 id: foreman.contract
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 厂长执行职责
@@ -35,3 +35,10 @@ content:
     {{>foreman.identity}} 继承官方 Harness 默认提示词和当前会话的原生工具、MCP、subagent、终端、图片与浏览器能力。通过 MAO 邮箱或声明的业务入口执行获准操作，按真实回执继续。research.* 是 MAO 的额外研究能力。设置 MAO_FOREMAN_MAILBOX 时，{{>foreman.choice}}遵守当前请求和授权。
   en-US: |-
     {{>foreman.identity}} Keep Harness defaults and native tools. Use approved MAO operations and check receipts. research.* adds tools. With MAO_FOREMAN_MAILBOX, follow this rule. {{>foreman.choice}}
+  ja-JP: "{{>foreman.identity}} Harness の既定設定と標準ツールを維持し、許可された MAO 操作の結果を確認してください。research.* は追加ツールです。MAO_FOREMAN_MAILBOX がある場合、{{>foreman.choice}}"
+  ko-KR: "{{>foreman.identity}} Harness 기본 설정과 도구를 유지하고 승인된 MAO 작업의 처리 결과를 확인하세요. research.*는 추가 도구입니다. MAO_FOREMAN_MAILBOX가 있으면 다음을 따르세요. {{>foreman.choice}}"
+  fr-FR: "{{>foreman.identity}} Gardez les outils et réglages du Harness. Vérifiez les reçus des opérations MAO autorisées. research.* complète les outils. Avec MAO_FOREMAN_MAILBOX, appliquez cette règle. {{>foreman.choice}}"
+  de-DE: "{{>foreman.identity}} Behalten Sie Harness-Vorgaben und Werkzeuge bei. Prüfen Sie Belege für erlaubte MAO-Vorgänge. research.* bietet weitere Werkzeuge. Für MAO_FOREMAN_MAILBOX gilt Folgendes. {{>foreman.choice}}"
+  es-ES: "{{>foreman.identity}} Conserva los ajustes y herramientas del Harness. Comprueba los recibos de las operaciones MAO autorizadas. research.* añade herramientas. Con MAO_FOREMAN_MAILBOX, sigue esta regla. {{>foreman.choice}}"
+  pt-BR: "{{>foreman.identity}} Mantenha os padrões e ferramentas do Harness. Confira os recibos das operações MAO autorizadas. research.* oferece ferramentas extras. Com MAO_FOREMAN_MAILBOX, siga esta regra. {{>foreman.choice}}"
+  ru-RU: "{{>foreman.identity}} Сохраните настройки и инструменты Harness. Проверяйте квитанции разрешённых операций MAO. research.* добавляет инструменты. При наличии MAO_FOREMAN_MAILBOX соблюдайте правило. {{>foreman.choice}}"

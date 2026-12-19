@@ -1,5 +1,5 @@
 id: operator.task
-version: 1
+version: 2
 metadata:
   role: operator
   name: 生产任务身份
@@ -32,3 +32,10 @@ content:
     执行业务运行 {{runId}}。Operator {{operator}} 负责项目 {{projectId}}。
   en-US: |-
     Execute business run {{runId}}. Operator {{operator}} is responsible for project {{projectId}}.
+  ja-JP: "業務実行 {{runId}} を進めてください。Operator {{operator}} がプロジェクト {{projectId}} を担当します。"
+  ko-KR: "업무 실행 {{runId}}을 진행하세요. Operator {{operator}}의 담당 프로젝트는 {{projectId}}입니다."
+  fr-FR: "Exécutez le traitement {{runId}}. Operator {{operator}} est responsable du projet {{projectId}}."
+  de-DE: "Führen Sie den Vorgang {{runId}} aus. Operator {{operator}} betreut Projekt {{projectId}}."
+  es-ES: "Ejecuta el proceso {{runId}}. Operator {{operator}} se encarga del proyecto {{projectId}}."
+  pt-BR: "Execute o processo {{runId}}. Operator {{operator}} é responsável pelo projeto {{projectId}}."
+  ru-RU: "Выполните запуск {{runId}}. За проект {{projectId}} отвечает Operator {{operator}}."

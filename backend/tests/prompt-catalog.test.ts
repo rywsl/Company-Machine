@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { defaultPlatformSettings, validatePlatformSettingsPatch } from "../src/platform-settings";
-import { promptText } from "../src/prompt-catalog";
+import { promptLocale, promptText } from "../src/prompt-catalog";
+import { prompts, PromptLibrary } from "../src/prompt-library";
+import { promptResources } from "../src/prompt-resources";
+import { managementCapabilityDocument } from "../src/management-capabilities";
+import { locales } from "../../shared/locales";
 
 describe("locale settings and prompt catalog", () => {
   test("defaults both locales to Simplified Chinese", () => {
@@ -9,7 +13,47 @@ describe("locale settings and prompt catalog", () => {
 
   test("validates independent UI and prompt locales", () => {
     expect(validatePlatformSettingsPatch({ ui_locale: "en-US", prompt_locale: "zh-CN" })).toMatchObject({ uiLocale: "en-US", promptLocale: "zh-CN" });
-    expect(() => validatePlatformSettingsPatch({ prompt_locale: "fr-FR" })).toThrow("prompt_locale must be zh-CN or en-US");
+    for (const uiLocale of locales) for (const language of locales) {
+      expect(validatePlatformSettingsPatch({ ui_locale: uiLocale, prompt_locale: language }))
+        .toMatchObject({ uiLocale, promptLocale: language });
+      expect(promptLocale(language)).toBe(language);
+    }
+    for (const bad of ["it-IT", "fr", "fr-FR ", "en-GB", "", 7]) {
+      expect(() => validatePlatformSettingsPatch({ prompt_locale: bad })).toThrow("prompt_locale must be one of");
+      expect(() => validatePlatformSettingsPatch({ ui_locale: bad })).toThrow("ui_locale must be one of");
+    }
+  });
+
+  test("all nine prompt locales preserve role protocols, native replies and shared technical help", () => {
+    expect(prompts.manifest.locales.supported).toEqual([...locales]);
+    const language = { "zh-CN": "中文", "en-US": "English", "ja-JP": "日本語", "ko-KR": "한국어",
+      "fr-FR": "français", "de-DE": "Deutsch", "es-ES": "español", "pt-BR": "português do Brasil", "ru-RU": "русском" };
+    const raw = "{{>foreman.identity}} $& / {{runId}}";
+    for (const locale of locales) {
+      const notification = promptText(locale, "foreman.readOnlyContract");
+      expect(notification).toContain(language[locale]);
+      expect(notification).toContain("business.run.show");
+      expect(promptText(locale, "foreman.currentMessage", { message: raw })).toContain("\n" + raw + "\n\n");
+      for (const id of ["foreman.contract", "foreman.planContract"] as const) {
+        const contract = promptText(locale, id);
+        for (const token of ["operator.signal", "kind=question", "options[{value,label}]", "allow_custom=true", "Markdown"]) {
+          expect(contract).toContain(token);
+        }
+      }
+      const operator = promptText(locale, "operator.contract");
+      for (const token of ["productionTask.execution", "productionTask.contract", "productionTask.runOrigin", "contract/machines.md",
+        "browser.session.list", "browser.authorization.request", "mao.secret_request", "mao.operator_signal"]) expect(operator).toContain(token);
+      if (locale !== "zh-CN" && locale !== "en-US") {
+        for (const id of ["shared.harness", "foreman.contract", "foreman.planContract", "operator.contract", "operator.developerContract"]) {
+          expect(prompts.render(id, locale)).toContain(language[locale]);
+        }
+        expect(prompts.render("foreman.skill-index", locale)).toBe(prompts.render("foreman.skill-index", "en-US"));
+      }
+      expect(managementCapabilityDocument({ op: "business.resource.resolve" }, undefined, locale).items).toHaveLength(1);
+    }
+    const partial = new PromptLibrary(promptResources);
+    delete partial.get("foreman.identity").content["ja-JP"];
+    expect(() => partial.render("foreman.contract", "ja-JP")).toThrow("Missing MAO prompt translation foreman.identity/ja-JP");
   });
 
   test("renders equivalent Foreman and Operator prompts in English", () => {

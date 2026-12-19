@@ -1,5 +1,5 @@
 id: operator.requirements
-version: 2
+version: 3
 metadata:
   role: operator
   name: 项目要求
@@ -34,3 +34,10 @@ content:
   en-US: |-
     Current instructions within platform grants and the frozen input and acceptance contract
     {{requirements}}
+  ja-JP: "今回の要件（プラットフォームの権限と確定済みの入力・受入契約に従う）\n{{requirements}}"
+  ko-KR: "이번 작업 지침(플랫폼 권한과 확정된 입력 및 검수 계약을 준수)\n{{requirements}}"
+  fr-FR: "Consignes dans les limites des droits de la plateforme et du contrat figé d’entrée et de validation\n{{requirements}}"
+  de-DE: "Aktuelle Vorgaben im Rahmen der Plattformrechte und des festgelegten Eingabe- und Abnahmevertrags\n{{requirements}}"
+  es-ES: "Instrucciones dentro de los permisos de la plataforma y del contrato fijo de entrada y aceptación\n{{requirements}}"
+  pt-BR: "Instruções dentro das permissões da plataforma e do contrato fixado de entrada e aceite\n{{requirements}}"
+  ru-RU: "Указания в рамках прав платформы и зафиксированного договора о входных данных и приёмке\n{{requirements}}"

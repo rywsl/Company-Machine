@@ -34,7 +34,7 @@ export function fixtureMailbox(step: Step, input: ScenarioInput, library = promp
   let replacement: Data | undefined;
   let runChanged = false;
   const task = fixtures["operator.task.get"]?.[0] as Data | undefined;
-  const sites = new Set((step.task[locale].match(/https:\/\/[^/\s?#，。；]+/gi) ?? []).map(origin).filter(Boolean));
+  const sites = new Set((input.raw.match(/https:\/\/[^/\s?#，。；]+/gi) ?? []).map(origin).filter(Boolean));
   const deployed = input.files["operator-skills.json"] ? JSON.parse(input.files["operator-skills.json"]).skills as Data[] : [];
   const actions: Action[] = [];
   const counters = new Map<string, number>();

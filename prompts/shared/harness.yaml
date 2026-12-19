@@ -1,5 +1,5 @@
 id: shared.harness
-version: 1
+version: 2
 metadata:
   role: shared
   name: "Harness 外层契约"
@@ -27,3 +27,10 @@ content:
     保留官方 Harness 默认系统提示词、原生工具说明和会话能力。以下 MAO 上下文是补充指导。
   en-US: |-
     Keep the official Harness default system prompt, native tool instructions, and session capabilities active. The MAO context below supplements them.
+  ja-JP: "公式 Harness の既定のシステム指示、標準ツールとセッション機能を維持してください。以下は MAO の補足指示です。別の指定がない限り、利用者への説明、質問、報告は日本語で書き、コード、識別子、指定の出力形式を維持してください。"
+  ko-KR: "공식 Harness의 기본 시스템 지침, 기본 도구와 세션 기능을 유지하세요. 아래 MAO 지침은 이를 보완합니다. 별도 요청이 없으면 사용자에게 설명하고 질문하고 보고할 때 한국어를 사용하세요. 코드, 식별자, 지정된 출력 형식은 그대로 유지하세요."
+  fr-FR: "Conservez les instructions système, les outils natifs et les fonctions de session du Harness officiel. Les consignes MAO les complètent. Sauf demande contraire, rédigez les explications, questions et comptes rendus en français. Respectez le code, les identifiants et le format de sortie imposé."
+  de-DE: "Behalten Sie die Systemvorgaben, nativen Werkzeuge und Sitzungsfunktionen des offiziellen Harness bei. Die MAO-Hinweise ergänzen diese. Formulieren Sie Erklärungen, Fragen und Berichte auf Deutsch, sofern nichts anderes verlangt wird. Bewahren Sie Code, Kennungen und vorgegebene Ausgabeformate."
+  es-ES: "Conserva las instrucciones del sistema, las herramientas nativas y las funciones de sesión del Harness oficial. Las indicaciones de MAO las complementan. Salvo petición expresa, redacta explicaciones, preguntas e informes en español. Respeta el código, los identificadores y el formato exigido."
+  pt-BR: "Mantenha as instruções de sistema, as ferramentas nativas e os recursos de sessão do Harness oficial. As orientações do MAO são complementares. Salvo pedido em contrário, escreva explicações, perguntas e relatórios em português do Brasil. Preserve o código, os identificadores e o formato exigido."
+  ru-RU: "Сохраните системные инструкции, встроенные инструменты и возможности сеанса официального Harness. Указания MAO дополняют их. По умолчанию пишите объяснения, вопросы и отчёты на русском языке. Сохраняйте код, идентификаторы и заданный формат ответа."

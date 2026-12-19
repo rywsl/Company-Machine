@@ -16,6 +16,7 @@ test("prompt audit checks the shipped catalog and warns about unreachable prompt
   const library = copy();
   const orphan = structuredClone(library.get("operator.contract"));
   orphan.id = "operator.unused";
+  library.manifest.locales.native.push(orphan.id);
   library.records.set(orphan.id, orphan);
   const result = auditPrompts(library, root);
   expect(result.problems).toEqual([]);
@@ -30,6 +31,9 @@ test("prompt audit rejects broken translations, malformed metadata and divergent
   contract.description.scenario = " ";
   contract.behavior.prohibited = [];
   contract.content["en-US"] = contract.content["zh-CN"];
+  library.get("operator.developerTask").content["fr-FR"] = library.get("operator.developerTask").content["en-US"];
+  library.get("foreman.currentMessage").content["ja-JP"] = "";
+  library.get("operator.requirements").content["pt-BR"] += " {{wrongField}}";
   library.get("operator.contract").content["zh-CN"] = "";
   library.get("operator.task").content["en-US"] += " {{mistake}} {{ broken }}";
   library.get("foreman.sourceTask").dependencies.context = ["sources"];
@@ -38,6 +42,7 @@ test("prompt audit rejects broken translations, malformed metadata and divergent
   const issues = auditPrompts(library, root).problems.join("\n");
   for (const fragment of ["invalid id or version", "missing natural language description", "behavior.prohibited",
     "unexpected language in en-US", "missing translation zh-CN", "malformed placeholder", "locale placeholder mismatch",
+    "English copy in fr-FR", "missing translation ja-JP", "undeclared context field wrongField",
     "undeclared context field mistake", "foreman.sourceTask: context must match", "foreman.empty.metadata", "operator.received.activation"]) {
     expect(issues).toContain(fragment);
   }
@@ -54,7 +59,7 @@ test("prompt audit traces cycles, inline fragments, constructor fields and activ
   library.manifest.roles.operator.contract.push({ id: "foreman.contract", when: { mode: "execute" } });
   const task = library.get("operator.task-layout");
   task.dependencies.context.push("invented");
-  for (const locale of library.manifest.locales.supported) task.content[locale] += " {{invented}}";
+  for (const locale of Object.keys(task.content) as Array<keyof typeof task.content>) task.content[locale] += " {{invented}}";
   library.records.delete("foreman.empty");
   const issues = auditPrompts(library, root).problems.join("\n");
   for (const fragment of ["cyclic prompt dependency", "missing prompt dependency operator.missing", "role conflict with foreman.identity",

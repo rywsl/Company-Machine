@@ -25,7 +25,7 @@ export async function main(args: string[]) {
   const [command, ...argv] = args;
   const { values: flags } = parseArgs({ args: argv, options, strict: true });
   if (flags.help) {
-    console.log("prompt:inspect [--role foreman|operator] [--id ID]\nprompt:dependencies --id ID\nprompt:render --scenario ID [--locale zh-CN|en-US]\neval:prompt [--role ROLE] [--scenario ID ...] [--level L1..L5] [--prompt ID] [--changed] [--compare REF] [--all-locales] [--repeat N] [--jobs N] [--timeout seconds] [--live]");
+    console.log("prompt:inspect [--role foreman|operator] [--id ID]\nprompt:dependencies --id ID\nprompt:render --scenario ID [--locale " + locales.join("|") + "]\neval:prompt [--role ROLE] [--scenario ID ...] [--level L1..L5] [--prompt ID] [--changed] [--compare REF] [--all-locales] [--repeat N] [--jobs N] [--timeout seconds] [--live]");
     return 0;
   }
   if (!["inspect","dependencies","render","eval"].includes(command)) throw Error("Unknown prompt command");

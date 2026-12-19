@@ -1,5 +1,5 @@
 id: operator.developerTask
-version: 1
+version: 2
 metadata:
   role: operator
   name: 开发任务身份
@@ -32,3 +32,10 @@ content:
     在业务运行 {{runId}} 中执行独立开发任务。你的工位是 {{operator}}。
   en-US: |-
     Carry out independent development work in business run {{runId}}. Your Operator is {{operator}}.
+  ja-JP: "業務実行 {{runId}} で独立した開発作業を行ってください。担当は {{operator}} です。"
+  ko-KR: "업무 실행 {{runId}}에서 독립 개발 작업을 수행하세요. 담당자는 {{operator}}입니다."
+  fr-FR: "Effectuez le développement autonome pour l’exécution {{runId}}. Operator affecté : {{operator}}."
+  de-DE: "Übernehmen Sie die eigenständige Entwicklung im Lauf {{runId}} als Operator {{operator}}."
+  es-ES: "Realiza el desarrollo independiente en la ejecución {{runId}} como Operator {{operator}}."
+  pt-BR: "Faça o desenvolvimento independente na execução {{runId}} como Operator {{operator}}."
+  ru-RU: "Выполните самостоятельную разработку в рамках запуска {{runId}}. Ваш Operator — {{operator}}."

@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { promptField, prompts, type PromptRole, type PromptLibrary } from "../backend/src/prompt-library";
 import type { PlatformLocale } from "../backend/src/platform-settings";
+import { baseLocale } from "../shared/locales";
 import { composeForemanTask, composeOperatorTask, foremanContract, operatorContract } from "../backend/src/prompt-composition";
 import { platformPromptIds, platformAuthorityId } from "../backend/src/platform-contract";
 import { harnessPrompt } from "../backend/src/harness";
@@ -17,7 +18,7 @@ export type Expectation = {
 export type Step = {
   role: PromptRole;
   mode: "plan" | "result" | "execute" | "developer" | "production";
-  task: Record<PlatformLocale, string>;
+  task: Record<ReturnType<typeof baseLocale>, string> & Partial<Record<PlatformLocale, string>>;
   context?: Data;
   fixtures?: Record<string, unknown[]>;
   files?: Record<string, string>;
@@ -50,7 +51,7 @@ export function validateScenario(item: Scenario, library = prompts) {
     keys(step, ["role", "mode", "task", "context", "fixtures", "expect", "execution", "files"], item.id);
     if (!["foreman", "operator"].includes(step.role) || !(step.role === "foreman"
       ? ["result", "plan", "execute"] : ["developer", "production"]).includes(step.mode)
-      || locales.some(l => !step.task?.[l]?.trim())) error("invalid role, mode or translation");
+      || locales.some(l => !(step.task?.[l] ?? step.task?.[baseLocale(l)])?.trim())) error("invalid role, mode or translation");
     if (step.execution && (!["create", "repair"].includes(step.execution) || step.role !== "operator")) error("invalid execution");
     for (const [name, body] of Object.entries(step.files ?? {})) {
       if (!(name === "operator-skills.json" || /^operator-skills\/[\w./-]+$/.test(name)) ||
@@ -95,7 +96,8 @@ export function prepare(step: Step, locale: PlatformLocale, library = prompts, h
   const { role, mode } = step;
   const sample = step.execution ? normalizationFixture(step.execution === "repair", locale) : undefined;
   const context: Data = { ...sample?.context, ...step.context };
-  const raw = step.task[locale];
+  // The fixture is a user message, independent of the selected role language.
+  const raw = step.task[locale] ?? step.task[baseLocale(locale)];
   const fixtures: Record<string, unknown[]> = { ...sample?.fixtures, ...step.fixtures };
   const files = step.files ?? {};
   const ids = ["shared.harness", library.manifest.roles[role].task];
@@ -154,7 +156,7 @@ export function prepare(step: Step, locale: PlatformLocale, library = prompts, h
     fixtures["tool.list"] ??= [{ runtime: { name: "bun", command: "bun", availability: "bundled", probe: "bun --version" },
       projects: [], items: [], unavailable: [{ id: "tool.html.print", reason: "MACHINE_ONLY_OUTPUT" }] }];
   }
-  return { role, locale, contract, task, fixtures, files, sample, ids: closure(library, ids),
+  return { role, locale, raw, contract, task, fixtures, files, sample, ids: closure(library, ids),
     mounted: closure(library, [...Object.values(platformPromptIds(role)), platformAuthorityId(role)]),
     text: harnessPrompt(contract, task, locale, library) };
 }

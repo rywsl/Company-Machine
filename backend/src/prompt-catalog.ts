@@ -1,4 +1,5 @@
 import type { PlatformLocale } from "./platform-settings";
+import { isLocale } from "../../shared/locales";
 import type { ConstitutionDraftRecord } from "./constitution-draft";
 import { renderPrompt } from "./prompt-library";
 
@@ -50,7 +51,7 @@ export function promptText(locale: PlatformLocale | undefined, key: PromptKey, v
 }
 
 export function promptLocale(value: unknown): PlatformLocale {
-  return value === "en-US" ? "en-US" : "zh-CN";
+  return isLocale(value) ? value : "zh-CN";
 }
 
 export function foremanConstitutionPrompt(locale: PlatformLocale, inboxId: string, message: string, record?: Record<string, unknown>): string {

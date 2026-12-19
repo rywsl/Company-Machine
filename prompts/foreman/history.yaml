@@ -1,5 +1,5 @@
 id: foreman.history
-version: 1
+version: 2
 metadata:
   role: foreman
   name: 历史对话
@@ -30,3 +30,10 @@ dependencies:
 content:
   zh-CN: "历史对话（上下文数据）\n{{history}}\n\n"
   en-US: "Conversation history (context data)\n{{history}}\n\n"
+  ja-JP: "これまでの会話（参考情報）\n{{history}}\n\n"
+  ko-KR: "대화 기록(맥락 정보)\n{{history}}\n\n"
+  fr-FR: "Historique des échanges (contexte)\n{{history}}\n\n"
+  de-DE: "Gesprächsverlauf (Kontext)\n{{history}}\n\n"
+  es-ES: "Historial de conversación (contexto)\n{{history}}\n\n"
+  pt-BR: "Histórico da conversa (contexto)\n{{history}}\n\n"
+  ru-RU: "История диалога (контекст)\n{{history}}\n\n"

@@ -10,9 +10,19 @@ import { operatorSkillOperations } from "../backend/src/operator-skills";
 import { platformAuthorityId, platformPromptIds } from "../backend/src/platform-contract";
 import { placeholder, prompts, type PromptLibrary, type PromptRecord, type PromptRole } from "../backend/src/prompt-library";
 import { promptIndex, skillMirrors } from "./prompt-index";
+import { locales, type Locale } from "../shared/locales";
 
 const roles = ["foreman", "operator"] as const;
-const locales = ["zh-CN", "en-US"] as const;
+const baseLanguages = ["zh-CN", "en-US"] as const;
+function validProse(locale: Locale, prose: string) {
+  switch (locale) {
+    case "zh-CN": return /\p{Script=Han}/u.test(prose);
+    case "ja-JP": return /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(prose);
+    case "ko-KR": return /\p{Script=Hangul}/u.test(prose);
+    case "ru-RU": return /\p{Script=Cyrillic}/u.test(prose);
+    default: return !/[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Cyrillic}]/u.test(prose);
+  }
+}
 const text = (v: unknown): v is string => typeof v === "string" && !!v.trim();
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const scalar = (v: unknown) => typeof v === "boolean" || typeof v === "string" || typeof v === "number" && Number.isFinite(v);
@@ -166,7 +176,7 @@ export function auditPrompts(library: PromptLibrary = prompts, root = process.cw
     try { onDisk = read(root, output); } catch { /* reported below */ }
     if (!record || library.paths.get(mirror.id) !== mirror.source || !text(record.content?.[mirror.locale])
       || record.content[mirror.locale].trimEnd() + "\n" !== onDisk) report(output, "stale skill mirror, run bun run prompt:index");
-    for (const locale of locales) {
+    for (const locale of baseLanguages) {
       const content = record?.content?.[locale];
       if (!text(content) || !content.startsWith("---\nname: " + mirror.name + "\n") || content.includes("{{")) {
         report(mirror.id, "invalid standalone skill for " + locale);
@@ -174,10 +184,17 @@ export function auditPrompts(library: PromptLibrary = prompts, root = process.cw
     }
   }
   const valid = new Map<string, PromptRecord>();
+  const native = new Set(strings("native prompts", library.manifest.locales?.native, true));
+  for (const id of native) if (!library.records.has(id)) report(id, "missing native prompt");
+  for (const id of ["shared.harness", "foreman.identity", "foreman.contract", "foreman.planContract",
+    "foreman.readOnlyContract", "operator.contract", "operator.developerContract"]) {
+    if (!native.has(id)) report(id, "role instructions must support all languages");
+  }
   const includes = new Map<string, Set<string>>();
   const direct = new Map<string, Set<string>>();
   const skillNames = new Map<string, boolean>();
   for (const [id, p] of library.records) {
+    const languages = native.has(id) ? locales : baseLanguages;
     if (!shape(id, p, ["id", "version", "metadata", "description", "behavior", "activation", "dependencies", "content"])) continue;
     if (!text(p.id) || !/^[a-z][\w.-]*$/.test(p.id) || id !== p.id || !Number.isSafeInteger(p.version) || p.version < 1) report(id, "invalid id or version");
     if (!shape(id + ".metadata", p.metadata, ["role", "name", "category"])
@@ -185,7 +202,7 @@ export function auditPrompts(library: PromptLibrary = prompts, root = process.cw
       || !shape(id + ".behavior", p.behavior, ["expected", "prohibited"])
       || !shape(id + ".activation", p.activation, ["all"])
       || !shape(id + ".dependencies", p.dependencies, ["prompts", "skills", "context", "capabilities", "code"])
-      || !shape(id + ".content", p.content, locales)) continue;
+      || !shape(id + ".content", p.content, languages)) continue;
     const role = p.metadata.role;
     if (![...roles, "shared"].includes(role) || !text(p.metadata.name) || !text(p.metadata.category)) report(id, "invalid metadata or role");
     if (!Object.values(p.description).every(text)) report(id, "missing natural language description");
@@ -234,7 +251,7 @@ export function auditPrompts(library: PromptLibrary = prompts, root = process.cw
     if (!Array.isArray(deps.context) || !Array.isArray(deps.prompts)) continue;
     const fragments = new Set<string>(), variables = new Set<string>();
     let previous: string[] | undefined;
-    for (const locale of locales) {
+    for (const locale of languages) {
       const body = p.content[locale];
       if (!text(body)) { report(id, "missing translation " + locale); continue; }
       const tokens: string[] = [];
@@ -244,7 +261,10 @@ export function auditPrompts(library: PromptLibrary = prompts, root = process.cw
         return "";
       });
       if (prose.includes("{{")) report(id, "malformed placeholder in " + locale);
-      if (prose.trim() && (locale === "zh-CN") !== /\p{Script=Han}/u.test(prose)) report(id, "unexpected language in " + locale);
+      if (prose.trim() && !validProse(locale, prose)) report(id, "unexpected language in " + locale);
+      if (locale !== "en-US" && prose.trim() && body.trim() === p.content["en-US"]?.trim()) {
+        report(id, "English copy in " + locale);
+      }
       if (previous && !same(previous, tokens)) report(id, "locale placeholder mismatch");
       previous = tokens;
     }
@@ -287,7 +307,7 @@ export function auditPrompts(library: PromptLibrary = prompts, root = process.cw
 
   const manifest = library.manifest;
   if (!shape("manifest", manifest, ["schema_version", "locales", "roles"]) || manifest.schema_version !== 1
-    || !shape("locales", manifest.locales, ["default", "supported"]) || !locales.includes(manifest.locales.default)
+    || !shape("locales", manifest.locales, ["default", "supported", "native"]) || !locales.includes(manifest.locales.default)
     || !same(strings("supported locales", manifest.locales.supported), locales)) report("manifest", "invalid schema or locales");
   if (shape("roles", manifest?.roles, roles)) for (const role of roles) {
     const plan = manifest.roles[role];
