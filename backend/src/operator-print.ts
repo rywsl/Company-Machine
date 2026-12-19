@@ -158,7 +158,7 @@ async function printHtml(html: Buffer, checks: TextCheck[], settings: PrintSetti
   const chrome = await resolveChrome(settings, { signal, progress: () => {} });
   signal.throwIfAborted();
   const profile = mkdtempSync(join(tmpdir(), "mao-operator-print-"));
-  const createBrowser = ChromeSession.start(chrome.executable, profile, settings.clock, { native: false, offline: true, pinnedMajor: chrome.major });
+  const createBrowser = ChromeSession.start(chrome.executable, profile, settings.clock, { native: false, offline: true, pinnedMajor: chrome.major, signal });
   const close = () => { void createBrowser.then(browser => browser.close()).catch(() => undefined); };
   signal.addEventListener("abort", close, { once: true });
   try {

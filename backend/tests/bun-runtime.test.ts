@@ -1,13 +1,78 @@
 import { expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { listFiles } from "../mrl/factory/paths";
+import { ensureBrowserDriver } from "../src/browser-driver";
 import { checkBunReleaseArtifacts, stageArtifacts } from "../src/factory-release-builder";
 import { officialHarnesses } from "../src/harness";
 
 const root = resolve(import.meta.dir, "../..");
 const read = (path: string) => readFileSync(resolve(root, path), "utf8");
+
+// Exercise Bun's actual workspace filters and frozen installation without contacting a registry.
+function driverFixture(dir: string) {
+  const app = JSON.parse(read("package.json"));
+  const name = "rebrowser-puppeteer-core";
+  const version = app.dependencies[name];
+  const write = (path: string, data: string) => {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), data);
+  };
+  const run = (...args: string[]) => {
+    const child = Bun.spawnSync([process.execPath, "--no-env-file", ...args], {
+      cwd: dir, env: { ...process.env, BUN_CONFIG_REGISTRY: "http://127.0.0.1:1" }, stdout: "pipe", stderr: "pipe", timeout: 30_000,
+    });
+    if (child.exitCode !== 0) throw new Error(new TextDecoder().decode(child.stderr));
+  };
+  write("package.json", JSON.stringify({ ...app, overrides: { [name]: "file:./driver" } }));
+  write("driver/package.json", JSON.stringify({ name, version, main: "index.js" }));
+  write("driver/index.js", "export default { launch() {} }");
+  write("frontend/package.json", JSON.stringify({ name: "@mao/web", version: "0.1.0", scripts: { build: "bun build.ts" } }));
+  write("frontend/build.ts", 'await Bun.write("dist/index.html", "built")');
+  run("install", "--lockfile-only", "--ignore-scripts");
+  return { run, write, installed: join(dir, "node_modules", name), version };
+}
+
+test("Bun runtime starts with prebuilt or missing Web assets without installing the browser driver", { timeout: 60_000 }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "mao-startup-"));
+  try {
+    const { run, write, installed } = driverFixture(dir);
+    for (const path of ["tools/start.ts", "backend/src/cli-messages.ts", "shared/locales.ts"]) write(path, read(path));
+    const prepare = () => run("--no-install", "-e", 'import { prepareFactory } from "./tools/start.ts"; await prepareFactory()');
+    const index = join(dir, "frontend/dist/index.html");
+    write("frontend/dist/index.html", "prebuilt");
+    prepare();
+    expect(readFileSync(index, "utf8")).toBe("prebuilt");
+    expect(existsSync(join(dir, "node_modules"))).toBe(false);
+    rmSync(index);
+    prepare();
+    expect(readFileSync(index, "utf8")).toBe("built");
+    expect(existsSync(installed)).toBe(false);
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test("Bun runtime shares browser driver installation, retries a broken package and reuses a verified version offline", { timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mao-driver-"));
+  try {
+    const { write, installed, version } = driverFixture(dir);
+    write("driver/index.js", "export default {}");
+    const pending = ensureBrowserDriver(dir);
+    expect(ensureBrowserDriver(dir)).toBe(pending);
+    await expect(pending).rejects.toMatchObject({ code: "BROWSER_DRIVER_UNAVAILABLE" });
+    expect(existsSync(join(installed, "package.json"))).toBe(true);
+    rmSync(join(dir, "node_modules"), { recursive: true, force: true });
+    write("driver/index.js", "export default { launch() {} }");
+    write("node_modules/rebrowser-puppeteer-core/package.json", '{"version":"0.0.0","main":"index.js"}');
+    write("node_modules/rebrowser-puppeteer-core/index.js", "export default { launch() {} }");
+    await ensureBrowserDriver(dir);
+    expect(JSON.parse(readFileSync(join(installed, "package.json"), "utf8")).version).toBe(version);
+    write("bun.lock", "installation would fail");
+    await ensureBrowserDriver(dir);
+    expect(readFileSync(join(dir, "bun.lock"), "utf8")).toBe("installation would fail");
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
 const jsonc = (Bun as typeof Bun & { JSONC: { parse(source: string): unknown } }).JSONC;
 const runtime = /^node(?:js|-(?:bin-)?(?:win(?:32)?|linux|darwin|freebsd|aix|sunos)-[\w-]+)?$/;
 type Manifest = Partial<Record<"dependencies" | "devDependencies" | "optionalDependencies" | "peerDependencies", Record<string, string>>>;

@@ -171,7 +171,7 @@ export class ManagedBrowser {
         // The version probe must never flash a desktop window. Ordinary browsing is
         // headless; only an explicit authorization handoff gets a headed profile.
         const probe = await ChromeSession.start(executable, join(this.options.root, "probe"), this.clock, {
-          native: false, pinnedMajor,
+          native: false, pinnedMajor, signal: controller.signal,
         });
         try {
           const version = chromeFullVersion(probe.version, pinnedMajor);
