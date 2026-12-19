@@ -19,13 +19,14 @@ test("concurrent legacy SQLite writers wait for admission but never retry an ent
     await first.exec("CREATE TABLE writes(id INTEGER PRIMARY KEY)");
     let guards=0,callbacks=0;
     const guarded=fenceAsyncWrites(second,async()=>{guards++;});
-    const held=Promise.withResolvers<void>();
+    let signal!:()=>void;
+    const held=new Promise<void>(resolve=>{signal=resolve;});
     const owner=first.transaction(async tx=>{
       await tx.exec("INSERT INTO writes VALUES(1)");
-      held.resolve();
-      await Bun.sleep(35);
+      signal();
+      await new Promise<void>(resolve=>setTimeout(resolve,35));
     });
-    await held.promise;
+    await held;
     await Promise.all([owner,guarded.transaction(async tx=>{
       callbacks++;
       await tx.exec("INSERT INTO writes VALUES(2)");
