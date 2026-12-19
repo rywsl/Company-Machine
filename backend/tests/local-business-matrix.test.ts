@@ -30,7 +30,7 @@ function script(fail: boolean) {
   ].join("\n");
 }
 
-async function runLocal(asynchronous: boolean) {
+async function runLocal(asynchronous: boolean, published = false) {
   const root = await mkdtemp(join(tmpdir(),"mao-local-business-"));
   const app = asynchronous
     ? createAsyncApp({ root, env: { MAO_STORAGE_MODE:"local", FACTORY_ROOT:root, MAO_SQLITE_DSN:"sqlite://:memory:", MAO_CONTAINER_RUNTIME:"local" } })
@@ -57,6 +57,16 @@ async function runLocal(asynchronous: boolean) {
     await store.createBusinessUnit({...context,id:"reporter",name:"Reporter",kind:"operator",
       metadata:{operator_mode:"script",script:{source:script(false),language:"javascript"}}});
     await store.updateBusinessSystemMetadata(system.id,{graph:{nodes:[{id:"reporter",type:"operator"}],edges:[]}});
+    if (published) {
+      const draft=await store.changeGraphRelease(system.id,{kind:"draft",graph:{nodes:[{id:"reporter",type:"operator"}],edges:[]}});
+      const release=await store.changeGraphRelease(system.id,{kind:"publish",id:draft.release!.id});
+      expect(release.release?.id).toBe(draft.release!.id);
+      await store.updateBusinessUnitScript(system.id,"reporter",'throw Error("unpublished Operator ran")');
+      await writeFile(join(root,"source","main.ts"),'throw Error("unpublished Machine ran")',"utf8");
+      const newer=await captureAuthoredProjectSource(app.storage.blob,root,"source",false);
+      await store.db.query("UPDATE business_units SET machine_ref=?,metadata=? WHERE id=?")
+        .run(newer.ref,JSON.stringify({authoredMachine:{...definition,sourceRef:newer.ref}}),"reports");
+    }
     const run = async () => {
       const response = await app.fetch(new Request("http://localhost/api/v1/business-systems/"+system.id+"/runs",
         {method:"POST",body:JSON.stringify({dispatch:true})}));
@@ -83,6 +93,7 @@ async function runLocal(asynchronous: boolean) {
     expect(receipts).toHaveLength(1);
     expect(receipts[0].id).toBe(report.producer?.callId);
     expect(JSON.parse(receipts[0].output)).toMatchObject({output:{serial:1},registered:outputs});
+    if(published)return;
     await store.updateBusinessUnitScript(system.id,"reporter",script(true));
     const failure = await run();
     expect(failure).toMatchObject({status:"failed",units:[{unitId:"reporter",status:"failed",outputs:[]}]});
@@ -104,6 +115,18 @@ async function runLocal(asynchronous: boolean) {
     await rm(root,{recursive:true,force:true,maxRetries:5});
   }
 }
+
+test("both stores run the published script and Machine after both live sources change", {timeout:60_000}, async () => {
+  const previous=process.env.MAO_CONTAINER_RUNTIME;
+  try {
+    process.env.MAO_CONTAINER_RUNTIME="local";
+    await runLocal(false,true);
+    await runLocal(true,true);
+  } finally {
+    if(previous===undefined)delete process.env.MAO_CONTAINER_RUNTIME;
+    else process.env.MAO_CONTAINER_RUNTIME=previous;
+  }
+});
 
 test("local business runs a script Operator and a Bun Machine with real receipts and product validation on both stores", {timeout:60_000}, async () => {
   const previous = process.env.MAO_CONTAINER_RUNTIME;

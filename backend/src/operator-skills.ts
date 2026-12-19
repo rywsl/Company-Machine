@@ -7,6 +7,7 @@ import { buildInClause, insertIgnore } from "./sql";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import { executionFaultReason } from "./operator-faults";
 import { operatorProgramSchema } from "./operator-program-schema";
+import { publishedRun, runReceiptQuery, type RunReceipt } from "./production-releases";
 
 export const operatorSkillSchema = `
   ${operatorProgramSchema}
@@ -299,10 +300,22 @@ export class OperatorSkills {
   }
 
   async select(scope: Scope, _container: boolean): Promise<OperatorSkillSelection[]> {
-    await this.finishTrials(scope.unitId);
+    const receipt=publishedRun(await this.db.query<RunReceipt>(runReceiptQuery)
+      .get(scope.runId,scope.businessSystemId),scope.businessSystemId);
+    if(!receipt)await this.finishTrials(scope.unitId);
     const columns = ["unit_run_id", "attempt", "unit_id", "versions", "trial_version_id", "active_trial_unit_id"];
     const statement = this.db.query<AttemptRow>("SELECT * FROM operator_skill_attempts WHERE unit_run_id=? AND attempt=?");
     const result = await statement.get(scope.unitRunId, scope.attempt);
+    if(receipt){
+      const versions=receipt.skills.filter(item=>item.unit===scope.unitId).map(item=>item.revision);
+      if(!result)await this.db.query(insertIgnore(this.db.dialect??"sqlite","operator_skill_attempts",columns))
+        .run(scope.unitRunId,scope.attempt,scope.unitId,JSON.stringify(versions),null,null);
+      const pinned=result??await statement.get(scope.unitRunId,scope.attempt);
+      if(!pinned||pinned.trial_version_id||pinned.versions!==JSON.stringify(versions))throw new Error("OPERATOR_SKILL_SELECTION_UNAVAILABLE");
+      const selection=await this.selection(scope,pinned);
+      for(const skill of selection)checkVersion(skill.version);
+      return selection;
+    }
     if (result) return this.selection(scope, result);
     const active = await this.db.query<{ id: string; skill_key: string }>(`
       SELECT v.id,v.skill_key FROM operator_skill_heads AS h JOIN operator_skill_versions AS v ON h.version_id=v.id
@@ -370,6 +383,8 @@ export class OperatorSkills {
     if (!row) throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
     const selected = version(row);
     const draft = selected.runId === scope.runId && selected.unitRunId === scope.unitRunId && selected.attempt === scope.attempt;
+    if(draft && publishedRun(await this.db.query<RunReceipt>(runReceiptQuery)
+      .get(scope.runId,scope.businessSystemId),scope.businessSystemId))throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
     if (!draft && !JSON.parse(row.versions).includes(selected.id)) throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
     checkVersion(selected);
     const programs = selected.document.files.filter(file => programEntry(file.path));

@@ -58,6 +58,10 @@
 - 实现：`backend/src/production-releases.ts#productionReleases`
 - 实现：`backend/src/production-releases.ts#promoteProductionRelease`
 - 实现：`backend/src/production-releases.ts#publicationWrites`
+- 实现：`backend/src/production-releases.ts#publishedUnit`
+- 实现：`backend/src/production-releases.ts#localRunPublication`
+- 实现：`backend/src/production-releases.ts#providerRunPublication`
+- 实现：`backend/src/operator-skills.ts#OperatorSkills`
 - 实现：`backend/src/production-releases.ts#releaseInputDigest`
 - 实现：`backend/src/production-coordination.ts#observeProduction`
 - 实现：`backend/src/production-coordination.ts#graphGuard`
@@ -111,7 +115,9 @@
 
 已有业务图指针是唯一生效依据。新建普通图草案时，在同一事务中登记图内容和资源摘要。兼容入口及管理入口发布或回滚都检查摘要。未登记摘要或资源变化时，要求重新保存草案。管理入口还在写事务内核对管理代次、期望图版本和资源摘要。首次成功登记的请求返回发布回执，重放返回同一回执，参数变化拒绝。架构管理的业务仍由生产配置流程校验发布。
 
-业务图、生产架构和正式发布清单在同一事务提交。清单记录工位配置摘要、Operator 配置版本、授权绑定摘要、技能版本、已激活运行修订及验证报告摘要。后续运行记录对应发布和当时实际可用资源。运行快照不能作为访问凭据。仅从经过内容校验的运行快照读取冻结的主 Machine 源码。按分配登记执行状态、检查点的封存与接管、核对证据和已确认结果。失败尝试不生成成功回执。
+业务图、生产架构和正式发布清单在同一事务提交。清单记录工位配置摘要、Operator 配置版本、授权绑定摘要、技能版本、已激活运行修订及验证报告摘要。普通图的显式发布和回滚将脚本及 Machine 源码引用写入独立封存记录，清单只记录该记录的摘要。新运行创建和工位领取时按原发布版本还原可执行内容，校验完整资源摘要和现有授权。原技能版本独立于当前技能头，按运行而非尝试固定，不混用待试技能或当轮新建草稿。未显式发布的直接写图和架构配置保留原运行规则。
+
+无法核验旧内容、配置或权限时拒绝执行，禁止用当前版本补写历史。已发布脚本不在查询清单中返回。运行快照不能作为访问凭据。仅从经过内容校验的运行快照读取已封存的 Machine 源码。按分配登记执行状态、检查点的封存与接管、核对证据和已确认结果。失败尝试不生成成功回执。
 
 1. 普通图用本系统最新五个已完成运行的冻结边、输入输出、封存记录和文件授权做物料回放。按依赖比较有序输入，不启动 Harness、调用 Sink 或生成新产物。发布时按最新样本重验有意变化。缺少样本、覆盖不全或接受输入变化时保留 `not_performed` 和原因。两个入口回滚时都重验最新冻结样本，并保留原发布的物料报告。
 2. 声明的合成样本按工位持久保存，更新须用新草稿。生产配置、图、样本及修订变化后重新核验证据。发布或回滚涉及声明工位时须有匹配且全部通过的影子记录。离线运行使用预载固定镜像和合成输入，不携带生产会话、密钥和项目文件。
@@ -203,6 +209,8 @@
 - 验收：`backend/tests/business-runtime.test.ts#dispatches a join once all predecessors complete in a historical frozen graph`
 - 验收：`backend/tests/business-graph-shadow.test.ts#async graph publishing records coverage and keeps replay out of the production queue`
 - 验收：`backend/tests/production-releases.test.ts#production publication and rollback fence graph and resources and preserve running versions on both stores`
+- 验收：`backend/tests/production-releases.test.ts#explicit publication pins script, Machine and skill versions on both stores and rechecks grants on claim`
+- 验收：`backend/tests/local-business-matrix.test.ts#both stores run the published script and Machine after both live sources change`
 - 验收：`backend/tests/production-releases.test.ts#frozen publication conflicts preserve one sanitized draft across legacy and management requests`
 - 验收：`backend/tests/production-releases.test.ts#frozen Machine sources and failed attempts retain verified checkpoint and reconciliation lineage`
 - 验收：`backend/tests/web-contract.test.ts#local web graph releases publish, reject stale drafts, and roll back without changing prior runs`

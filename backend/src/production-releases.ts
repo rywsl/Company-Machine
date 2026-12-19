@@ -3,14 +3,16 @@ import type { SqliteStore } from "./db";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import type { SqlDialect } from "./sql";
 import { hasTable } from "./legacy/schema";
-import { canonicalJson } from "./legacy/foundation";
+import { canonicalJson, digestBytes } from "./legacy/foundation";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { fingerprint, lockSuffix, rejectManagement, requiredId, type CommandLedger } from "./management-command";
 import { link } from "./production-lineage";
+import type { BusinessUnit } from "./models";
 
 type Store = SqliteStore | AsyncBusinessStore;
 type Row = Record<string, string | null>;
-type Stored = { graph_id:string; business_id:string; publication_id:string; manifest:string; input_hash:string|null; graph?:string };
+type Stored = { graph_id:string; business_id:string; publication_id:string; manifest:string; input_hash:string|null; graph?:string; payload?:string|null };
+type Seal = {id:string;script?:Record<string,unknown>;sourceRef?:string};
 export type PublicationRequest = { requestHash:string; inputHash:string; expectedResources:string; epoch:string };
 export const publicationAuthority="SELECT incarnation,generation,phase FROM management_authority WHERE id=1";
 export function checkPublicationAuthority(request:PublicationRequest,authority:{incarnation:string;generation:number;phase:string}|null) {
@@ -42,6 +44,7 @@ function catalogQueries(asyncStore:boolean, revisions:boolean, lock:string) {
 }
 
 function catalog([units,grants,skills,profiles,revisions=[]]:Row[][]) {
+  const seals:Seal[]=[];
   // No prompt, credential value, local path, account name or skill body
   // belongs in a public manifest. Keep a digest of each checked binding.
   const resources={
@@ -49,6 +52,11 @@ function catalog([units,grants,skills,profiles,revisions=[]]:Row[][]) {
       const metadata=JSON.parse(row.metadata!);
       // Saving a legacy default binding makes the implicit Harness mode explicit.
       if (row.kind==="operator") metadata.operator_mode??="harness";
+      if (row.kind==="operator" && metadata.operator_mode==="script" && typeof metadata.script?.source==="string")
+        seals.push({id:row.id!,script:metadata.script});
+      if (row.kind==="machine" && row.machine_ref && /^cas:\/\/sha256:[a-f0-9]{64}$/.test(row.machine_ref)
+        && metadata.authoredMachine?.sourceRef===row.machine_ref && typeof metadata.authoredMachine.entrypoint==="string")
+        seals.push({id:row.id!,sourceRef:row.machine_ref});
       return {id:row.id,kind:row.kind,configuration:fingerprint({...row,metadata})};
     }),
     grants:grants.map(row=>({unit:row.unit_id,kind:row.kind,binding:fingerprint(row)})),
@@ -56,7 +64,7 @@ function catalog([units,grants,skills,profiles,revisions=[]]:Row[][]) {
     profiles:profiles.map(row=>({id:row.id,configuration:fingerprint(row)})),
     revisions:revisions.map(row=>({id:row.id,target:row.target_id,kind:row.target_kind,digest:row.patch_digest})),
   };
-  return {resources,resourcesDigest:fingerprint(resources)};
+  return {resources,resourcesDigest:fingerprint(resources),seals};
 }
 export type ReleaseCatalog = ReturnType<typeof catalog>;
 export const recordReleaseInputs="INSERT INTO production_release_inputs(graph_id,business_id,input_hash) VALUES(?,?,?)";
@@ -78,10 +86,15 @@ export async function providerCatalog(db:AsyncStateDatabase,system:string,lock=t
   return catalog(result);
 }
 
+function evidence(text:string) {
+  try {return JSON.parse(text);}
+  catch {return rejectManagement("PRODUCTION_RELEASE_CORRUPT");}
+}
 function readPublication(row:Stored) {
-  const manifest=JSON.parse(row.manifest);
-  if (row.publication_id!==fingerprint(manifest) || row.graph_id!==manifest.graphId || row.business_id!==manifest.businessId ||
-    row.graph!==undefined && fingerprint(JSON.parse(row.graph))!==manifest.graphDigest)
+  const manifest=evidence(row.manifest);
+  if (manifest?.format!=="mao.production-publication/1" || row.publication_id!==fingerprint(manifest) ||
+    row.graph_id!==manifest.graphId || row.business_id!==manifest.businessId ||
+    row.graph!==undefined && fingerprint(evidence(row.graph))!==manifest.graphDigest)
     rejectManagement("PRODUCTION_RELEASE_CORRUPT");
   return {publicationId:row.publication_id,...manifest};
 }
@@ -93,24 +106,132 @@ export function assertPublicationResources(snapshot:ReleaseCatalog, request:Publ
   if (previous!==undefined && (!previous || readPublication(previous).resourcesDigest!==snapshot.resourcesDigest))
     rejectManagement("PRODUCTION_ROLLBACK_REVALIDATION_REQUIRED");
 }
-export const previousPublication=`SELECT p.*,g.graph FROM production_publications p
+export const previousPublication=`SELECT p.*,g.graph,s.payload FROM production_publications p
   JOIN business_graph_releases g ON g.id=p.graph_id AND g.business_system_id=p.business_id AND g.published_at IS NOT NULL
+  LEFT JOIN production_release_seals s ON s.graph_id=p.graph_id AND s.business_id=p.business_id
   WHERE p.business_id=? AND p.graph_id=?`;
-export function publicationForRun(row:Stored|null,resources:ReleaseCatalog) {
-  return {publicationId:row?readPublication(row).publicationId as string:null,...resources};
+export type RunPublication=ReleaseCatalog & {publicationId:string|null;strict:boolean};
+const unavailable=():never=>rejectManagement("PRODUCTION_RELEASE_UNAVAILABLE");
+
+// Replay only executable content. Projects, policy, credentials, runtime and
+// grants come from the locked live catalog and must still match the approval.
+function restoreRow(row:Row,seal:Seal|undefined):Row {
+  if(!seal)return row;
+  const metadata=JSON.parse(row.metadata!);
+  if(seal.script && row.kind==="operator" && metadata.operator_mode==="script")
+    return {...row,metadata:canonicalJson({...metadata,script:seal.script})};
+  if(seal.sourceRef && row.kind==="machine" && metadata.authoredMachine?.sourceRef===row.machine_ref)
+    return {...row,machine_ref:seal.sourceRef,metadata:canonicalJson({...metadata,
+      authoredMachine:{...metadata.authoredMachine,sourceRef:seal.sourceRef}})};
+  return unavailable();
+}
+export function publishedUnit(publication:RunPublication|undefined,unit:BusinessUnit):BusinessUnit {
+  if(!publication?.strict)return unit;
+  const seal=publication.seals.find(item=>item.id===unit.id);
+  const row=restoreRow({id:unit.id,kind:unit.kind,project_id:unit.projectId??null,model:unit.model??null,
+    harness_runtime:unit.harnessRuntime??null,profile_id:unit.profileId??null,machine_ref:unit.machineRef??null,
+    metadata:canonicalJson(unit.metadata)},seal);
+  if(unit.status==="archived" || seal?.sourceRef && unit.status!=="ready" ||
+    catalog([[row],[],[],[]]).resources.units[0].configuration!==publication.resources.units.find(item=>item.id===unit.id)?.configuration)
+    return unavailable();
+  return {...unit,machineRef:row.machine_ref??undefined,metadata:JSON.parse(row.metadata!)};
+}
+function publicationForRun(row:Stored|null,rows:Row[][]):RunPublication {
+  const published=row&&readPublication(row);
+  if(!published || !["publish","rollback"].includes(published.action))
+    return {publicationId:published?.publicationId??null,strict:false,...catalog(rows)};
+  // An old receipt may have only a digest. In that case only a byte-equivalent
+  // live definition can supply its missing content.
+  const seals:Seal[]=row?.payload?evidence(row.payload):[];
+  if(!Array.isArray(seals)||published.sealDigest && (!row?.payload||fingerprint(seals)!==published.sealDigest) ||
+    !published.sealDigest && seals.length) return unavailable();
+  const byId=new Map(seals.map(item=>[item.id,item]));
+  rows[0]=rows[0].map(unit=>restoreRow(unit,byId.get(unit.id!)));
+  const restored=catalog(rows);
+  if(fingerprint(restored.resources.grants)!==fingerprint(published.resources.grants))
+    rejectManagement("PRODUCTION_RELEASE_GRANT_CHANGED");
+  const resources={...restored.resources,skills:published.resources.skills};
+  if(fingerprint(resources)!==published.resourcesDigest || fingerprint(published.resources)!==published.resourcesDigest)
+    return unavailable();
+  return {publicationId:published.publicationId,strict:true,resources,resourcesDigest:published.resourcesDigest,seals};
+}
+
+const hasSeal="SELECT 1 FROM production_release_seals WHERE business_id=? AND graph_id=?";
+const readSkill="SELECT skill_key,document FROM operator_skill_versions WHERE business_system_id=? AND unit_id=? AND id=?";
+function verifySkill(businessSystemId:string,skill:ReleaseCatalog["resources"]["skills"][number],row:Row|null) {
+  if(!row?.document||!row.skill_key)return unavailable();
+  const body={businessSystemId,unitId:skill.unit,key:row.skill_key,document:evidence(row.document)};
+  if(digestBytes(new TextEncoder().encode(JSON.stringify(body)))!==skill.revision)return unavailable();
+}
+export function localPublication(db:StateDatabase,system:string,graph:string) {
+  const row=db.query<Stored>(previousPublication).get(system,graph);
+  if(!row && db.query(hasSeal).get(system,graph))return unavailable();
+  const rows=catalogQueries(false,hasTable(db,"runtime_revisions"),"").map(sql=>db.query<Row>(sql).all(system));
+  const publication=publicationForRun(row,rows);
+  if(publication.strict)for(const skill of publication.resources.skills)
+    verifySkill(system,skill,db.query<Row>(readSkill).get(system,skill.unit,skill.revision));
+  return publication;
+}
+export async function providerPublication(db:AsyncStateDatabase,system:string,graph:string) {
+  const row=await db.query<Stored>(previousPublication).get(system,graph);
+  if(!row && await db.query(hasSeal).get(system,graph))return unavailable();
+  const rows:Row[][]=[];
+  for(const sql of catalogQueries(true,true,lockSuffix(db)))rows.push(await db.query<Row>(sql).all(system));
+  const publication=publicationForRun(row,rows);
+  if(publication.strict)for(const skill of publication.resources.skills)
+    verifySkill(system,skill,await db.query<Row>(readSkill).get(system,skill.unit,skill.revision));
+  return publication;
+}
+
+export const runReceiptQuery=`SELECT m.release_id,m.manifest,r.metadata FROM business_runs r
+  LEFT JOIN management_releases m ON m.run_id=r.id AND m.business_id=r.business_system_id
+  WHERE r.id=? AND r.business_system_id=?`;
+export type RunReceipt={release_id:string;manifest:string;metadata:string};
+export function publishedRun(row:RunReceipt|null|undefined,system:string) {
+  if(!row)return;
+  const metadata=evidence(row.metadata);
+  if(!row.manifest && metadata.publishedReleaseId)return unavailable();
+  if(!row.manifest)return;
+  const manifest=evidence(row.manifest);
+  if(manifest.format!=="mao.run-release/1" || manifest.businessId!==system || fingerprint(manifest)!==row.release_id)
+    return unavailable();
+  if(metadata.publishedReleaseId && (manifest.published!==true || metadata.publishedReleaseId!==manifest.publicationId
+    || metadata.graphReleaseId!==manifest.graphRelease))return unavailable();
+  if(manifest.published!==true)return;
+  if(!manifest.graphRelease||!manifest.publicationId||!Array.isArray(manifest.skills))return unavailable();
+  return manifest as {graphRelease:string;publicationId:string;resourcesDigest:string;skills:ReleaseCatalog["resources"]["skills"]};
+}
+export function checkRunPublication(receipt:NonNullable<ReturnType<typeof publishedRun>>,publication:RunPublication) {
+  if(!publication.strict || receipt.publicationId!==publication.publicationId ||
+    receipt.resourcesDigest!==publication.resourcesDigest || fingerprint(receipt.skills)!==fingerprint(publication.resources.skills))
+    return unavailable();
+  return publication;
+}
+export function localRunPublication(db:StateDatabase,system:string,runId:string) {
+  const receipt=publishedRun(db.query<RunReceipt>(runReceiptQuery).get(runId,system),system);
+  if(receipt)return checkRunPublication(receipt,localPublication(db,system,receipt.graphRelease));
+}
+export async function providerRunPublication(db:AsyncStateDatabase,system:string,runId:string) {
+  const receipt=publishedRun(await db.query<RunReceipt>(runReceiptQuery).get(runId,system),system);
+  if(receipt)return checkRunPublication(receipt,await providerPublication(db,system,receipt.graphRelease));
 }
 
 export function publicationWrites(dialect:SqlDialect, p:Publication,snapshot:ReleaseCatalog) {
   const graph=JSON.parse(p.graph);
+  const sealed=p.action==="publish"||p.action==="rollback";
   const manifest={format:"mao.production-publication/1",businessId:p.businessId,graphId:p.graphId,baseId:p.baseId,
     graphDigest:fingerprint(graph),architectureDigest:graph.productionArchitecture?fingerprint(graph.productionArchitecture):null,
-    action:p.action,rollbackOf:p.rollbackOf??null,publishedAt:p.at,...snapshot,
+    action:p.action,rollbackOf:p.rollbackOf??null,publishedAt:p.at,resources:snapshot.resources,resourcesDigest:snapshot.resourcesDigest,
+    ...(sealed&&{sealDigest:fingerprint(snapshot.seals)}),
     validation:{shadow:p.shadow?fingerprint(JSON.parse(p.shadow)):null,offline:p.offline?fingerprint(JSON.parse(p.offline)):null}};
   const publicationId=fingerprint(manifest);
   const ref="publication:"+publicationId;
   return [
     {sql:"INSERT INTO production_publications(graph_id,business_id,publication_id,manifest,published_at,request_hash,input_hash) VALUES(?,?,?,?,?,?,?)",
       args:[p.graphId,p.businessId,publicationId,canonicalJson(manifest),p.at,p.request?.requestHash??null,p.request?.inputHash??null]},
+    ...(sealed?[{sql:"INSERT INTO production_release_seals(graph_id,business_id,payload) VALUES(?,?,?)",
+      args:[p.graphId,p.businessId,canonicalJson(snapshot.seals)]}]:[]),
+    ...(sealed?snapshot.seals.flatMap(item=>item.sourceRef?[link(dialect,item.sourceRef,ref,"source")]:[]):[]),
     link(dialect,"business:"+p.businessId,ref,"published"),
     link(dialect,ref,"graph:"+p.graphId,"activates"),
     ...(p.baseId?[link(dialect,"graph:"+p.baseId,ref,"previous")]:[]),

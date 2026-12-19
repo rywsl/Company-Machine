@@ -31,7 +31,7 @@ import { browserTicketForWait, completedBrowserTurn, ordinaryBrowserWait, ordina
 import { FactoryError } from "./legacy/errors";
 import { projectSecretConnectorUpdate } from "./project-secret-update";
 import { verifyRegistryRunRoute } from "./registry-run-route";
-import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
+import { canonicalJson, randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { activeGraphReleaseId, architectureRelease, graphBaseline, graphEditorSnapshot, graphPublicationChecks, graphRevision, insertArchitectureRelease, matchesArchitecture, type PublishedGraph } from "./business-graph-authority";
 import { businessSystemDisabled, callableMachineUnit, type ActionReceipt, type ActionReceiptOutcome, type ActionRequest, type ActionRequestStatus, type Artifact, type BusinessConversion, type BusinessRun, type BusinessSystem, type BusinessUnit, type Event, type ForemanEnvelope, type Project, type ProjectSource, type ProjectUpdate, type SecretRequest, type SecretRequestStatus, type TalkMessage, type UnitRun } from "./models";
 import { isMachineProducerProof, sameMachineProducerProof, type MachineProducerProof } from "./machine-provenance";
@@ -49,7 +49,7 @@ import { authoredProjectPublication, authoredProjectSourceReceipt, type Authored
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, fenceAsyncWrites, readSnapshot, type WriteGuard, type AsyncStateDatabase } from "./state-database";
 import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
-import { assertPublicationResources, checkPublicationAuthority, providerCatalog, previousPublication, publicationAuthority, publicationForRun, publicationWrites, type PublicationRequest } from "./production-releases";
+import { assertPublicationResources, checkPublicationAuthority, providerCatalog, previousPublication, publicationAuthority, providerPublication, providerRunPublication, publishedUnit, publicationWrites, type PublicationRequest } from "./production-releases";
 import { readReleaseInputs, recordReleaseInputs, releaseInputDigest } from "./production-releases";
 import { graphOwnerParams, graphOwnerQuery, pendingProductionReview, priorScriptKey, scriptRevision, scriptTarget, type ScriptGuard, type GraphGuard } from "./production-coordination";
 import { acceptsConversation, activeConversation, conversationId, conversationKey, excludeConversationCards, foremanSessionsSchema, foremanSessionIndex, lockConversationTurn, pendingConversationScope, retiredQuestion, reviewScope, type Conversation } from "./foreman-sessions";
@@ -1892,6 +1892,8 @@ export class AsyncBusinessStore {
   }
 
   private async resetOperatorExecution(db: AsyncStateDatabase, unitRunId: string, unit: BusinessUnit): Promise<void> {
+    const run=await db.query<{run_id:string}>("SELECT run_id FROM unit_runs WHERE id=?").get(unitRunId);
+    if(run)unit=publishedUnit(await providerRunPublication(db,unit.businessSystemId,run.run_id),unit);
     await db.query("DELETE FROM async_unit_checkpoint_handoff WHERE unit_run_id=?").run(unitRunId);
     await db.query("DELETE FROM async_unit_execution WHERE unit_run_id=?").run(unitRunId);
     if (unit.status !== "archived") await this.writeUnitExecution(db, unitRunId, await this.captureUnitExecution(db, unit));
@@ -2485,13 +2487,15 @@ export class AsyncBusinessStore {
       if (input.rawInputs.some((ref) => !raw.has(ref))) throw new Error(rawInputUnavailable.code);
     }
     const architecture = readBusinessArchitecture({ id: input.businessSystemId, metadata } as BusinessSystem);
+    const graphReleaseId = activeGraphReleaseId(metadata, architecture);
+    const publication=graphReleaseId ? await providerPublication(transaction,input.businessSystemId,graphReleaseId) : undefined;
     const machines = new Map<string, BusinessUnit>();
-    if (architecture) {
+    if (architecture || publication?.strict) {
       const rows = await transaction.query("SELECT * FROM business_units WHERE business_system_id=? AND kind='machine'")
         .all(input.businessSystemId);
       for (const row of rows) {
         const unit = this.businessUnitFromRow(row);
-        machines.set(unit.id, unit);
+        if(!publication?.strict||unit.status!=="archived")machines.set(unit.id,publishedUnit(publication,unit));
       }
     }
     const inputGraph = architecture ? architectureInputGraph(architecture) : metadata.graph;
@@ -2525,8 +2529,7 @@ export class AsyncBusinessStore {
       verifiedUnit = { id: unit.id, contract };
     }
     const edges = graph.edges.filter(({ source, target }) => unitIds.has(source) && unitIds.has(target));
-    const { graphReleaseId: _suppliedRelease, factoryMode: _suppliedMode, ...runMetadata } = input.metadata ?? {};
-    const graphReleaseId = activeGraphReleaseId(metadata, architecture);
+    const { graphReleaseId: _suppliedRelease, publishedReleaseId: _suppliedPublication, factoryMode: _suppliedMode, ...runMetadata } = input.metadata ?? {};
     const kernel = runMetadata.kernel;
     if (kernel && typeof kernel === "object" && "registry_route" in kernel) {
       const { registry_route: _routingWitness, ...binding } = kernel;
@@ -2541,7 +2544,8 @@ export class AsyncBusinessStore {
       : typeof coordination?.contextRef === "string" ? coordination.contextRef : undefined;
     const value: BusinessRun = { id: this.uuid(), businessSystemId: input.businessSystemId, status: executionUnits.length ? "queued" : "failed",
       externalId, idempotencyKey, trigger: input.trigger ?? "manual",
-      metadata: { ...runMetadata, ...(input.factory ? { factoryMode: input.factory.mode } : {}), ...(graphReleaseId ? { graphReleaseId } : {}) },
+      metadata: { ...runMetadata, ...(input.factory ? { factoryMode: input.factory.mode } : {}),
+        ...(publication?.strict && {publishedReleaseId:publication.publicationId}), ...(graphReleaseId ? { graphReleaseId } : {}) },
       createdAt: timestamp, updatedAt: timestamp };
     const coordinationId = requestedCoordinationId ?? (contextRef === undefined ? undefined : value.id);
     await transaction.query(`INSERT INTO business_runs(id,business_system_id,status,${this.triggerColumn},metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`)
@@ -2560,15 +2564,15 @@ export class AsyncBusinessStore {
       const contract = contracts.get(unit.id);
       await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,coordination_id,context_ref,created_at,updated_at,production_contract) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?,?,?,?)")
         .run(unitRunId, value.id, unit.id, json(contract ? externalInputs(contract) : runInputs), coordinationId ?? null, contextRef ?? null, timestamp, timestamp, contract ? json(contract) : null);
-      const definition = await this.getExecutionUnit(transaction, unit.id);
-      if (!definition) throw new Error("BUSINESS_UNIT_NOT_FOUND");
+      const current = await this.getExecutionUnit(transaction, unit.id);
+      if (!current) throw new Error("BUSINESS_UNIT_NOT_FOUND");
+      const definition=publishedUnit(publication,current);
       const binding=await this.captureUnitExecution(transaction, definition);
       await this.writeUnitExecution(transaction,unitRunId,binding);
       captured.push({unit:definition,unitRunId,revisionId:binding.revision?.id,profileId:binding.profile?.id,contractDigest:contract?.digest});
     }
-    const publication=graphReleaseId ? publicationForRun(
-      await transaction.query(previousPublication).get(input.businessSystemId,graphReleaseId),await providerCatalog(transaction,input.businessSystemId)) : undefined;
-    for(const write of freezeRunHistory(this.dbDialect,value,edges,captured,[...machines.values()].filter(m=>[...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture,publication))
+    for(const write of freezeRunHistory(this.dbDialect,value,edges,captured,[...machines.values()].filter(m=>
+      publication?.strict||[...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture,publication))
       await transaction.query(write.sql).run(...write.args);
     await this.appendEventWith(transaction, "run.created", {
       runId: value.id, businessSystemId: value.businessSystemId, externalId: value.externalId, idempotencyKey: value.idempotencyKey,
@@ -2785,6 +2789,12 @@ export class AsyncBusinessStore {
       if (!run || run.status === "paused" || run.status === "completed" || run.status === "cancelled" || !(await this.businessRunPlan(transaction, runId)).dispatchAllowed) return undefined;
       const pending = await transaction.query<FrozenRow & { id: string; attempt: number; inputs: string; error: string | null }>("SELECT id,attempt,inputs,error,production_contract FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
       if (!pending || (expectedAttempt !== undefined && Number(pending.attempt) !== expectedAttempt)) return undefined;
+      const publication=await providerRunPublication(transaction,run.businessSystemId,runId);
+      if(publication) {
+        const binding=await this.getUnitExecution(pending.id,transaction);
+        if(!binding || canonicalJson(publishedUnit(publication,binding.unit).metadata)!==canonicalJson(binding.unit.metadata))
+          throw new FactoryError("PRODUCTION_RELEASE_UNAVAILABLE","已发布工位快照无法核验");
+      }
       let preparedBinding: UnitExecution | undefined;
       if (preparedProfile) {
         const binding = await this.getUnitExecution(pending.id, transaction);

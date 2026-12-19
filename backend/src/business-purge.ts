@@ -150,6 +150,7 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
     ["runtime_revisions", system],
     ["business_graph_shadow_cases", system],
     ["production_release_inputs", exact("business_id")],
+    ["production_release_seals", exact("business_id")],
     ["production_publications", exact("business_id")],
     ["business_graph_releases", system],
     ["business_conversions", system],

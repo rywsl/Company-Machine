@@ -962,7 +962,12 @@ export class AsyncOperatorCoordinator {
       if (!remote && prepared?.execution_mode === "trusted_container" && !prepared.image && !this.options.spawn && !this.options.acpSpawn) continue;
       const claimId = randomUuid();
       const claimed = await store.claimUnitRun(runId, queued.unitId, claimId, predecessors.flatMap(({ outputs }) => outputs),
-        profile && prepared && this.options.prepareHarnessImage ? { expected: execution, prepared, expectedError: queued.error } : undefined, queued.attempt);
+        profile && prepared && this.options.prepareHarnessImage ? { expected: execution, prepared, expectedError: queued.error } : undefined, queued.attempt)
+        .catch(async error=>{
+          if(!(error instanceof FactoryError) || !error.code.startsWith("PRODUCTION_RELEASE_"))throw error;
+          progressed=Boolean(await store.completeUnitRun(queued.id,"blocked",[],error.code,undefined,[],queued.attempt))||progressed;
+          return undefined;
+        });
       if (claimed) {
         if (execution.bindingEvidence) await store.appendEvent("operator.binding.evaluated", { runId,
           unitRunId: claimed.id, attempt: claimed.attempt, ...execution.bindingEvidence });

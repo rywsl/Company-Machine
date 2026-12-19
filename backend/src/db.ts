@@ -58,7 +58,7 @@ import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import { fenceLocalWrites, type StateDatabase } from "./state-database";
 import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
-import { assertPublicationResources, checkPublicationAuthority, localCatalog, previousPublication, publicationAuthority, publicationForRun, publicationWrites, type PublicationRequest } from "./production-releases";
+import { assertPublicationResources, checkPublicationAuthority, localCatalog, previousPublication, publicationAuthority, localPublication, localRunPublication, publishedUnit, publicationWrites, type PublicationRequest } from "./production-releases";
 import { readReleaseInputs, recordReleaseInputs, releaseInputDigest } from "./production-releases";
 import { graphOwnerParams, graphOwnerQuery, pendingProduction, priorScriptKey, scriptRevision, scriptTarget, type ScriptGuard, type GraphGuard } from "./production-coordination";
 import { acceptsConversation, activeConversation, conversationId, conversationKey, excludeConversationCards, foremanSessionsSchema, foremanSessionIndex, pendingConversationScope, retiredQuestion, reviewScope, syncConversationAvailable, type Conversation } from "./foreman-sessions";
@@ -1661,7 +1661,10 @@ export class SqliteStore {
       const missingExternalInputs = architecture ? architectureInputGraph(architecture).missingExternalInputs : [];
       if (missingExternalInputs.length) throw new Error("BUSINESS_INPUT_CONTRACT_MISSING");
       const runInputs = businessRunInputs(inputGraph, [...inputs, ...(options?.rawInputs ?? []), ...(selected?.refs ?? [])], options?.parameters);
-      const availableUnits = this.listBusinessUnits(businessSystemId);
+      const releaseId = system.metadata.graphReleaseId;
+      const publication=typeof releaseId==="string" ? localPublication(this.db,businessSystemId,releaseId) : undefined;
+      const availableUnits = this.listBusinessUnits(businessSystemId).map(unit=>
+        unit.status==="archived"?unit:publishedUnit(publication,unit));
       const units = availableUnits.filter((unit) => unit.status !== "archived" && !callableMachineUnit(unit));
       const graph = this.businessGraph(businessSystemId);
       const executionUnits = graph.nodes ? units.filter((unit) => graph.nodes!.has(unit.id)) : units;
@@ -1670,9 +1673,10 @@ export class SqliteStore {
         requireProjectRunScope(options.mailboxProjectId, visible, executionUnits, architecture, this.resolveBusinessMaterialRefs(businessSystemId, inputs));
       }
       const timestamp = this.timestamp();
-      const { graphReleaseId: _requestedRelease, factoryMode: _suppliedMode, ...runMetadata } = metadata;
-      const releaseId = system.metadata.graphReleaseId;
-      const safeMetadata = redactStoredValue({ ...runMetadata, ...(factory ? { factoryMode: factory.mode } : {}), ...(typeof releaseId === "string" ? { graphReleaseId: releaseId } : {}) }) as Record<string, unknown>;
+      const { graphReleaseId: _requestedRelease, publishedReleaseId: _suppliedPublication, factoryMode: _suppliedMode, ...runMetadata } = metadata;
+      const safeMetadata = redactStoredValue({ ...runMetadata, ...(factory ? { factoryMode: factory.mode } : {}),
+        ...(publication?.strict && {publishedReleaseId:publication.publicationId}),
+        ...(typeof releaseId === "string" ? { graphReleaseId: releaseId } : {}) }) as Record<string, unknown>;
       const run: BusinessRun = { id: this.uuid(), businessSystemId, externalId, idempotencyKey, status: executionUnits.length ? "queued" : "failed", trigger, metadata: safeMetadata, createdAt: timestamp, updatedAt: timestamp };
       this.db.query("INSERT INTO business_runs (id,business_system_id,status,trigger,metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
         .run(run.id, businessSystemId, run.status, trigger, json(safeMetadata), externalId ?? null, idempotencyKey ?? null, timestamp, timestamp);
@@ -1695,9 +1699,8 @@ export class SqliteStore {
         captured.push({unit,unitRunId,revisionId:activeRevision?.get(businessSystemId,unit.kind,unit.id)?.id,contractDigest:contract?.digest});
         insert.run(unitRunId, run.id, unit.id, json(contract ? externalInputs(contract) : runInputs), timestamp, timestamp, contract ? json(contract) : null);
       }
-      const publication=typeof releaseId==="string" ? publicationForRun(
-        this.db.query(previousPublication).get(businessSystemId,releaseId),localCatalog(this.db,businessSystemId)) : undefined;
-      for(const write of freezeRunHistory("sqlite",run,edges,captured,availableUnits.filter(m=>[...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture,publication))
+      for(const write of freezeRunHistory("sqlite",run,edges,captured,availableUnits.filter(m=>
+        publication?.strict && m.kind==="machine" && m.status!=="archived" || [...contracts.values()].some(c=>c.primaryMachineId===m.id)),runInputs,architecture,publication))
         this.db.query(write.sql).run(...write.args);
       if (options?.verificationFor) {
         const source = options.verificationFor;
@@ -2528,6 +2531,10 @@ export class SqliteStore {
     this.db.query("UPDATE business_run_graphs SET edges_indexed=1 WHERE run_id=?").run(runId);
   }
 
+  publishedExecutionUnit(runId:string,unit:BusinessUnit) {
+    return publishedUnit(localRunPublication(this.db,unit.businessSystemId,runId),unit);
+  }
+
   claimUnitRun(runId: string, unitId: string, sessionId: string, owner?: UnitRunOwner, expectedAttempt?: number): UnitRun | undefined {
     const timestamp = this.timestamp();
     return this.db.transaction(() => {
@@ -2536,6 +2543,7 @@ export class SqliteStore {
       const current = this.db.query<FrozenRow & { id: string; attempt: number }>("SELECT id,attempt,production_contract FROM unit_runs WHERE run_id=? AND unit_id=? AND status='queued'").get(runId, unitId);
       if (run.trigger === "package-acceptance" && this.getBusinessSystem(run.businessSystemId)?.status !== "active") return undefined;
       if (!current || (expectedAttempt !== undefined && Number(current.attempt) !== expectedAttempt)) return undefined;
+      localRunPublication(this.db,run.businessSystemId,runId);
       const contract = frozenProduction(current);
       if (contract) {
         const mapped = productionInputs(contract, this.db.query<SourceRow>(selectSources).all(runId));

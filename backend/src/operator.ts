@@ -215,6 +215,11 @@ export class OperatorCoordinator {
       }
     };
     const work = this.run(runId, unitRun.id, restart).then(advance, (error) => {
+      if(error instanceof FactoryError && error.code.startsWith("PRODUCTION_RELEASE_")) {
+        const blocked=this.options.store.completeUnitRun(unitRun.id,"blocked",[],error.code);
+        if(blocked)this.options.events.publish("operator.run.blocked",{runId,unitRunId:unitRun.id,reason:error.code});
+        return advance(null);
+      }
       advance();
       throw error;
     });
@@ -469,7 +474,8 @@ export class OperatorCoordinator {
     this.awaitingRuntime.delete(unitRunId);
     const unitRun = this.options.store.getUnitRun(runId, unitRunId);
     if (!unitRun || unitRun.status !== "queued") return;
-    const unit = this.options.store.getBusinessUnit(unitRun.unitId);
+    const live = this.options.store.getBusinessUnit(unitRun.unitId);
+    const unit = live && this.options.store.publishedExecutionUnit(runId,live);
     if (!unit || unit.kind !== "operator" || (!unit.projectId && !isDeveloperOperator(unit))) {
       this.options.store.completeUnitRun(unitRun.id, "blocked", [], "operator-project-unavailable");
       if (unit) this.signal(unit, unitRun, "blocked", "blocking", "Operator 缺少可用项目", { detail: "operator-project-unavailable", requiresAction: true });

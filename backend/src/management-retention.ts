@@ -82,6 +82,19 @@ export async function collectManagementRoots(db:Database,reader:Reader,auditing=
   if(known.has("unit_recovery_reviews")) {
     for(const row of db.query("SELECT evidence_ref FROM unit_recovery_reviews WHERE evidence_ref IS NOT NULL").all())roots.keep("evidence",row.evidence_ref);
   }
+  if(known.has("production_release_seals")&&known.has("production_publications")) {
+    for(const row of db.query(`SELECT p.manifest,p.publication_id,s.payload FROM production_publications p
+      LEFT JOIN production_release_seals s ON s.graph_id=p.graph_id AND s.business_id=p.business_id`).all()) {
+      try {
+        const manifest=JSON.parse(row.manifest);
+        if(digestBytes(canonicalBytes(manifest))!==row.publication_id)invalid();
+        if(!manifest.sealDigest&&!row.payload)continue;
+        const sealed=JSON.parse(row.payload);
+        if(!Array.isArray(sealed)||digestBytes(canonicalBytes(sealed))!==manifest.sealDigest)invalid();
+        for(const item of sealed)if(item.sourceRef)roots.keep("publication",item.sourceRef);
+      }catch {roots.issue("invalid_publication");}
+    }
+  }
   if(known.has("management_releases")) {
     for(const row of db.query("SELECT release_id,manifest FROM management_releases").all()) {
       try {

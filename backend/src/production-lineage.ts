@@ -4,7 +4,7 @@ import { fingerprint } from "./management-command";
 import { insertIgnore } from "./sql";
 import type { Allocation } from "./execution-model";
 import type { AsyncStateDatabase } from "./state-database";
-import type { ReleaseCatalog } from "./production-releases";
+import type { RunPublication } from "./production-releases";
 
 type Dialect="sqlite"|"postgres"|"mysql";
 export const productionHistorySchema=`
@@ -18,6 +18,9 @@ export const productionHistorySchema=`
   );
   CREATE TABLE IF NOT EXISTS production_release_inputs (
     graph_id VARCHAR(128) PRIMARY KEY, business_id VARCHAR(128) NOT NULL, input_hash VARCHAR(71) NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS production_release_seals (
+    graph_id VARCHAR(128) PRIMARY KEY, business_id VARCHAR(128) NOT NULL, payload TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS management_lineage (
     link_id VARCHAR(71) PRIMARY KEY, source_id VARCHAR(191) NOT NULL, target_id VARCHAR(191) NOT NULL, relation VARCHAR(40) NOT NULL
@@ -63,13 +66,14 @@ export async function pinnedMachineSource(db:AsyncStateDatabase,runId:string,mac
 
 // Build a single write set for both repositories. No credentials, prompts or input values enter history.
 export function freezeRunHistory(dialect:Dialect,run:BusinessRun,edges:unknown,units:CapturedUnit[],machines:BusinessUnit[],inputs:string[],architecture:unknown,
-  publication?:ReleaseCatalog & {publicationId:string|null}) {
+  publication?:RunPublication) {
   const graph=typeof run.metadata.graphReleaseId==="string"?run.metadata.graphReleaseId:null;
   const descriptors=units.map(({unit,revisionId,profileId,contractDigest})=>({
     ...unitIdentity(unit),runtimeRevision:revisionId??null,profileId:profileId??unit.profileId??null,contract:contractDigest??null
   })).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
   const manifest={format:"mao.run-release/1",businessId:run.businessSystemId,graphRelease:graph,graphDigest:digest(edges),
     architectureDigest:digest(architecture),units:descriptors,machines:machines.map(unitIdentity).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0),
+    ...(publication?.strict&&{published:true}),
     ...(publication&&{publicationId:publication.publicationId,resourcesDigest:publication.resourcesDigest,
       grants:publication.resources.grants,skills:publication.resources.skills,profiles:publication.resources.profiles})};
   const release=fingerprint(manifest);
@@ -128,6 +132,11 @@ export async function recordExecutionHistory(db:AsyncStateDatabase,task:Allocati
     [allocation,"attempt:"+fingerprint([spec.taskId,authority.attempt]),task.state],
   ];
   if(task.state==="completed"&&task.result) edges.push([allocation,"cas://"+task.result,"receipt"]);
+  if(spec.operation.kind==="host"&&spec.operation.service==="browser"&&spec.operation.effect) {
+    const effect="effect:"+spec.operation.effect.effectId;
+    edges.push([id,effect,"dispatched"]);
+    if(task.state==="completed"&&task.result)edges.push([effect,"cas://"+task.result,"receipt"]);
+  }
   if(task.checkpoint) {
     const checkpoint="checkpoint:"+task.checkpoint.id;
     edges.push(["allocation:"+task.checkpoint.sourceAllocationId,checkpoint,"sealed"]);

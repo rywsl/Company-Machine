@@ -10,6 +10,76 @@ import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { decodePinnedMachine, pinnedMachineSource, recordExecutionHistory, unitIdentity } from "../src/production-lineage";
 import { fingerprint } from "../src/management-command";
 import type { Allocation } from "../src/execution-model";
+import { OperatorSkills } from "../src/operator-skills";
+import { productionReleases } from "../src/production-releases";
+
+test("explicit publication pins script, Machine and skill versions on both stores and rechecks grants on claim",async()=>{
+  for(const mode of ["sync","async"]) {
+    const root=mkdtempSync(join(tmpdir(),"mao-sealed-publication-"));
+    const app=mode==="sync"?createApp({storageRoot:root,dbPath:":memory:",legacyPath:":memory:",dispatchWork:false}):
+      createAsyncApp({root,env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"},dispatchers:{}});
+    try {
+      const store=await app.store;
+      const {id:system}=await store.createBusinessSystem({name:"Pinned"});
+      const project="dbPath" in store?store.createIntake({name:"project",business_system_id:system}):
+        await store.createProject({name:"project",businessSystemId:system});
+      const unit=await store.createBusinessUnit({id:"sealed-operator",name:"Operator",businessSystemId:system,projectId:project.id,
+        kind:"operator",status:"ready",metadata:{operator_mode:"script",script:{language:"javascript",source:"// ORIGINAL"}}});
+      const sourceRef="cas://"+await app.storage.blob.put(new TextEncoder().encode("original program"));
+      const other="cas://"+await app.storage.blob.put(new TextEncoder().encode("later program"));
+      const machine=await store.createBusinessUnit({id:"sealed-machine",name:"Machine",businessSystemId:system,projectId:project.id,
+        kind:"machine",status:"ready",machineRef:sourceRef,metadata:{authoredMachine:{entrypoint:"main.ts",sourceRef,access:"system"}}});
+      const skills=new OperatorSkills(store.db,app.storage.blob,()=>new Date().toISOString());
+      const scope={unitId:unit.id,businessSystemId:system,runId:"source",unitRunId:"source-unit",attempt:1};
+      const save=async(content:string)=>{
+        const result=await skills.mailbox(scope,"operator.skill.save",{key:"render",summary:"render",applicability:"text",
+          files:[{path:"main.ts",content}]},async()=>{},v=>v) as {versionId:string};
+        await store.db.query("UPDATE operator_skill_heads SET version_id=?,generation=generation+1 WHERE unit_id=? AND skill_key='render'")
+          .run(result.versionId,unit.id);
+        return result.versionId;
+      };
+      const original=await save("// approved skill");
+      await store.db.query("INSERT INTO business_resource_grants(unit_id,binding_name,kind,resource_id,updated_at) VALUES(?,?,?,?,?)")
+        .run(unit.id,"editor","secret","private-alias","1");
+      const graph={nodes:[{id:unit.id,type:"operator"}],edges:[]};
+      const draft=await store.changeGraphRelease(system,{kind:"draft",graph});
+      const graphId=draft.release!.id;
+      expect((await store.changeGraphRelease(system,{kind:"publish",id:graphId})).release?.id).toBe(graphId);
+      expect(JSON.stringify(await productionReleases(store,system))).not.toContain("ORIGINAL");
+      const create=async()=>"dbPath" in store?store.createBusinessRun(system)!:store.createBusinessRun({businessSystemId:system});
+      const queued=await create();
+      await store.updateBusinessUnitScript(system,unit.id,"// CHANGED","foreman");
+      await store.db.query("UPDATE business_units SET machine_ref=?,metadata=? WHERE id=?").run(other,
+        JSON.stringify({...machine.metadata,authoredMachine:{entrypoint:"main.ts",sourceRef:other,access:"system"}}),machine.id);
+      await save("// replacement skill");
+      const next=await create();
+      for(const run of [queued,next]) {
+        const [work]=await store.listUnitRuns(run.id);
+        const bound="dbPath" in store?store.publishedExecutionUnit(run.id,store.getBusinessUnit(unit.id)!):
+          (await store.prepareUnitExecution(work))!.unit;
+        expect(bound.metadata.script).toMatchObject({source:"// ORIGINAL"});
+        const receipt=await store.db.query<{manifest:string;release_id:string}>("SELECT * FROM management_releases WHERE run_id=?").get(run.id);
+        expect(receipt!.manifest).not.toContain("ORIGINAL");
+        expect(decodePinnedMachine(receipt,machine.id)?.sourceRef).toBe(sourceRef);
+        for(const attempt of [1,2]) {
+          const selected=await skills.select({...scope,runId:run.id,unitRunId:work.id,attempt},false);
+          expect(selected.map(item=>[item.version.id,item.trial])).toEqual([[original,false]]);
+        }
+      }
+      expect((await store.claimUnitRun(queued.id,unit.id,"current"))?.status).toBe("running");
+      await store.db.query("UPDATE business_resource_grants SET revoked_at='2' WHERE unit_id=?").run(unit.id);
+      await expect(create()).rejects.toThrow("PRODUCTION_RELEASE_GRANT_CHANGED");
+      await expect((async()=>store.claimUnitRun(next.id,unit.id,"revoked"))()).rejects.toThrow("PRODUCTION_RELEASE_GRANT_CHANGED");
+      expect((await store.listUnitRuns(next.id))[0].status).toBe("queued");
+      await store.db.query("UPDATE business_resource_grants SET revoked_at=NULL WHERE unit_id=?").run(unit.id);
+      await store.db.query("DELETE FROM management_releases WHERE run_id=?").run(next.id);
+      await expect((async()=>store.claimUnitRun(next.id,unit.id,"lost"))()).rejects.toThrow("PRODUCTION_RELEASE_UNAVAILABLE");
+      await store.db.query("DELETE FROM production_release_seals WHERE graph_id=?").run(graphId);
+      await expect(create()).rejects.toThrow("PRODUCTION_RELEASE_UNAVAILABLE");
+      expect((await store.db.query("SELECT id FROM business_runs WHERE business_system_id=?").all(system))).toHaveLength(2);
+    } finally {await app.shutdown();rmSync(root,{recursive:true,force:true,maxRetries:3});}
+  }
+});
 
 test("production publication and rollback fence graph and resources and preserve running versions on both stores", {timeout:30000}, async()=>{
   for(const mode of ["sync","async"]) {
