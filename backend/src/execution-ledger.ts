@@ -3,7 +3,7 @@ import { hostname } from "node:os";
 import { canonicalBytes, randomBearerToken, randomUuid, type Clock } from "./legacy/foundation";
 import type { AsyncStateDatabase as DB } from "./state-database";
 import { insertIgnore, upsert } from "./sql";
-import { dbNow } from "./management-command";
+import { dbNow, writeTransaction } from "./management-command";
 import {
   assigned, capacity, checkpointContract, compatible, digest, executionId, executionProtocol, executionVersion, hash, inviteMs, leaseMs, localCapacity,
   runtimeFingerprint,
@@ -183,12 +183,12 @@ export class ExecutionLedger {
     });
   }
   private async write<T>(fn:(tx:Tx)=>Promise<T>) {
-    return this.options.db.transaction(async db=>{
+    return writeTransaction(this.options.db,async db=>{
       const epoch=await this.options.authorityEpoch?.(db)??"standalone";
       const now=this.options.clock?.now().getTime()??await dbNow(db);
       requireExecution(epoch&&Number.isSafeInteger(now),"EXECUTION_AUTHORITY_UNAVAILABLE","管理权威不可用");
       return fn({db,epoch,now});
-    });
+    },"execution");
   }
   private async owned(tx:Tx,owner:Owner) {
     const entry=await lockHost(tx,owner.hostId);

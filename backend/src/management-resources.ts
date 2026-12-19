@@ -2,7 +2,7 @@ import { AsyncBusinessStore } from "./async-db";
 import { insertArbitrationSession } from "./foreman-sessions";
 import { attachRecommendations } from "./foreman-arbitration";
 import { canonicalJson, randomUuid } from "./legacy/foundation";
-import { CommandLedger, dbNow, fingerprint, lockResources, lockSuffix, rejectManagement, requiredId } from "./management-command";
+import { CommandLedger, dbNow, fingerprint, lockResources, lockSuffix, rejectManagement, requiredId, writeTransaction } from "./management-command";
 import { patchResourceTree, readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
 import type { AsyncStateDatabase as DB } from "./state-database";
 import type { BlobProvider } from "./providers";
@@ -248,7 +248,7 @@ export class ResourceManager {
   async contention(target:string,taskIds:string[]) {
     await this.open();
     if (!requiredId(target).startsWith("execution:") || new Set(taskIds).size<2) rejectManagement("MANAGEMENT_CONFLICT_INVALID");
-    const result=await this.db.transaction(async db=>{
+    const result=await writeTransaction(this.db,async db=>{
       await this.ledger.authority(db);
       await lockResources(db,[target]);
       return this.newConflict(db,target,taskIds.map(id=>requiredId(id)),[],await dbNow(db));

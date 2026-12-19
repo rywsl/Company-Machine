@@ -260,3 +260,22 @@ test("a retried delete returns its prior receipt and a merge needs a separately 
   const merged=await r.decide(id,{...decision,mergeDraft:draft.result.revisionId});
   expect([...(await r.files(merged.result.head!)).keys()].sort()).toEqual(["keep","other"]);
 }));
+
+test("independent SQLite controllers initialize concurrently and never replay a busy command callback",{timeout:30000},async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-sqlite-contention-"));
+  const stores=Array.from({length:3},()=>open(join(root,"factory.db")));
+  try{
+    const controllers=stores.map(db=>new CommandLedger(db));
+    const statuses=await Promise.all(controllers.map(ledger=>ledger.status()));
+    expect(new Set(statuses.map(s=>s.epoch)).size).toBe(1);
+    let calls=0;
+    const attempts=await Promise.all(Array.from({length:90},(_,i)=>controllers[i%3].run({...cmd,requestId:"worker-"+i},async()=>{
+      calls++;
+      await new Promise(resolve=>setTimeout(resolve,10));
+      return {result:{id:calls}};
+    })));
+    expect(calls).toBe(1);
+    expect(attempts.filter(row=>!row.replay)).toHaveLength(1);
+    expect(attempts.every(row=>row.result.id===1)).toBe(true);
+  }finally{for(const db of stores)await db.close();rmSync(root,{recursive:true,force:true});}
+});

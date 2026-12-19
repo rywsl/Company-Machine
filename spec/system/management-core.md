@@ -9,6 +9,7 @@
 - 实现：`backend/src/management-command.ts#CommandLedger`
 - 实现：`backend/src/db.ts#SqliteStore`
 - 实现：`backend/src/management-command.ts#lockResources`
+- 实现：`backend/src/management-command.ts#writeTransaction`
 - 实现：`backend/src/management-resources.ts#ResourceManager`
 - 实现：`backend/src/management-plane.ts#ManagementPlane`
 - 实现：`backend/src/production-lineage.ts#freezeRunHistory`
@@ -31,7 +32,7 @@
 
 ## 5. 行为
 
-文件型 SQLite 工厂在同一事务中创建业务表、索引和历史回填。管理账本与执行表分别在短事务内初始化，Git 网关按需载入。提供方托管的数据库保留自身事务边界。
+文件型 SQLite 工厂在同一事务中创建业务表、索引和历史回填。管理账本与执行表分别在短事务内初始化，Git 网关按需载入。提供方托管的数据库保留自身事务边界。 同库的多个 SQLite 连接在更改账本前先取得写锁。仅对可重复建表或尚未进入业务回调的锁竞争执行有界退避。
 
 同一请求和意图在一笔事务内登记。命令变更、回执及待执行动作共同提交。重试不因节点或会话变化而重新执行。按稳定次序协调受影响资源。管理代次采用随机实例标识和递增代次，维护冻结时将已发出尚未确认的操作标记为待核对。切换要求可信维护流程证明旧写端隔离及事务连续，旧进程必须重新加入。
 
@@ -54,6 +55,7 @@
 - 验收：`backend/tests/management-core.test.ts#maintenance freeze stops writes through both existing HTTP entrypoints`
 - 验收：`backend/tests/management-core.test.ts#registered project ownership captures catalog changes without relying on caller supplied dependencies`
 - 验收：`backend/tests/management-core.test.ts#a retried delete returns its prior receipt and a merge needs a separately authored draft`
+- 验收：`backend/tests/management-core.test.ts#independent SQLite controllers initialize concurrently and never replay a busy command callback`
 
 ## 8. 错误示范与正确示范
 

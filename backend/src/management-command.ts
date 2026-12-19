@@ -1,3 +1,4 @@
+import { ProviderError } from "./provider-errors";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, canonicalJson, digestBytes, randomUuid } from "./legacy/foundation";
 import { insertIgnore, upsert } from "./sql";
@@ -46,6 +47,27 @@ export async function lockResources(db:DB, keys:readonly string[]) {
   }
 }
 
+// Bun.SQL opens a deferred SQLite transaction. Reserve the writer before taking a read
+// snapshot so a concurrent CLI or another connection cannot cause a lock upgrade failure.
+export async function writeTransaction<T>(db:DB,work:(tx:DB)=>Promise<T>,owner:"management"|"execution"="management"):Promise<T> {
+  if (db.dialect!=="sqlite")return db.transaction(work);
+  for(let attempt=0;;attempt++) {
+    let began=false;
+    try {
+      return await db.transaction(async tx=>{
+        if(owner==="management")await tx.exec("UPDATE management_authority SET id=id WHERE 0");
+        else await tx.exec("UPDATE execution_hosts SET host_id=host_id WHERE 0");
+        began=true;
+        return work(tx);
+      });
+    } catch(error) {
+      if(began||attempt>=7||!sqliteBusy(error))throw error;
+      await new Promise<void>(resolve=>setTimeout(resolve,5*2**attempt));
+    }
+  }
+}
+const sqliteBusy=(error:unknown)=>error instanceof ProviderError && /database (?:is locked|table is locked)|SQLITE_BUSY/i.test(String(error.detail.reason));
+
 type Authority = { incarnation:string; generation:number; phase:string };
 const epoch = (row:Authority) => row.incarnation+"."+row.generation;
 export type Command = {
@@ -74,8 +96,23 @@ export class CommandLedger {
         ["id","incarnation","generation","phase","changed_at"],["id"])).run(1,randomUuid(),1,"active",await dbNow(db));
       this.expected=epoch((await db.query<Authority>(authorityQuery).get())!);
     };
-    if(this.db.dialect==="sqlite")await this.db.transaction(initialize);
-    else await initialize(this.db);
+    if(this.db.dialect!=="sqlite")return initialize(this.db);
+    for(let attempt=0;;attempt++) {
+      try {
+        const ready=await this.db.query(`SELECT COUNT(*) AS n FROM sqlite_schema WHERE type='table' AND name IN
+          ('management_authority','management_commands','management_intents','management_fences','management_effects')`).get();
+        if(Number(ready?.n)===managementSchema.length) {
+          const row=await this.db.query<Authority>(authorityQuery).get();
+          if(row){this.expected=epoch(row);return;}
+        }
+        // This work contains only repeatable DDL and the singleton insert.
+        await this.db.transaction(initialize);
+        return;
+      } catch(error) {
+        if(attempt>=7||!sqliteBusy(error))throw error;
+        await new Promise<void>(resolve=>setTimeout(resolve,5*2**attempt));
+      }
+    }
   }
 
   async authority(tx:DB) {
@@ -95,7 +132,7 @@ export class CommandLedger {
   /** Maintenance only. Proof is supplied by the operator's trusted failover procedure, never by a worker. */
   async freeze(expectedEpoch:string) {
     await this.open();
-    return this.db.transaction(async db=>{
+    return writeTransaction(this.db,async db=>{
       const row=(await db.query<Authority>(authorityQuery+lockSuffix(db)).get())!;
       if (epoch(row)!==expectedEpoch || row.phase!=="active") rejectManagement("MANAGEMENT_FENCED");
       const now=await dbNow(db);
@@ -107,7 +144,7 @@ export class CommandLedger {
   async activateNewAuthority(expectedEpoch:string, proof:{oldWriterIsolated:boolean; continuityVerified:boolean},database:DB=this.db) {
     await this.open();
     if (!proof.oldWriterIsolated || !proof.continuityVerified) rejectManagement("MANAGEMENT_RECOVERY_REQUIRED");
-    return database.transaction(async db=>{
+    return writeTransaction(database,async db=>{
       const row=(await db.query<Authority>(authorityQuery+lockSuffix(db)).get())!;
       if (row.phase!=="frozen" || epoch(row)!==expectedEpoch) rejectManagement("MANAGEMENT_FENCED");
       const id=randomUuid();
@@ -134,7 +171,7 @@ export class CommandLedger {
     const request=fingerprint([scope,requiredId(command.requestId)]);
     const intentHash=fingerprint([scope,op,requiredId(command.intentId??command.requestId)]);
     const inputHash=fingerprint([scope,op,command.input]);
-    return this.db.transaction(async db=>{
+    return writeTransaction(this.db,async db=>{
       const active=await this.authority(db);
       await authorize?.(db);
       const now=await dbNow(db);
@@ -168,7 +205,7 @@ export class CommandLedger {
 
   async claimEffect(id:string,spec:EffectSpec,authorize:(db:DB)=>Promise<void>,ttl=60_000):Promise<EffectClaim> {
     await this.open();
-    return this.db.transaction(async db=>{
+    return writeTransaction(this.db,async db=>{
       const active=await this.authority(db);
       await authorize(db);
       const item=await db.query(`SELECT * FROM management_effects WHERE effect_id=?${lockSuffix(db)}`).get(id);
@@ -185,7 +222,7 @@ export class CommandLedger {
   }
 
   async finishEffect(claim:EffectClaim, state:"confirmed"|"failed"|"uncertain",receipt?:string) {
-    return this.db.transaction(async db=>{
+    return writeTransaction(this.db,async db=>{
       if (await this.authority(db)!==claim.epoch) rejectManagement("MANAGEMENT_FENCED");
       const now=await dbNow(db);
       const updated=await db.query(`UPDATE management_effects SET state=?,result_ref=?,updated_at=?
@@ -197,7 +234,7 @@ export class CommandLedger {
 
   async recoverEffects() {
     await this.open();
-    return this.db.transaction(async db=>{
+    return writeTransaction(this.db,async db=>{
       await this.authority(db);
       const now=await dbNow(db);
       return (await db.query("UPDATE management_effects SET state='uncertain',updated_at=? WHERE state='dispatching' AND expires_at<=?")
@@ -207,7 +244,7 @@ export class CommandLedger {
 
   async reconcileEffect(id:string,state:"confirmed"|"failed",evidenceRef:string) {
     await this.open();
-    return this.db.transaction(async db=>{
+    return writeTransaction(this.db,async db=>{
       await this.authority(db);
       const result=await db.query("UPDATE management_effects SET state=?,result_ref=?,updated_at=? WHERE effect_id=? AND state='uncertain'")
         .run(state,requiredId(evidenceRef),await dbNow(db),requiredId(id));
