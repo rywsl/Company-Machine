@@ -13,6 +13,8 @@ import { BunSqliteStateProvider } from "../backend/src/storage-bun-sql";
 
 const count=Number(process.argv[2]);
 if(!Number.isSafeInteger(count)||count<44||count>1280) throw new Error("Supply 44 to 1280 chunks (8 MiB each)");
+const delay=Number(process.argv[3]??0);
+if(!Number.isSafeInteger(delay)||delay<0||delay>420000)throw new Error("Optional seal delay must be between 0 and 420000 ms");
 const size=count*executionChunkSize;
 const output=resolve("output");
 await mkdir(output,{recursive:true});
@@ -26,7 +28,8 @@ const log=(event:object)=>console.log(JSON.stringify({seconds:Math.round((Date.n
 class TimedBlob extends LocalBlobProvider {
   override async putChunks(chunks:AsyncIterable<Uint8Array>,expected:string) {
     const begin=Date.now();
-    log({stage:"cas.publish.begin"});
+    log({stage:"cas.publish.begin",delay});
+    if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
     try {return await super.putChunks(chunks,expected);}
     finally {log({stage:"cas.publish.end",elapsedMs:Date.now()-begin});}
   }
@@ -56,7 +59,7 @@ async function exercise(plane:ExecutionPlane,blob:LocalBlobProvider,digest:strin
       if(!pathname.startsWith("/api/node/v1/")) return new Response(null,{status:404});
       if(pathname.endsWith("/seal"))log({stage:"seal.begin",confirmed:confirmed.size,dropped,duplicates});
       const response=await plane.node(request,()=>listener.timeout(request,0));
-      if(pathname.endsWith("/seal"))log({stage:"seal.end",status:response.status,aborted:request.signal.aborted});
+      if(pathname.endsWith("/seal"))log({stage:"seal.response",status:response.status,aborted:request.signal.aborted});
       if(!response.ok)log({stage:"http.denied",status:response.status});
       if(!response.ok) return response;
       if(pathname.endsWith("/prepare")) prepared++;

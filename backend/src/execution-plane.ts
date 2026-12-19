@@ -17,7 +17,7 @@ import {
 import { checkResult, ExecutionWorker, machineCheckpoint, machineValue, resultLimit, type TaskOperation } from "./execution-worker";
 import { ChunkSlots, ExecutionObjects, executionChunkSize } from "./execution-transfer";
 import { offlineCapability, offlineLimit } from "./execution-offline";
-import { ExecutionUploads, snapshotSpec, uploadSnapshot, type SnapshotFiles } from "./execution-upload";
+import { ExecutionUploads, sealResponse, sealStream, snapshotSpec, uploadSnapshot, type SnapshotFiles } from "./execution-upload";
 
 export type ExecutionOptions=ExecutionStoreOptions & {blob:BlobProvider;root:string;files?:SnapshotFiles;commands?:CommandLedger};
 export type MachineExecution = {
@@ -480,6 +480,8 @@ export class ExecutionPlane {
         await this.ledger.inspect(authority);
         if(step==="seal")transferAuthorized?.();
         const bytes=step==="seal"?new Uint8Array():await limited(request,step==="prepare"?frameLimit:executionChunkSize);
+        if(step==="seal"&&request.headers.get("accept")===sealStream)
+          return sealResponse(()=>this.uploads.receive(authority,step,bytes));
         return json(await this.uploads.receive(authority,step,bytes));
       }
       if (request.method==="PUT"&&path==="checkpoint") {

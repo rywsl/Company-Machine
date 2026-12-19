@@ -5,7 +5,7 @@ import { canonicalBytes, digestBytes, digestFile } from "./legacy/foundation";
 import { FactoryError } from "./legacy/errors";
 import type { BlobProvider } from "./providers";
 import type { ExecutionLedger } from "./execution-ledger";
-import { digest, executionId, hash, positive, record, requireExecution, requirements,
+import { digest, executionId, frameLimit, hash, heartbeatMs, positive, record, requireExecution, requirements,
   type Allocation, type ExecutionAuthority, type ExecutionSpec } from "./execution-model";
 import { ChunkSlots, executionChunkSize, type TransferPlan } from "./execution-transfer";
 
@@ -15,6 +15,54 @@ const length=(size:number,index:number)=>Math.min(executionChunkSize,size-index*
 type Snapshot=Extract<ExecutionSpec["operation"],{kind:"snapshot"}>;
 export type SnapshotFiles=Record<string,{scope:string;path:string}>;
 export type SnapshotTransport=(step:"prepare"|"seal"|number,bytes:Uint8Array)=>Promise<NonNullable<Allocation["upload"]>>;
+export const sealStream="application/x-ndjson";
+type Upload=NonNullable<Allocation["upload"]>;
+
+// Long compactions may outlive an HTTP idle timeout. Stream a progress record
+// while the original request runs. Only the final SQL acknowledgement is proof.
+export function sealResponse(seal:()=>Promise<Upload>) {
+  let closed=false;
+  let timer:ReturnType<typeof setInterval>;
+  const stream=new ReadableStream<Uint8Array>({
+    start(controller) {
+      const send=(entry:unknown)=>{
+        if(!closed)controller.enqueue(new TextEncoder().encode(JSON.stringify(entry)+"\n"));
+      };
+      const progress=()=>send({state:"sealing"});
+      progress();
+      timer=setInterval(progress,heartbeatMs);
+      void seal().then(upload=>send({state:"sealed",upload}),()=>send({state:"failed"})).finally(()=>{
+        clearInterval(timer);
+        if(!closed)controller.close();
+      });
+    },
+    cancel(){closed=true;clearInterval(timer);},
+  });
+  return new Response(stream,{status:202,headers:{"content-type":sealStream,"cache-control":"no-store","x-accel-buffering":"no"}});
+}
+
+export async function readSeal(response:Response):Promise<Upload> {
+  requireExecution(response.body&&response.headers.get("content-type")?.split(";")[0]===sealStream);
+  const reader=response.body.getReader(),decoder=new TextDecoder("utf-8",{fatal:true});
+  let text="";
+  try {
+    for(;;) {
+      const {done,value}=await reader.read();
+      if(done)throw new Error("upload confirmation interrupted");
+      text+=decoder.decode(value,{stream:true});
+      requireExecution(text.length<=frameLimit);
+      const lines=text.split("\n");
+      text=lines.pop()!;
+      for(const line of lines) {
+        const item=JSON.parse(line);
+        if(item?.state==="sealing")continue;
+        requireExecution(item?.state==="sealed"&&record(item.upload)&&typeof item.upload.sealed==="string",
+          "TRANSFER_DENIED","封存未通过校验");
+        return item.upload as Upload;
+      }
+    }
+  } finally {await reader.cancel().catch(()=>undefined);}
+}
 export function snapshotSpec(input:Record<string,unknown>):ExecutionSpec {
   const {size}=input;
   requireExecution(typeof size==="number"&&Number.isSafeInteger(size)&&size>=0&&size<=limit);

@@ -315,6 +315,8 @@ GPU 预留通过管理 API 设置。先用 `GET /api/v1/capabilities` 确认主�
 
 本地 CAS 封存时直接组装到一个临时文件，完整摘要通过后才对外可见。大文件上传验收日志会显示封存开始与结束、心跳间隔、剩余租期、事件循环最大延迟和已确认分块数。磁盘繁忙时可据此区分文件组装、摘要校验和节点失联。
 
+长时间封存时，支持进度流的节点会接收定期进度。经过代理时，请允许 `PUT /api/node/v1/uploads/seal` 的响应流实时传递。HTTP 202 仅表示开始封存，请以最终 `upload.sealed` 为准。可以运行 `bun --no-env-file tools/verify-execution-upload.ts 44 365000` 在隔离测试中额外等待 365 秒，检查慢速封存期间心跳、续租和上传确认是否正常。
+
 ### 离线上传验收
 
 在仓库根目录运行 `bun --no-env-file tools/verify-execution-upload.ts 44`，可用 352 MiB 的合成文件快速验证上传。运行 `bun --no-env-file tools/verify-execution-upload.ts 1280` 则生成 10 GiB 文件，需要 `output` 所在磁盘至少 42 GiB 可用。脚本仅使用临时目录、内存 SQLite、回环 HTTP 和 WebSocket，不访问生产服务。测试在管理端保存分块之后模拟 10 次确认丢失，要求单次任务内完成续传、重复分块为零、仅封存一次且全部内容摘要一致。脚本退出时清理本次测试目录。此项只验证传输协议，跨网络 TLS 和真实异地主机需要另外验证。

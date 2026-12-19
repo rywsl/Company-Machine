@@ -11,7 +11,7 @@ import { serviceCapability, type HostHandlers } from "./host-service";
 import { OwnerResources } from "./owner-resources";
 import { ExecutionCache } from "./execution-transfer";
 import { offlineCapability, OfflineJournal } from "./execution-offline";
-import { uploadSnapshot, type SnapshotFiles } from "./execution-upload";
+import { readSeal, sealStream, uploadSnapshot, type SnapshotFiles } from "./execution-upload";
 import { ExecutionWorker, resultLimit } from "./execution-worker";
 
 type Identity={hostId:string;address:string;publicKey:string;privateKey:string};
@@ -196,9 +196,10 @@ export class ExecutionNode {
       detached:()=>[...this.detached].flatMap(worker=>worker.detached()),
       snapshot:(task,signal)=>uploadSnapshot(task,signal,async(step,bytes)=>{
         const response=await fetch(this.endpoint+"uploads/"+step,{method:"PUT",body:bytes as BodyInit,signal,redirect:"error",
-          headers:hostHeaders(auth,task.authority)});
+          headers:{...hostHeaders(auth,task.authority),...(step==="seal"&&{accept:sealStream})}});
         if (response.status>=500||response.status===429) throw new Error("upload interrupted");
         requireExecution(response.ok,"TRANSFER_DENIED","上传授权失效或文件校验失败");
+        if(step==="seal"&&response.status===202)return readSeal(response);
         return await response.json() as NonNullable<Allocation["upload"]>;
       },this.options.files,this.cache.slots),
       update:async(event,authority,detail)=>{

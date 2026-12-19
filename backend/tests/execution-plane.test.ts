@@ -17,7 +17,7 @@ import { ExecutionPlane } from "../src/execution-plane";
 import { ExecutionNode } from "../src/execution-node";
 import { ExecutionWorker } from "../src/execution-worker";
 import { offlineCapability, offlineLimit, OfflineWindow, offlineProof } from "../src/execution-offline";
-import { ExecutionUploads, snapshotSpec, uploadSnapshot } from "../src/execution-upload";
+import { ExecutionUploads, readSeal, sealResponse, sealStream, snapshotSpec, uploadSnapshot } from "../src/execution-upload";
 import { ExecutionCache, ExecutionObjects, executionChunkSize } from "../src/execution-transfer";
 import { viewerWebSocket } from "../src/browser-socket";
 import { LocalBlobProvider, LocalSecretProvider } from "../src/providers";
@@ -1591,6 +1591,24 @@ test("arbitration releases live waiters when another contender fails or is cance
       expect((await ledger.task(ids[2]))?.state).toBe("cancelled");
     }
   } finally {await db.close();}
+});
+
+test("snapshot progress is not a receipt and an interrupted seal stream cannot complete the task",async()=>{
+  const ack={sealed:hash("output"),manifest:hash("manifest"),confirmed:[0]};
+  let finish!:()=>void;
+  const gate=new Promise<void>(resolve=>{finish=resolve;});
+  const response=sealResponse(async()=>{await gate;return ack;});
+  expect(response.status).toBe(202);
+  expect(response.headers.get("content-type")).toBe(sealStream);
+  let settled=false;
+  const received=readSeal(response).then(result=>{settled=true;return result;});
+  await new Promise(resolve=>setTimeout(resolve,15));
+  expect(settled).toBe(false);
+  finish();
+  expect(await received).toEqual(ack);
+  await expect(readSeal(sealResponse(async()=>{throw new Error("private SQL detail");}))).rejects.toHaveProperty("code","TRANSFER_DENIED");
+  const truncated=new Response(JSON.stringify({state:"sealing"})+"\n",{headers:{"content-type":sealStream}});
+  await expect(readSeal(truncated)).rejects.toThrow("upload confirmation interrupted");
 });
 
 test("HTTP snapshot uploads resume missing confirmations and verify the authorized node-local file before sealing",{timeout:60_000},async()=>{
