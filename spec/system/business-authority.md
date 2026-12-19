@@ -211,6 +211,7 @@
 - 验收：`backend/tests/production-releases.test.ts#production publication and rollback fence graph and resources and preserve running versions on both stores`
 - 验收：`backend/tests/production-releases.test.ts#explicit publication pins script, Machine and skill versions on both stores and rechecks grants on claim`
 - 验收：`backend/tests/local-business-matrix.test.ts#both stores run the published script and Machine after both live sources change`
+- 验收：`backend/tests/storage-cutover.test.ts#frozen storage cutover preserves Foreman history and CAS, renews authority and invalidates host and Git grants`
 - 验收：`backend/tests/production-releases.test.ts#frozen publication conflicts preserve one sanitized draft across legacy and management requests`
 - 验收：`backend/tests/production-releases.test.ts#frozen Machine sources and failed attempts retain verified checkpoint and reconciliation lineage`
 - 验收：`backend/tests/web-contract.test.ts#local web graph releases publish, reject stale drafts, and roll back without changing prior runs`

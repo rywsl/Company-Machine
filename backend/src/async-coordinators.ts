@@ -926,7 +926,12 @@ export class AsyncOperatorCoordinator {
         continue;
       }
       if (predecessors.some(({ status }) => status !== "completed")) continue;
-      const execution = await store.prepareUnitExecution(queued);
+      const execution = await store.prepareUnitExecution(queued).catch(async error=>{
+        if(!(error instanceof FactoryError) || !error.code.startsWith("PRODUCTION_RELEASE_"))throw error;
+        progressed=Boolean(await store.completeUnitRun(queued.id,"blocked",[],error.code,undefined,[],queued.attempt))||progressed;
+        return null;
+      });
+      if(execution===null)continue;
       const unit = execution?.unit;
       if (!unit || unit.status === "archived" || (unit.kind === "operator" && !unit.projectId && !isDeveloperOperator(unit))) {
         const claim = waitingForHarness ? await store.claimUnitRun(runId, queued.unitId, randomUuid()) : undefined;

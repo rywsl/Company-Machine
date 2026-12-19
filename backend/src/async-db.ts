@@ -1878,7 +1878,12 @@ export class AsyncBusinessStore {
       if (pinned?.profile || pinned?.bindingFailure || pinned?.unit.kind === "machine") return pinned;
       const latest = await this.getExecutionUnit(db, run.unitId);
       if (!latest || latest.status === "archived") return undefined;
-      const unit = pinned ? { ...pinned.unit, harnessRuntime: latest.harnessRuntime, profileId: latest.profileId, model: latest.model } : latest;
+      // A migrated SQLite run may have no provider-side binding. Reconstruct
+      // its original approved inputs before picking a Harness or script.
+      const publication=await providerRunPublication(db,lockedRun.businessSystemId,run.runId);
+      const unit=publishedUnit(publication,pinned
+        ? {...pinned.unit,harnessRuntime:latest.harnessRuntime,profileId:latest.profileId,model:latest.model}
+        : latest);
       const binding = await this.captureUnitExecution(db, unit);
       if (pinned) binding.revision = pinned.revision;
       await this.writeUnitExecution(db, run.id, binding);

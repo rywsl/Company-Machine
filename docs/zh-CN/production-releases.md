@@ -44,6 +44,8 @@
 
 ## 回滚普通图
 
+迁移前已排队的运行在新存储首次领取时也会核对原发布。如果旧运行尚未建立执行快照，平台从封存记录恢复脚本，无法核实版本或权限时会阻止运行。
+
 从 `publications` 选取同一业务的历史 `graphId`，以新的请求编号和当前校验值请求 `POST /api/v1/releases/{历史图编号}/rollback`。回滚会重新核对样本和资源，生成新图版本，并在 `rollbackOf` 标出来源。它不撤销已发生的业务动作，也不恢复已撤销的账号权限。
 
 升级前没有输入证明的旧版本可继续查看。遇到 `GRAPH_RELEASE_STALE`、`PRODUCTION_RESOURCES_MOVED` 或 `PRODUCTION_ROLLBACK_REVALIDATION_REQUIRED` 时，先核对当前资源，把目标图保存为新草案，再执行验收和发布。不要使用历史配置推测旧账号授权。
