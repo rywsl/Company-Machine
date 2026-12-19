@@ -1,3 +1,4 @@
+import { cliText } from "../backend/src/cli-messages";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -6,7 +7,7 @@ const root = resolve(import.meta.dir, "..");
 async function run(args: string[]) {
   const child = Bun.spawn([process.execPath, ...args], { cwd: root, stdout: "inherit", stderr: "inherit" });
   const result = await child.exited;
-  if (result !== 0) throw new Error(`Bun ${args[0]} failed (exit ${result})`);
+  if (result !== 0) throw new Error(cliText("startup", args[0], result));
 }
 
 async function browserDriverReady() {
@@ -29,7 +30,7 @@ export async function prepareFactory() {
     // the first-run download and use the same lock file on all platforms.
     await run(["install", "--frozen-lockfile", "--ignore-scripts",
       ...(built ? ["--production", "--filter", "machine-agent-org-ui"] : [])]);
-    if (!await browserDriverReady()) throw new Error("无法加载浏览器驱动，请检查依赖安装结果");
+    if (!await browserDriverReady()) throw new Error(cliText("driver"));
   }
   if (!built) await run(["--bun", "run", "--cwd", "frontend", "build"]);
 }

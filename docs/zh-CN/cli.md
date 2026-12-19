@@ -2,6 +2,8 @@
 
 # 命令行速查
 
+如需使用简体中文，请在终端设置环境变量 `MAO_LOCALE=zh-CN`，再运行 `bun run factory status --help`。启动提示、命令帮助和常见参数错误依次使用 `MAO_LOCALE`、`LC_ALL`、`LC_MESSAGES`、`LANG` 中第一个非空值。未设置或语言不受支持时使用英语。命令、JSON 字段、原始诊断和退出码保持不变。
+
 在仓库根目录运行。表中命令均接在 `bun run factory` 后面。将大写占位符替换为实际标识或路径，例如 `SYSTEM` 是业务系统 ID，`RUN` 是运行 ID。可用以下命令查看参数。
 
 ```bash

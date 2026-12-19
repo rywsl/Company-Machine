@@ -2,6 +2,8 @@
 
 # CLI reference
 
+To use English, set `MAO_LOCALE=en-US` in your environment and run `bun run factory status --help`. Startup messages, help and common argument errors use the first nonempty value in `MAO_LOCALE`, `LC_ALL`, `LC_MESSAGES` and `LANG`. Missing or unsupported values default to English. Commands, JSON fields, raw diagnostics and exit codes stay unchanged.
+
 Run from the repository root. Prefix the commands in each table with `bun run factory`. Replace uppercase placeholders with actual IDs or paths. For example, `SYSTEM` identifies a business system and `RUN` identifies a run. Check the available options with these commands.
 
 ```bash

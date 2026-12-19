@@ -1,3 +1,4 @@
+import { cliText, unknownCommand } from "./cli-messages";
 import type { Context } from "./legacy/context";
 import { FactoryError } from "./legacy/errors";
 import { canonicalJson } from "./legacy/foundation";
@@ -9,7 +10,7 @@ export const epochCommands = {
 
 export async function runEpochCli(context: Context, operation: string, args: string[], options: { registry?: string } = {}): Promise<number> {
   if (!["init", "ls", "show", "rollback", "adopt"].includes(operation)) {
-    throw new FactoryError("CLI_USAGE", `Unknown epoch command: ${operation}`);
+    throw new FactoryError("CLI_USAGE", unknownCommand("epoch", operation));
   }
   const canSetActor = operation === "init" || operation === "rollback" || operation === "adopt";
   let actor: string | undefined;
@@ -18,11 +19,11 @@ export async function runEpochCli(context: Context, operation: string, args: str
     const value = args[index];
     if (value === "--by" && canSetActor && actor === undefined) {
       actor = args[++index];
-      if (!actor?.trim() || actor.startsWith("-")) throw new FactoryError("CLI_USAGE", "--by requires an actor");
+      if (!actor?.trim() || actor.startsWith("-")) throw new FactoryError("CLI_USAGE", cliText("required", "--by ACTOR"));
     } else if (!value.startsWith("-") && commit === undefined && operation !== "ls") commit = value;
-    else throw new FactoryError("CLI_USAGE", `Unexpected epoch argument: ${value}`);
+    else throw new FactoryError("CLI_USAGE", cliText("unexpected", value));
   }
-  if ((operation === "init" || operation === "adopt") && !commit) throw new FactoryError("CLI_USAGE", `${operation} requires a commit`);
+  if ((operation === "init" || operation === "adopt") && !commit) throw new FactoryError("CLI_USAGE", cliText("required", "COMMIT"));
   const by = actor ?? `human:${process.env.USER || process.env.USERNAME || "local"}`;
   const epochs = await EpochStore.open(context, options);
   let result: unknown;

@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runCommand } from "../runtime/podman";
 import { factoryCommands, main } from "../src/cli";
+import { cliLocale, cliMessages, cliText } from "../src/cli-messages";
+import { main as mrlMain } from "../mrl/cli";
+import { locales, type Locale } from "../../shared/locales";
 import { SqliteStore } from "../src/db";
 import { Context } from "../src/legacy/context";
 import { tailEvents } from "../src/legacy/events";
@@ -187,6 +190,52 @@ test("reads job and run evidence through isolated scopes without a Registry", as
 });
 
 describe("Bun factory CLI", () => {
+  test("startup and CLI messages follow the process locale without changing commands or JSON", async () => {
+    const examples: Record<Locale, string> = {
+      "zh-CN": "健康状态示例", "en-US": "Healthy status examples", "ja-JP": "正常時の例", "ko-KR": "정상 상태 예시",
+      "de-DE": "Beispiele für", "fr-FR": "Exemples de", "es-ES": "Ejemplos de", "pt-BR": "Exemplos de", "ru-RU": "Примеры штатной работы",
+    };
+    expect(cliLocale({})).toBe("en-US");
+    expect(cliLocale({ LANG: "fr_CA.UTF-8" })).toBe("fr-FR");
+    expect(cliLocale({ LC_MESSAGES: "es", LANG: "de" })).toBe("es-ES");
+    expect(cliLocale({ LC_ALL: "C.UTF-8", LC_MESSAGES: "zh" })).toBe("en-US");
+    expect(cliLocale({ MAO_LOCALE: "pt", LC_ALL: "ko" })).toBe("pt-BR");
+    const previous = process.env.MAO_LOCALE;
+    const root = join(tmpdir(), "mao-help-" + randomUUID());
+    const errors = new Set<string>();
+    try {
+      for (const locale of locales) {
+        process.env.MAO_LOCALE = locale;
+        for (const row of Object.values(cliMessages)) {
+          expect(row[locale].trim().length).toBeGreaterThan(0);
+          const fields = (text: string) => (text.match(/\{\d+\}/g) ?? []).sort();
+          expect(fields(row[locale])).toEqual(fields(row["en-US"]));
+        }
+        expect(cliText("startup", "install", 37)).toContain("37");
+        const status = await capture(() => main(["status", "--help"]));
+        expect(status.code).toBe(0);
+        expect(status.output[0]).toContain(examples[locale]);
+        expect(status.output[0]).toContain('{"pendingActions":1,"foremanInbox":0,"alerts":[],"ok":true}');
+        expect((await capture(() => main(["--help"]))).output[0]).toContain("factory-bun " + cliText("commands"));
+        expect((await capture(() => mrlMain(["--help"]))).output[0]).toContain("mrl (Bun/TypeScript) " + cliText("commands"));
+        const result = await capture(() => main(["storage", "bad-{0}"]));
+        expect(result.code).toBe(2);
+        expect(result.errors[0]).toContain("bad-{0}");
+        errors.add(result.errors[0]);
+        const check = await capture(() => main(["registry", "check", root, "--json"]));
+        expect(check.code).toBe(1);
+        expect(JSON.parse(check.output[0]).diagnostics[0]).toEqual({
+          severity: "error", code: "E-LAYOUT", subject: root, message: "Registry path must be an existing directory",
+        });
+      }
+      expect(errors.size).toBe(locales.length);
+      expect(existsSync(root)).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.MAO_LOCALE;
+      else process.env.MAO_LOCALE = previous;
+    }
+  });
+
   test("provides scoped help for active business commands", async () => {
     const project = await capture(() => main(["project", "help"]));
     const business = await capture(() => main(["business", "help"]));

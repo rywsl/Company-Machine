@@ -1,3 +1,4 @@
+import { cliText, unknownCommand } from "./cli-messages";
 import { ReceiptStore, receiptStatuses, verifyReceipt, type ReceiptStatus } from "./legacy/connectors";
 import type { Context } from "./legacy/context";
 import { FactoryError } from "./legacy/errors";
@@ -30,8 +31,8 @@ function options(args: string[], allowed: string[]): Array<[string, string]> {
   const result: Array<[string, string]> = [];
   for (let index = 0; index < args.length; index += 2) {
     const [key, value] = [args[index], args[index + 1]];
-    if (!allowed.includes(key)) usage(`unknown option: ${key}`);
-    if (!value || value.startsWith("--")) usage(`${key} requires a value`);
+    if (!allowed.includes(key)) usage(cliText("option", key));
+    if (!value || value.startsWith("--")) usage(cliText("value", key));
     result.push([key, value]);
   }
   return result;
@@ -41,20 +42,20 @@ export async function runConnectorCli(context: Context, request: ConnectorOption
   const { scope, operation, args, snapshots, provider } = request;
   const [target, ...rest] = args;
   if (scope === "source") {
-    if (operation !== "run") usage(`unknown source command: ${operation}`);
-    if (!target || target.startsWith("--")) usage("Source station is required");
+    if (operation !== "run") usage(unknownCommand("source", operation));
+    if (!target || target.startsWith("--")) usage(cliText("required", "STATION"));
     const snapshot = await snapshots.current();
     const key = snapshot.key("Station", target);
     const station = snapshot.spec(key);
     if (station.role !== "source") throw new FactoryError("ROLE_MISMATCH", "工位必须声明 Source 角色", { station: key, role: station.role, expected: "source" });
     const params = Object.fromEntries(options(rest, ["--param"]).map(([, value]) => {
       const split = value.indexOf("=");
-      if (split < 1) usage("--param requires NAME=VALUE");
+      if (split < 1) usage(cliText("usage", "--param NAME=VALUE"));
       const name = value.slice(0, split);
       const raw = value.slice(split + 1);
       if (station.params?.[name]?.type === "string" && !raw.startsWith('"')) return [name, raw];
       try { return [name, JSON.parse(raw)]; }
-      catch { usage(`--param requires valid JSON for ${name}`); }
+      catch { usage(cliText("json", `--param ${name}`)); }
     }));
     const runner = new Runner(context, snapshot, await provider(), { gateway: new ServiceGateway(context, snapshot) });
     const job = await runner.run(runner.submit(key, {}, params).id);
@@ -66,21 +67,21 @@ export async function runConnectorCli(context: Context, request: ConnectorOption
   if (operation === "ls") {
     const fields = new Map(options(args, ["--station", "--status"]));
     const status = fields.get("--status");
-    if (status && !receiptStatuses.includes(status as ReceiptStatus)) usage(`invalid receipt status: ${status}`);
+    if (status && !receiptStatuses.includes(status as ReceiptStatus)) usage(cliText("invalid", `--status ${status}`));
     console.log(canonicalJson(receipts.list({ station: fields.get("--station"), status: status as ReceiptStatus | undefined })));
     return 0;
   }
-  if (!target || target.startsWith("--")) usage("Receipt id is required");
+  if (!target || target.startsWith("--")) usage(cliText("required", "RECEIPT"));
   if (operation === "void") {
     const entries = options(rest, ["--reason", "--by"]);
     const fields = new Map(entries);
     const reason = fields.get("--reason");
-    if (!reason || fields.size !== entries.length) usage("--reason and --by must appear at most once and --reason is required");
+    if (!reason || fields.size !== entries.length) usage(cliText("usage", "--reason REASON [--by ACTOR]"));
     const by = fields.get("--by") ?? process.env.FACTORY_HUMAN_BY ?? "human";
     console.log(canonicalJson(receipts.void(target, { by, reason })));
     return 0;
   }
-  if (rest.length) usage(`unexpected argument: ${rest[0]}`);
+  if (rest.length) usage(cliText("unexpected", rest[0]));
   if (operation === "show") {
     console.log(canonicalJson(receipts.get(target)));
     return 0;
@@ -93,5 +94,5 @@ export async function runConnectorCli(context: Context, request: ConnectorOption
     console.log(canonicalJson(receipts.settle(target, result)));
     return result.ok ? 0 : 1;
   }
-  return usage(`unknown receipt command: ${operation}`);
+  return usage(unknownCommand("receipt", operation));
 }

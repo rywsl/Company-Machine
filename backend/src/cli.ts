@@ -1,3 +1,4 @@
+import { cliText, unknownCommand } from "./cli-messages";
 import { readFileSync, statSync } from "node:fs";
 import { enrollRegisteredRelease, launchRegisteredRelease, runMaintenance } from "./factory-maintenance";
 import { request as maintenanceRequest } from "./legacy/factoryctl";
@@ -125,16 +126,16 @@ export function usage(scope?: string): string {
     if (scope === "management" || lines.length === 1) {
       return lines.map(line => ("factory " + scope + " " + line).trimEnd()).join("\n");
     }
-    return "factory " + scope + " commands\n  " + lines.join("\n  ");
+    return "factory " + scope + " " + cliText("commands") + "\n  " + lines.join("\n  ");
   }
   const commands = Object.entries(factoryCommands).flatMap(([name, lines]) =>
     lines.map(line => ("  " + name + " " + line).trimEnd()));
-  return ["factory-bun commands", ...commands].join("\n");
+  return ["factory-bun " + cliText("commands"), ...commands].join("\n");
 }
 
 function requireValue(args: string[], name: string): string {
   const result = value(args, name);
-  if (!result) throw new CliUsageError(`${name} requires a value`);
+  if (!result) throw new CliUsageError(cliText("value", name));
   return result;
 }
 
@@ -151,28 +152,28 @@ async function requestJson(app: ReturnType<typeof createApp>, path: string, init
       if ("error" in parsed) throw new Error(String(parsed.error));
       if ("message" in parsed && typeof parsed.message === "string") throw new Error(parsed.message);
     }
-    throw new Error(`request failed with ${result.status}`);
+    throw new Error(cliText("requestFailed", result.status));
   }
   return parsed;
 }
 
 async function runProductionBusinessExport(args: string[]): Promise<number> {
   const id = args[1];
-  if (!id) throw new CliUsageError("business system id is required");
-  if (args.length !== 2) throw new CliUsageError("business export expects ID");
+  if (!id) throw new CliUsageError(cliText("required", "SYSTEM"));
+  if (args.length !== 2) throw new CliUsageError(cliText("usage", "factory business export ID"));
   const root = resolve(process.env.FACTORY_ROOT ?? ".factory");
   const storage = createStorageProviders({ root });
   const store = new SqliteStore(":memory:", ":memory:", { database: storage.state.database });
   try {
     const system = store.getBusinessSystem(id);
-    if (!system) throw new Error("business system was not found");
+    if (!system) throw new Error(cliText("systemMissing"));
     const document = JSON.parse(JSON.stringify(await exportBusinessSystemAsync(
       store,
       id,
       () => system.metadata.graph ?? { nodes: [], edges: [] },
       (ref) => storage.secret.get(ref),
     )));
-    if (!document) throw new Error("business system was not found");
+    if (!document) throw new Error(cliText("systemMissing"));
     console.log(JSON.stringify(document, null, 2));
     return 0;
   } finally {
@@ -182,11 +183,11 @@ async function runProductionBusinessExport(args: string[]): Promise<number> {
 }
 
 async function runAsyncProductionBusinessExport(args: string[]): Promise<number> {
-  if (args.length !== 2 || !args[1]) throw new CliUsageError("business export expects ID");
+  if (args.length !== 2 || !args[1]) throw new CliUsageError(cliText("usage", "factory business export ID"));
   const root = resolve(process.env.FACTORY_ROOT ?? ".factory");
   return withArchiveStore(root, async ({ store, secret }) => {
     const document = await exportAsyncBusinessSystem(store, args[1], (ref) => secret.get(ref));
-    if (!document) throw new Error("business system was not found");
+    if (!document) throw new Error(cliText("systemMissing"));
     console.log(JSON.stringify(document, null, 2));
     return 0;
   });
@@ -195,7 +196,7 @@ async function runAsyncProductionBusinessExport(args: string[]): Promise<number>
 async function runReviewedBusinessExport(args: string[]): Promise<number> {
   const { positional, flags } = parseArchiveCliFlags(args, ["--package", "--include-sensitive", "--root"]);
   const destination = flags.get("--package")?.[0];
-  if (positional.length !== 1 || !destination) throw new CliUsageError("business export expects ID --package DEST");
+  if (positional.length !== 1 || !destination) throw new CliUsageError(cliText("usage", "factory business export ID --package DEST"));
   requireAsyncRemoteProductionState();
   const root = resolve(flags.get("--root")?.[0] ?? process.env.FACTORY_ROOT ?? dirname(process.env.FACTORY_DB_PATH ?? ".factory/factory.db"));
   const manifest = await withArchiveStore(root, async (context) => {
@@ -208,7 +209,7 @@ async function runReviewedBusinessExport(args: string[]): Promise<number> {
         const snapshot = new AsyncBusinessStore(transaction, { clock: store.clock, uuid: store.uuid });
         return exportAsyncBusinessSystem(snapshot, id, (ref) => secret.get(ref), undefined, (value) => knownSecrets.push(value), true);
       });
-      if (!document) throw new Error("business system was not found");
+      if (!document) throw new Error(cliText("systemMissing"));
       const registry = await exportPortableRegistry(store, id, root, blob);
       if (registry) document.registry = registry;
       scopeArchiveLinks([document]);
@@ -224,26 +225,26 @@ async function runReviewedBusinessExport(args: string[]): Promise<number> {
 
 function platformRoot(args: string[], required: boolean): string {
   const roots = args.flatMap((item, index) => item === "--root" && args[index + 1] ? [args[index + 1]] : []);
-  if (roots.length > 1 || (roots.length === 1 && roots[0].startsWith("--"))) throw new CliUsageError("platform backup accepts one --root ROOT");
-  if (required && !roots.length) throw new CliUsageError("platform backup restore requires --root ROOT");
+  if (roots.length > 1 || (roots.length === 1 && roots[0].startsWith("--"))) throw new CliUsageError(cliText("oneValue", "--root"));
+  if (required && !roots.length) throw new CliUsageError(cliText("required", "--root ROOT"));
   return resolve(roots[0] ?? process.env.FACTORY_ROOT ?? ".factory");
 }
 
 async function runPlatformBackupCli(args: string[]): Promise<number> {
-  if (args[0] !== "backup") throw new CliUsageError("platform expects backup create, backup verify, or backup restore");
+  if (args[0] !== "backup") throw new CliUsageError(cliText("usage", "factory platform backup create|verify|restore DEST"));
   const operation = args[1];
   if (operation === "verify") {
-    if (args.length !== 3 || args[2].startsWith("--")) throw new CliUsageError("platform backup verify expects DEST");
+    if (args.length !== 3 || args[2].startsWith("--")) throw new CliUsageError(cliText("usage", "factory platform backup verify DEST"));
     const report = await verifyPlatformBackup(args[2]);
     console.log(JSON.stringify(report, null, 2));
     return report.ok ? 0 : 1;
   }
-  if (operation !== "create" && operation !== "restore") throw new CliUsageError("platform backup expects create, verify, or restore");
+  if (operation !== "create" && operation !== "restore") throw new CliUsageError(cliText("usage", "factory platform backup create|verify|restore DEST"));
   const destination = args[2];
-  if (!destination || destination.startsWith("--")) throw new CliUsageError(`platform backup ${operation} expects DEST`);
+  if (!destination || destination.startsWith("--")) throw new CliUsageError(cliText("usage", `factory platform backup ${operation} DEST`));
   requireAsyncRemoteProductionState();
   const platformOptions = parseArchiveCliFlags(args.slice(3), operation === "create" ? ["--root", "--include-sensitive"] : ["--root"]);
-  if (platformOptions.positional.length) throw new CliUsageError("unexpected platform backup argument");
+  if (platformOptions.positional.length) throw new CliUsageError(cliText("invalid", "platform backup"));
   const root = platformRoot(args.slice(3), operation === "restore");
   const environment = { ...process.env, FACTORY_ROOT: root };
   const storage = createAsyncStorageProviders({ root, env: environment });
@@ -267,7 +268,7 @@ async function runPlatformBackupCli(args: string[]): Promise<number> {
 function requireAsyncRemoteProductionState(): void {
   const config = resolveStorageProviderConfig(process.env);
   if (config.state !== "sqlite" && process.env.MAO_ASYNC_SQL !== "1") {
-    throw new ProviderError("PROVIDER_CONFIG_INVALID", "production PostgreSQL/MySQL business commands require MAO_ASYNC_SQL=1", { state: config.state, required: "MAO_ASYNC_SQL=1" });
+    throw new ProviderError("PROVIDER_CONFIG_INVALID", cliText("sql"), { state: config.state, required: "MAO_ASYNC_SQL=1" });
   }
 }
 
@@ -275,14 +276,14 @@ function rejectSynchronousRemoteCliControl(): void {
   const config = resolveStorageProviderConfig(process.env);
   if (config.state === "sqlite") return;
   requireAsyncRemoteProductionState();
-  throw new ProviderError("PROVIDER_CONFIG_INVALID", "production remote CLI control commands require the async HTTP control plane", { state: config.state, required: "MAO_ASYNC_SQL=1" });
+  throw new ProviderError("PROVIDER_CONFIG_INVALID", cliText("remote"), { state: config.state, required: "MAO_ASYNC_SQL=1" });
 }
 
 function runRegistryCli(args: string[]): number {
   const [operation, root, ...options] = args;
   if (operation !== "check" || !root || root.startsWith("--")
     || new Set(options).size !== options.length || options.some((option) => option !== "--json" && option !== "--strict")) {
-    throw new CliUsageError("registry expects check PATH [--json] [--strict]");
+    throw new CliUsageError(cliText("usage", "factory registry check PATH [--json] [--strict]"));
   }
   const { ok, stats, diagnostics }: Pick<RegistryCheckResult, "ok" | "stats" | "diagnostics"> =
     statSync(root, { throwIfNoEntry: false })?.isDirectory()
@@ -298,7 +299,7 @@ function runRegistryCli(args: string[]): number {
       const location = diagnostic.file ? `${diagnostic.file}:${diagnostic.line ?? 0}` : "(registry)";
       console.log(`${diagnostic.severity === "error" ? "✖" : "⚠"} ${diagnostic.code} ${location} ${diagnostic.subject}\n    ${diagnostic.message}`);
     }
-    console.log(passed ? "✔ registry passed" : "✖ registry failed");
+    console.log(passed ? "✔ " + cliText("passed") : "✖ " + cliText("failed"));
   }
   return passed ? 0 : 1;
 }
@@ -327,7 +328,7 @@ async function runCommand(argv: string[]): Promise<number> {
   }
   if (command === "maintenance") {
     const directory = process.env.MAO_MAINTENANCE_DIR;
-    if (!directory) throw new CliUsageError("MAO_MAINTENANCE_DIR is required");
+    if (!directory) throw new CliUsageError(cliText("required", "MAO_MAINTENANCE_DIR"));
     if (args.length === 1 && args[0] === "serve") { await runMaintenance(directory); return 0; }
     if (args.length === 1 && args[0] === "enroll") { console.log(JSON.stringify(await enrollRegisteredRelease(directory))); return 0; }
     if (args.length === 1 && args[0] === "launch") return launchRegisteredRelease(directory);
@@ -350,7 +351,7 @@ async function runCommand(argv: string[]): Promise<number> {
     return listConversions(args.slice(1));
   }
   if (command === "business" && args[0] === "verify") {
-    if (args.length !== 2 || args[1].startsWith("--")) throw new CliUsageError("business verify expects a package directory");
+    if (args.length !== 2 || args[1].startsWith("--")) throw new CliUsageError(cliText("usage", "factory business verify PACKAGE"));
     try {
       await readBusinessPackage(args[1]);
       console.log(JSON.stringify({ ok: true, problems: [], acceptance: "not_run" }, null, 2));
@@ -363,7 +364,7 @@ async function runCommand(argv: string[]): Promise<number> {
   }
   if (command === "business" && args[0] === "import") {
     if (args.length !== 4 || args[1].startsWith("--") || args[2] !== "--root" || args[3].startsWith("--")) {
-      throw new CliUsageError("business import expects PACKAGE --root NEW_ROOT");
+      throw new CliUsageError(cliText("usage", "factory business import PACKAGE --root NEW_ROOT"));
     }
     const result = await importBusinessPackage(args[1], args[3]);
     console.log(JSON.stringify(result, null, 2));
@@ -388,11 +389,11 @@ async function runCommand(argv: string[]): Promise<number> {
     const options = { port: Number(process.env.PORT ?? 3000), hostname: command === "web" ? "127.0.0.1" : undefined };
     if (config.state !== "sqlite" || process.env.MAO_ASYNC_SQL === "1") {
       const started = await startAsyncServer(options);
-      console.log(`Bun async control plane listening on ${started.server.url}`);
+      console.log(cliText("listeningAsync", String(started.server.url)));
       return 0;
     }
     const started = startServer(options);
-    console.log(`Bun control plane listening on ${started.server.url}`);
+    console.log(cliText("listening", String(started.server.url)));
     return 0;
   }
 
@@ -413,7 +414,7 @@ async function runCommand(argv: string[]): Promise<number> {
       if (args[0] === "doctor") {
         const image = value(args, "--image");
         if (image && (!/^\S+@sha256:[0-9a-f]{64}$/i.test(image) || args.filter((item) => item === "--image").length !== 1)) {
-          throw new CliUsageError("runtime doctor --image requires one digest-pinned image");
+          throw new CliUsageError(cliText("image"));
         }
         const provider = selectedContainerProvider();
         const health = await provider.ensureReady();
@@ -430,12 +431,12 @@ async function runCommand(argv: string[]): Promise<number> {
         console.log(JSON.stringify(result, null, 2));
         return health.available && (!image || (result.image as { state: string }).state === "ready") ? 0 : 4;
       }
-      throw new CliUsageError(`unknown runtime command: ${args[0] ?? "(missing)"}`);
+      throw new CliUsageError(unknownCommand("runtime", args[0]));
     }
     if (command === "project") {
       if (args[0] === "secret") {
         const [, operation, projectId, ...flags] = args;
-        const usage = "project secret request expects PROJECT --name KEY --purpose PURPOSE";
+        const usage = cliText("usage", "factory project secret request PROJECT --name KEY --purpose PURPOSE");
         if (operation !== "request" || !projectId || projectId.startsWith("--")) throw new CliUsageError(usage);
         const options = new Map<string, string>();
         for (let index = 0; index < flags.length; index += 2) {
@@ -448,7 +449,7 @@ async function runCommand(argv: string[]): Promise<number> {
         const name = options.get("--name");
         const purpose = options.get("--purpose")?.trim();
         if (!projectCredentialName(name) || !purpose || /[\u0000-\u001f\u007f]/.test(purpose)) {
-          throw new CliUsageError("project secret request requires one valid credential name and a single-line purpose");
+          throw new CliUsageError(cliText("credential"));
         }
         const { request_id, state } = await requestJson(app, "/api/v1/secrets/requests", {
           method: "POST", headers: { "content-type": "application/json" },
@@ -462,33 +463,33 @@ async function runCommand(argv: string[]): Promise<number> {
         for (let index = 1; index < args.length; index += 2) {
           const [flag, argument] = [args[index], args[index + 1]];
           if (!["--repo", "--requirements", "--name", "--system"].includes(flag) || !argument || argument.startsWith("--") || options.has(flag)) {
-            throw new CliUsageError("project register expects --repo URL or --requirements TEXT, with optional --name and --system");
+            throw new CliUsageError(cliText("usage", "factory project register (--repo URL | --requirements TEXT) [--name NAME] [--system ID]"));
           }
           options.set(flag, argument);
         }
         const input = parseRepositoryRegistration({ repoUrl: options.get("--repo"), requirements: options.get("--requirements"), name: options.get("--name"), systemId: options.get("--system") });
-        if (!input) throw new CliUsageError("project register requires a valid repository URL or non-empty requirements");
+        if (!input) throw new CliUsageError(cliText("project"));
         const result = app.registerRepository(input);
-        if (!result) throw new Error("business system was not found");
+        if (!result) throw new Error(cliText("systemMissing"));
         console.log(JSON.stringify(result, null, 2));
         return 0;
       }
       if (args[0] === "fetch") {
         const [, projectId, digest] = args;
-        if (!projectId || !/^sha256:[0-9a-f]{64}$/.test(digest ?? "")) throw new CliUsageError("project id and sha256 digest are required");
+        if (!projectId || !/^sha256:[0-9a-f]{64}$/.test(digest ?? "")) throw new CliUsageError(cliText("required", "PROJECT SHA256"));
         const output = requireValue(args, "--output");
         const result = await app.fetch(new Request(`http://localhost/api/v1/projects/${encodeURIComponent(projectId)}/files/${digest}`));
-        if (!result.ok) throw new Error("project upload was not found");
+        if (!result.ok) throw new Error(cliText("uploadMissing"));
         await Bun.write(output, result);
         console.log(output);
         return 0;
       }
-      if (args[0] !== "intake") throw new CliUsageError(`unknown project command: ${args[0] ?? "(missing)"}`);
+      if (args[0] !== "intake") throw new CliUsageError(unknownCommand("project", args[0]));
       const repo = value(args, "--repo");
       const folder = value(args, "--folder");
       const fileRef = value(args, "--file-ref");
       const files = values(args, "--file");
-      if (!repo && !folder && !fileRef && !files.length) throw new CliUsageError("one source is required");
+      if (!repo && !folder && !fileRef && !files.length) throw new CliUsageError(cliText("source"));
       const name = value(args, "--name") ?? "新项目";
       let request: RequestInit = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, repo_url: repo, local_folder: folder, uploaded_file_refs: fileRef ? [fileRef] : [] }) };
       if (files.length) {
@@ -508,12 +509,12 @@ async function runCommand(argv: string[]): Promise<number> {
       const subcommand = args[0];
       if (subcommand === "links" || subcommand === "link" || subcommand === "unlink") {
         if (subcommand === "links") {
-          if (args.length !== 1) throw new CliUsageError("business links takes no arguments");
+          if (args.length !== 1) throw new CliUsageError(cliText("usage", "factory business links"));
           console.log(JSON.stringify(await requestJson(app, "/api/v1/factory/links"), null, 2));
         } else {
           const [, sourceSystemId, targetSystemId] = args;
           if (args.length !== 3 || !sourceSystemId || !targetSystemId || sourceSystemId.startsWith("--") || targetSystemId.startsWith("--")) {
-            throw new CliUsageError(`business ${subcommand} expects SOURCE_SYSTEM TARGET_SYSTEM`);
+            throw new CliUsageError(cliText("usage", `factory business ${subcommand} SOURCE_SYSTEM TARGET_SYSTEM`));
           }
           const path = subcommand === "link" ? "/api/v1/factory/links" : "/api/v1/factory/links/disconnect";
           console.log(JSON.stringify(await requestJson(app, path, {
@@ -525,7 +526,7 @@ async function runCommand(argv: string[]): Promise<number> {
       if (subcommand === "run-show" || subcommand === "action-retry") {
         const retry = subcommand === "action-retry";
         if (args.length !== (retry ? 5 : 3) || args.slice(1).some((id) => !id || id.startsWith("--"))) {
-          throw new CliUsageError(retry ? "business action-retry expects SYSTEM RUN UNIT_RUN ACTION" : "business run-show expects SYSTEM RUN");
+          throw new CliUsageError(retry ? cliText("usage", "factory business action-retry SYSTEM RUN UNIT_RUN ACTION") : cliText("usage", "factory business run-show SYSTEM RUN"));
         }
         const [, systemId, runId, unitRunId, actionId] = args.map(encodeURIComponent);
         const path = `/api/v1/business-systems/${systemId}/runs/${runId}`;
@@ -537,17 +538,17 @@ async function runCommand(argv: string[]): Promise<number> {
       }
       if (subcommand === "bind") {
         const [, systemId, unitId, ...flags] = args;
-        if (!systemId || !unitId || systemId.startsWith("--") || unitId.startsWith("--")) throw new CliUsageError("business system and Operator ids are required");
+        if (!systemId || !unitId || systemId.startsWith("--") || unitId.startsWith("--")) throw new CliUsageError(cliText("required", "SYSTEM UNIT"));
         const options = new Map<string, string>();
         for (let index = 0; index < flags.length; index += 2) {
           const [key, value] = [flags[index], flags[index + 1]];
           if ((key !== "--harness" && key !== "--model") || !value || value.startsWith("--") || options.has(key)) {
-            throw new CliUsageError("business bind expects --harness ID [--model ID]");
+            throw new CliUsageError(cliText("usage", "factory business bind ID UNIT --harness ID [--model ID]"));
           }
           options.set(key, value);
         }
         const harness = options.get("--harness");
-        if (!harness) throw new CliUsageError("--harness requires a value");
+        if (!harness) throw new CliUsageError(cliText("value", "--harness"));
         const route = `/api/v1/business-systems/${encodeURIComponent(systemId)}/units/${encodeURIComponent(unitId)}/binding`;
         const binding = await requestJson(app, route, {
           method: "PATCH", headers: { "content-type": "application/json" },
@@ -558,18 +559,18 @@ async function runCommand(argv: string[]): Promise<number> {
       }
       if (["improvements", "revisions", "controls"].includes(subcommand ?? "")) {
         const id = args[1];
-        if (!id) throw new CliUsageError("business system id is required");
+        if (!id) throw new CliUsageError(cliText("required", "SYSTEM"));
         const suffix = subcommand === "improvements" ? "/improvements" : subcommand === "revisions" ? "/runtime/revisions" : "/runtime/controls";
         console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(id)}${suffix}`), null, 2));
         return 0;
       }
       if (subcommand === "improvement-plan") {
         const systemId = args[1];
-        if (!systemId) throw new CliUsageError("business system id is required");
+        if (!systemId) throw new CliUsageError(cliText("required", "SYSTEM"));
         const decision = requireValue(args, "--decision");
-        if (!["retry", "new_run", "patch_machine", "patch_operator", "combined"].includes(decision)) throw new CliUsageError("invalid improvement decision");
+        if (!["retry", "new_run", "patch_machine", "patch_operator", "combined"].includes(decision)) throw new CliUsageError(cliText("usage", "--decision retry|new_run|patch_machine|patch_operator|combined"));
         const improvementId = value(args, "--improvement") ?? (args[2] && !args[2].startsWith("--") ? args[2] : undefined);
-        if (!improvementId) throw new CliUsageError("improvement id is required");
+        if (!improvementId) throw new CliUsageError(cliText("required", "--improvement ID"));
         const body: Record<string, unknown> = { decision };
         for (const [flag, key] of [["--target-run", "target_run_id"], ["--target-kind", "target_kind"], ["--target-id", "target_id"], ["--patch-summary", "patch_summary"], ["--scope", "scope"], ["--reason", "reason"]] as const) {
           const argument = value(args, flag);
@@ -580,30 +581,30 @@ async function runCommand(argv: string[]): Promise<number> {
       }
       if (subcommand === "revision-create") {
         const systemId = args[1];
-        if (!systemId) throw new CliUsageError("business system id is required");
+        if (!systemId) throw new CliUsageError(cliText("required", "SYSTEM"));
         const targetKind = requireValue(args, "--target-kind");
         const targetId = requireValue(args, "--target-id");
         const patchSummary = requireValue(args, "--patch-summary");
-        if (targetKind !== "machine" && targetKind !== "operator") throw new CliUsageError("target kind must be machine or operator");
+        if (targetKind !== "machine" && targetKind !== "operator") throw new CliUsageError(cliText("usage", "--target-kind machine|operator"));
         console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(systemId)}/runtime/revisions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target_kind: targetKind, target_id: targetId, patch_summary: patchSummary }) }), null, 2));
         return 0;
       }
       if (subcommand === "permission-grant") {
         const systemId = args[1];
-        if (!systemId) throw new CliUsageError("business system id is required");
+        if (!systemId) throw new CliUsageError(cliText("required", "SYSTEM"));
         const targetId = requireValue(args, "--target-id");
         const encoded = value(args, "--grant") ?? (() => {
           const path = value(args, "--grant-file");
           if (!path) return undefined;
           try { return readFileSync(resolve(path), "utf8"); }
-          catch { throw new CliUsageError("--grant-file could not be read"); }
+          catch { throw new CliUsageError(cliText("read", "--grant-file")); }
         })();
-        if (!encoded) throw new CliUsageError("--grant or --grant-file is required");
+        if (!encoded) throw new CliUsageError(cliText("required", "--grant JSON | --grant-file PATH"));
         let grant: unknown;
-        try { grant = JSON.parse(encoded); } catch { throw new CliUsageError("--grant must be valid JSON"); }
-        if (!grant || typeof grant !== "object" || Array.isArray(grant)) throw new CliUsageError("--grant must be a JSON object");
+        try { grant = JSON.parse(encoded); } catch { throw new CliUsageError(cliText("json", "--grant")); }
+        if (!grant || typeof grant !== "object" || Array.isArray(grant)) throw new CliUsageError(cliText("jsonObject", "--grant"));
         const scope = value(args, "--scope");
-        if (scope !== undefined && scope !== "future" && scope !== "queued" && scope !== "running") throw new CliUsageError("scope must be future, queued, or running");
+        if (scope !== undefined && scope !== "future" && scope !== "queued" && scope !== "running") throw new CliUsageError(cliText("usage", "--scope future|queued|running"));
         const body: Record<string, unknown> = { target_id: targetId, grant };
         for (const [flag, key] of [["--scope", "scope"], ["--signal-id", "signal_id"], ["--unit-run-id", "unit_run_id"], ["--reason", "reason"], ["--patch-summary", "patch_summary"]] as const) {
           const argument = value(args, flag);
@@ -614,24 +615,24 @@ async function runCommand(argv: string[]): Promise<number> {
       }
       if (subcommand === "control-request") {
         const systemId = args[1];
-        if (!systemId) throw new CliUsageError("business system id is required");
+        if (!systemId) throw new CliUsageError(cliText("required", "SYSTEM"));
         const targetKind = requireValue(args, "--target-kind");
         const targetId = requireValue(args, "--target-id");
         const kind = requireValue(args, "--kind");
-        if ((targetKind !== "machine" && targetKind !== "operator") || (kind !== "patch" && kind !== "restart")) throw new CliUsageError("invalid runtime control target or kind");
+        if ((targetKind !== "machine" && targetKind !== "operator") || (kind !== "patch" && kind !== "restart")) throw new CliUsageError(cliText("usage", "--target-kind machine|operator --kind patch|restart"));
         console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(systemId)}/runtime/controls`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target_kind: targetKind, target_id: targetId, kind, revision_id: value(args, "--revision"), scope: value(args, "--scope"), reason: value(args, "--reason") }) }), null, 2));
         return 0;
       }
       if (subcommand === "control-apply") {
         const systemId = args[1];
-        if (!systemId) throw new CliUsageError("business system id is required");
+        if (!systemId) throw new CliUsageError(cliText("required", "SYSTEM"));
         const controlId = requireValue(args, "--control-id");
         console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(systemId)}/runtime/controls/${encodeURIComponent(controlId)}/apply`, { method: "POST" }), null, 2));
         return 0;
       }
       if (["units", "runs", "export"].includes(subcommand ?? "")) {
         const id = args[1];
-        if (!id) throw new CliUsageError("business system id is required");
+        if (!id) throw new CliUsageError(cliText("required", "SYSTEM"));
         const route = subcommand === "units" ? `/api/v1/business-systems/${encodeURIComponent(id)}/units` : subcommand === "runs" ? `/api/v1/business-systems/${encodeURIComponent(id)}/runs` : `/api/v1/business-systems/${encodeURIComponent(id)}/export`;
         const document = await requestJson(app, route);
         console.log(JSON.stringify(document, null, 2));
@@ -639,18 +640,18 @@ async function runCommand(argv: string[]): Promise<number> {
       }
       if (subcommand === "run") {
         const id = args[1];
-        if (!id) throw new CliUsageError("business system id is required");
+        if (!id) throw new CliUsageError(cliText("required", "SYSTEM"));
         const mode = value(args, "--mode");
         if (args.includes("--mode") && (args.filter((arg) => arg === "--mode").length !== 1 || (mode !== "debug" && mode !== "start"))) {
-          throw new CliUsageError("--mode expects debug or start");
+          throw new CliUsageError(cliText("usage", "--mode debug|start"));
         }
         console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(id)}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ inputs: values(args, "--input"), mode }) }), null, 2));
         return 0;
       }
       if (subcommand === "graph" || subcommand === "artifact") {
         const id = args[1];
-        if (!id || id.startsWith("--")) throw new CliUsageError("target id is required");
-        if (subcommand === "artifact") throw new CliUsageError("business artifacts are produced by Machine tools");
+        if (!id || id.startsWith("--")) throw new CliUsageError(cliText("required", "ID"));
+        if (subcommand === "artifact") throw new CliUsageError(cliText("artifacts"));
         const route = subcommand === "graph" ? `/api/v1/business-systems/${encodeURIComponent(id)}/graph` : `/api/v1/projects/${encodeURIComponent(id)}/artifacts`;
         if (subcommand === "graph" && args.length === 2) {
           console.log(JSON.stringify(await requestJson(app, route), null, 2));
@@ -658,15 +659,15 @@ async function runCommand(argv: string[]): Promise<number> {
         }
         const file = requireValue(args, "--file");
         let document: unknown;
-        try { document = JSON.parse(await Bun.file(file).text()); } catch (error) { throw new CliUsageError(`cannot read JSON file: ${error instanceof Error ? error.message : String(error)}`); }
+        try { document = JSON.parse(await Bun.file(file).text()); } catch (error) { throw new CliUsageError(`${cliText("read", "JSON")}: ${error instanceof Error ? error.message : String(error)}`); }
         const body = subcommand === "graph" && document && typeof document === "object" && "graph" in document ? (document as Record<string, unknown>).graph : document;
         console.log(JSON.stringify(await requestJson(app, route, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(subcommand === "graph" ? { graph: body, by: "official-harness" } : body) }), null, 2));
         return 0;
       }
       if (subcommand === "conversion") {
-        throw new CliUsageError("business conversions are produced by Machine tools");
+        throw new CliUsageError(cliText("conversions"));
       }
-      throw new CliUsageError(`unknown business command: ${subcommand ?? "(missing)"}`);
+      throw new CliUsageError(unknownCommand("business", subcommand));
     }
     if (command === "foreman") {
       if (args[0] === "inbox") {
@@ -675,18 +676,18 @@ async function runCommand(argv: string[]): Promise<number> {
       }
       if (args[0] === "claim" || args[0] === "done") {
         const id = args[1];
-        if (!id) throw new CliUsageError("message id is required");
+        if (!id) throw new CliUsageError(cliText("required", "MESSAGE"));
         const result = args[0] === "claim" ? app.store.claimForemanMessage(id) : app.store.completeForemanMessage(id);
-        if (!result) throw new Error("message not found");
-        if (args[0] === "done" && result.status !== "done") throw new Error("厂长轮次已结束");
+        if (!result) throw new Error(cliText("messageMissing"));
+        if (args[0] === "done" && result.status !== "done") throw new Error(cliText("turnEnded"));
         console.log(JSON.stringify(result, null, 2));
         return 0;
       }
-      throw new CliUsageError(`unknown foreman command: ${args[0] ?? "(missing)"}`);
+      throw new CliUsageError(unknownCommand("foreman", args[0]));
     }
     if (command === "talk" && args[0] === "send") {
       const text = args.slice(1).join(" ").trim();
-      if (!text) throw new CliUsageError("text is required");
+      if (!text) throw new CliUsageError(cliText("required", "TEXT"));
       const { message } = await requestJson(app, "/api/v1/talk", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text }),
       });
@@ -696,13 +697,13 @@ async function runCommand(argv: string[]): Promise<number> {
     if (command === "talk" && args[0] === "reply") {
       const turnId = requireValue(args, "--turn-id");
       const text = args.filter((item) => item !== "--turn-id" && item !== turnId).join(" ").trim();
-      if (!text) throw new CliUsageError("text is required");
+      if (!text) throw new CliUsageError(cliText("required", "TEXT"));
       const message = app.store.addTalkMessage({ role: "foreman", body: redactText(text), metadata: { turn_id: turnId } });
       app.events.publish("talk.foreman.replied", message);
       console.log(JSON.stringify(message, null, 2));
       return 0;
     }
-    throw new CliUsageError(`unknown factory command: ${command}`);
+    throw new CliUsageError(unknownCommand("factory", command));
   } finally {
     app.stop();
   }
@@ -717,17 +718,17 @@ async function runStorageCommand(args: string[]): Promise<number> {
   const operation = args[0];
   const json = args.includes("--json");
   if (!operation || operation === "help" || operation === "--help") { console.log(usage("storage")); return 0; }
-  if (!["status", "verify", "migrate"].includes(operation)) throw new CliUsageError(`unknown storage command: ${operation}`);
+  if (!["status", "verify", "migrate"].includes(operation)) throw new CliUsageError(unknownCommand("storage", operation));
   const sourceFlag = args.indexOf("--source");
   if (sourceFlag >= 0) {
     const kind = args[sourceFlag + 1];
     if (operation !== "migrate" || (kind !== "postgres" && kind !== "mysql") || !args.includes("--dry-run")
       || args.filter((item) => item === "--source").length !== 1
       || args.some((item, index) => index !== sourceFlag + 1 && ![operation, "--json", "--dry-run", "--source", "--source-closure"].includes(item))) {
-      throw new CliUsageError("storage migrate --source expects postgres or mysql and --dry-run");
+      throw new CliUsageError(cliText("usage", "factory storage migrate --source postgres|mysql --dry-run"));
     }
     const dsn = process.env.MAO_MIGRATION_SOURCE_DSN?.trim();
-    if (!dsn) throw new ProviderError("PROVIDER_CONFIG_INVALID", "MAO_MIGRATION_SOURCE_DSN is required");
+    if (!dsn) throw new ProviderError("PROVIDER_CONFIG_INVALID", cliText("required", "MAO_MIGRATION_SOURCE_DSN"));
     const options = { dsn, max: 1, connectionTimeout: 10 };
     const source = kind === "postgres" ? new BunPostgresStateProvider(options) : new BunMysqlStateProvider(options);
     try {
@@ -747,10 +748,10 @@ async function runStorageCommand(args: string[]): Promise<number> {
   }
   const rootFlag = args.indexOf("--root");
   if (rootFlag >= 0 && (!args[rootFlag + 1] || args[rootFlag + 1].startsWith("--") || args.filter((item) => item === "--root").length !== 1)) {
-    throw new CliUsageError("storage --root requires one path");
+    throw new CliUsageError(cliText("oneValue", "--root PATH"));
   }
   if (args.some((item, index) => ![operation, "--json", "--dry-run", "--root", rootFlag >= 0 ? args[rootFlag + 1] : ""].includes(item) && index !== rootFlag + 1)) {
-    throw new CliUsageError("storage expects status, verify, or migrate [--dry-run] [--json] [--root PATH]");
+    throw new CliUsageError(cliText("usage", "factory storage status|verify|migrate [--dry-run] [--json] [--root PATH]"));
   }
   const root = rootFlag >= 0 ? args[rootFlag + 1]! : process.env.FACTORY_ROOT ?? ".factory";
   const providerEnvironment = rootFlag >= 0
@@ -788,11 +789,11 @@ async function runBusinessAcceptance(args: string[]): Promise<number> {
   const [id, ...flags] = args;
   const bindingFile = value(flags, "--bindings");
   if (!id || id.startsWith("--") || (flags.length && (flags.length !== 2 || flags[0] !== "--bindings" || !bindingFile))) {
-    throw new CliUsageError("business accept expects ID [--bindings FILE]");
+    throw new CliUsageError(cliText("usage", "factory business accept ID [--bindings FILE]"));
   }
-  if (process.env.MAO_ASYNC_SQL !== "1") throw new CliUsageError("business acceptance requires MAO_ASYNC_SQL=1");
+  if (process.env.MAO_ASYNC_SQL !== "1") throw new CliUsageError(cliText("required", "MAO_ASYNC_SQL=1"));
   const bindings = packageAcceptanceBindings(bindingFile ? JSON.parse(await Bun.file(bindingFile).text()) : {});
-  if (!bindings) throw new CliUsageError("invalid package bindings; use registry_root, kernel_inputs, inputs, or run_key");
+  if (!bindings) throw new CliUsageError(cliText("invalid", "--bindings (registry_root | kernel_inputs | inputs | run_key)"));
   const root = resolve(process.env.FACTORY_ROOT ?? ".factory");
   const storage = createAsyncStorageProviders({ root });
   const store = await openAsyncBusinessStore(storage);
@@ -836,7 +837,7 @@ async function importBusinessPackage(source: string, destination: string) {
   }
   if (Array.isArray(document.ingress) && document.ingress.length
     || Array.isArray(document.deliveryWebhooks) && document.deliveryWebhooks.length
-    || document.registry !== undefined) throw new CliUsageError("this package requires MAO_ASYNC_SQL=1 to restore its bindings");
+    || document.registry !== undefined) throw new CliUsageError(cliText("required", "MAO_ASYNC_SQL=1"));
   if (process.env.MAO_STORAGE_MODE === "production") {
     const root = resolve(destination);
     const environment = { ...process.env, FACTORY_ROOT: root };
@@ -877,20 +878,20 @@ async function importBusinessPackage(source: string, destination: string) {
 
 function listConversions(args: string[]): number {
   const [operation, ...flags] = args;
-  if (operation !== "ls") throw new CliUsageError("foreman conversion expects ls");
+  if (operation !== "ls") throw new CliUsageError(cliText("usage", "factory foreman conversion ls"));
   const options = new Map<string, string>();
   for (let index = 0; index < flags.length; index++) {
     const key = flags[index];
     if (key === "--json") continue;
     const argument = flags[++index];
     if ((key !== "--status" && key !== "--root") || !argument || argument.startsWith("--") || options.has(key)) {
-      throw new CliUsageError("expected --status or --root with one value");
+      throw new CliUsageError(cliText("oneValue", "--status | --root"));
     }
     options.set(key, argument);
   }
   const status = options.get("--status");
   if (status !== undefined && status !== "open" && status !== "in_progress" && status !== "resolved") {
-    throw new CliUsageError("expected status open, in_progress, or resolved");
+    throw new CliUsageError(cliText("usage", "--status open|in_progress|resolved"));
   }
   const context = Context.open(options.get("--root") ?? process.env.FACTORY_ROOT ?? ".factory");
   try {
