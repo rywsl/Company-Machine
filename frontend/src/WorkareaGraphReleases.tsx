@@ -1,3 +1,6 @@
+import { tr } from "./translations";
+import { t } from "./i18n";
+import { documentLocale, useLocale } from "./locale";
 import { useEffect, useState } from "react";
 import { LoadingIndicator } from "./components/LoadingIndicator";
 import type { ReactElement, ReactNode } from "react";
@@ -100,14 +103,14 @@ function edgeDifference(before: DraftGraph, after: DraftGraph) {
 }
 
 function validate(graph: DraftGraph): string | undefined {
-  if (!graph.nodes.length) return "至少添加一个运行单元。";
+  if (!graph.nodes.length) return tr(documentLocale(), "至少添加一个运行单元。");
   const outgoing = new Map(graph.nodes.map(({ id }) => [id, [] as string[]]));
   const remaining = new Map(graph.nodes.map(({ id }) => [id, 0]));
   const signatures = new Set<string>();
   for (const edge of graph.edges) {
-    if (!outgoing.has(edge.source) || !remaining.has(edge.target)) return "每条连接都需要选择有效的起点和终点。";
+    if (!outgoing.has(edge.source) || !remaining.has(edge.target)) return tr(documentLocale(), "每条连接都需要选择有效的起点和终点。");
     const signature = edgeSignature(edge);
-    if (signatures.has(signature)) return "同一条连接只能添加一次。";
+    if (signatures.has(signature)) return tr(documentLocale(), "同一条连接只能添加一次。");
     signatures.add(signature);
     outgoing.get(edge.source)!.push(edge.target);
     remaining.set(edge.target, remaining.get(edge.target)! + 1);
@@ -120,7 +123,7 @@ function validate(graph: DraftGraph): string | undefined {
       if (!predecessors) ready.push(target);
     }
   }
-  return ready.length === graph.nodes.length ? undefined : "连接不能形成循环。";
+  return ready.length === graph.nodes.length ? undefined : tr(documentLocale(), "连接不能形成循环。");
 }
 
 export function WorkareaGraphReleases({ graph, positions, onPublished, children }: {
@@ -129,6 +132,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
   onPublished: () => void;
   children: (controls: ReactNode, editor?: GraphCanvasEditor) => ReactElement;
 }) {
+  const locale = useLocale();
   const base = `/api/v1/business-systems/${encodeURIComponent(graph.id)}`;
   const route = `${base}/graph/releases`;
   const [open, setOpen] = useState(false);
@@ -171,7 +175,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
       setWorking(graphForEditing(list, units) ?? fromProjection(graph));
     }).catch((cause) => {
       if (controller.signal.aborted) return;
-      setError(cause instanceof ApiError && cause.status === 404 ? "当前服务未启用编排版本管理。" : cause instanceof Error ? cause.message : "无法读取编排版本。");
+      setError(cause instanceof ApiError && cause.status === 404 ? tr(locale, "当前服务未启用编排版本管理。") : cause instanceof Error ? cause.message : tr(locale, "无法读取编排版本。"));
     });
     return () => controller.abort();
   }, [base, open, route]);
@@ -237,10 +241,10 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
       setReleases(list);
       // A second publisher may already have advanced the active graph during this request.
       if (action !== "save" && list.activeReleaseId === release.id) setEditRevision(list.baseRevision);
-      setNotice(action === "save" ? "草案已保存。" : action === "publish" ? "版本已发布。" : "已从历史版本发布新的生效版本。");
+      setNotice(action === "save" ? tr(locale, "草案已保存。") : action === "publish" ? tr(locale, "版本已发布。") : tr(locale, "已从历史版本发布新的生效版本。"));
       if (action !== "save") onPublished();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "编排版本操作失败。");
+      setError(cause instanceof Error ? cause.message : tr(locale, "编排版本操作失败。"));
       if (cause instanceof ApiError && action === "publish" && target && cause.payload && typeof cause.payload === "object" && "shadow" in cause.payload) {
         const report = cause.payload.shadow as ShadowReport;
         setReleases((current) => current && { ...current, items: current.items.map((item) => item.id === target.id ? { ...item, shadow: report } : item) });
@@ -257,7 +261,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
       const report = await api<OfflineShadow>(`${route}/${encodeURIComponent(target.id)}/shadow`, { method: "POST" });
       setReleases((current) => current && { ...current, items: current.items.map((item) => item.id === target.id ? { ...item, offlineShadow: report } : item) });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "离线影子执行失败。");
+      setError(cause instanceof Error ? cause.message : tr(locale, "离线影子执行失败。"));
     } finally { setBusy(false); }
   }
 
@@ -274,33 +278,33 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
     setOpen(true);
   };
   const controls = <>
-    <button type="button" className="secondary-button" aria-expanded={open} onClick={toggle}>编排版本</button>
-    {open && !editingCanvas && <aside className="context-drawer" aria-label="编排版本">
-      <button type="button" className="icon-button" aria-label="关闭编排版本" disabled={busy} onClick={() => setOpen(false)}>×</button>
-      <h2>编排版本</h2>
+    <button type="button" className="secondary-button" aria-expanded={open} onClick={toggle}>{tr(locale, "编排版本")}</button>
+    {open && !editingCanvas && <aside className="context-drawer" aria-label={tr(locale, "编排版本")}>
+      <button type="button" className="icon-button" aria-label={tr(locale, "关闭编排版本")} disabled={busy} onClick={() => setOpen(false)}>×</button>
+      <h2>{tr(locale, "编排版本")}</h2>
       {(error || notice) && <div className="context-note" role="status">{error || notice}</div>}
-      {!releases && !error && <LoadingIndicator label="正在读取编排版本…" />}
+      {!releases && !error && <LoadingIndicator label={tr(locale, "正在读取编排版本…")} />}
       {releases && <>
-        <label className="config-field"><span>版本</span><select value={selected ?? ""} disabled={busy} onChange={(event) => useRelease(releases.items.find(({ id }) => id === event.target.value))}>
-          <option value="">当前生效编排</option>
+        <label className="config-field"><span>{tr(locale, "版本")}</span><select value={selected ?? ""} disabled={busy} onChange={(event) => useRelease(releases.items.find(({ id }) => id === event.target.value))}>
+          <option value="">{tr(locale, "当前生效编排")}</option>
           {releases.items.map((release) => <option key={release.id} value={release.id}>
-            {release.id === releases.activeReleaseId ? "生效" : release.status === "draft" ? "草案" : "历史"} · {release.publishedAt ?? release.createdAt ?? release.id}
+            {release.id === releases.activeReleaseId ? tr(locale, "生效") : release.status === "draft" ? tr(locale, "草案") : tr(locale, "历史")} · {release.publishedAt ?? release.createdAt ?? release.id}
           </option>)}
         </select></label>
-        {canEdit && <button type="button" className="secondary-button" disabled={busy || working.nodes.length < 2} onClick={() => setEditingCanvas(true)}>在画布编辑连接</button>}
-        <details className="detail-collapse" open><summary>运行单元和坐标</summary>
+        {canEdit && <button type="button" className="secondary-button" disabled={busy || working.nodes.length < 2} onClick={() => setEditingCanvas(true)}>{tr(locale, "在画布编辑连接")}</button>}
+        <details className="detail-collapse" open><summary>{tr(locale, "运行单元和坐标")}</summary>
           {working.nodes.map((node) => <fieldset key={node.id} className="config-advanced" disabled={!canEdit || busy}>
             <legend>{node.type === "machine" ? "Machine" : "Operator"} · {node.id}</legend>
-            <label className="config-field"><span>名称</span><input value={node.label ?? node.id} onChange={(event) => editNode(node.id, { label: event.target.value })} /></label>
+            <label className="config-field"><span>{tr(locale, "名称")}</span><input value={node.label ?? node.id} onChange={(event) => editNode(node.id, { label: event.target.value })} /></label>
             <div className="config-grid">
-              <label className="config-field"><span>横坐标</span><input type="number" value={node.position?.x ?? 0} onChange={(event) => editNode(node.id, { position: { x: Number(event.target.value), y: node.position?.y ?? 0 } })} /></label>
-              <label className="config-field"><span>纵坐标</span><input type="number" value={node.position?.y ?? 0} onChange={(event) => editNode(node.id, { position: { x: node.position?.x ?? 0, y: Number(event.target.value) } })} /></label>
+              <label className="config-field"><span>{tr(locale, "横坐标")}</span><input type="number" value={node.position?.x ?? 0} onChange={(event) => editNode(node.id, { position: { x: Number(event.target.value), y: node.position?.y ?? 0 } })} /></label>
+              <label className="config-field"><span>{tr(locale, "纵坐标")}</span><input type="number" value={node.position?.y ?? 0} onChange={(event) => editNode(node.id, { position: { x: node.position?.x ?? 0, y: Number(event.target.value) } })} /></label>
             </div>
-            <button type="button" className="text-button" onClick={() => update({ ...working, nodes: working.nodes.filter(({ id }) => id !== node.id), edges: working.edges.filter(({ source, target }) => source !== node.id && target !== node.id) })}>从草案移除</button>
+            <button type="button" className="text-button" onClick={() => update({ ...working, nodes: working.nodes.filter(({ id }) => id !== node.id), edges: working.edges.filter(({ source, target }) => source !== node.id && target !== node.id) })}>{tr(locale, "从草案移除")}</button>
           </fieldset>)}
           <div className="config-actions">
-            <label className="config-field"><span>可添加单元</span><select value={addUnit} onChange={(event) => setAddUnit(event.target.value)} disabled={!canEdit || busy}>
-              <option value="">选择已有项目单元</option>
+            <label className="config-field"><span>{tr(locale, "可添加单元")}</span><select value={addUnit} onChange={(event) => setAddUnit(event.target.value)} disabled={!canEdit || busy}>
+              <option value="">{tr(locale, "选择已有项目单元")}</option>
               {unusedUnits.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
             </select></label>
             <button type="button" className="secondary-button" disabled={!canEdit || busy || !unusedUnits.some(({ id }) => id === addUnit)} onClick={() => {
@@ -308,71 +312,71 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
               if (!unit) return;
               update({ ...working, nodes: [...working.nodes, { id: unit.id, type: unit.kind, label: unit.name }] });
               setAddUnit("");
-            }}>添加单元</button>
+            }}>{tr(locale, "添加单元")}</button>
             {Object.keys(positions).length > 0 && <button type="button" className="secondary-button" disabled={!canEdit || busy} onClick={() => update({
               ...working, nodes: working.nodes.map((node) => positions[node.id] ? { ...node, position: positions[node.id] } : node),
-            })}>采用当前画布坐标</button>}
+            })}>{tr(locale, "采用当前画布坐标")}</button>}
           </div>
         </details>
-        <details className="detail-collapse" open><summary>依赖连接</summary>
+        <details className="detail-collapse" open><summary>{tr(locale, "依赖连接")}</summary>
           {working.edges.map((edge, index) => <fieldset key={edge.id ?? index} className="config-advanced" disabled={!canEdit || busy}>
             <legend>{describeEdge(edge)}</legend>
             <div className="config-grid">
-              <label className="config-field"><span>起点</span><select value={edge.source} onChange={(event) => editEdge(index, { source: event.target.value })}>
-                <option value="">请选择</option>{working.nodes.map(({ id, label }) => <option key={id} value={id}>{label ?? id}</option>)}</select></label>
-              <label className="config-field"><span>终点</span><select value={edge.target} onChange={(event) => editEdge(index, { target: event.target.value })}>
-                <option value="">请选择</option>{working.nodes.map(({ id, label }) => <option key={id} value={id}>{label ?? id}</option>)}</select></label>
+              <label className="config-field"><span>{tr(locale, "起点")}</span><select value={edge.source} onChange={(event) => editEdge(index, { source: event.target.value })}>
+                <option value="">{tr(locale, "请选择")}</option>{working.nodes.map(({ id, label }) => <option key={id} value={id}>{label ?? id}</option>)}</select></label>
+              <label className="config-field"><span>{tr(locale, "终点")}</span><select value={edge.target} onChange={(event) => editEdge(index, { target: event.target.value })}>
+                <option value="">{tr(locale, "请选择")}</option>{working.nodes.map(({ id, label }) => <option key={id} value={id}>{label ?? id}</option>)}</select></label>
             </div>
-            <label className="config-field"><span>连接类型</span><select value={edge.kind ?? "material"} onChange={(event) => editEdge(index, { kind: event.target.value })}>
+            <label className="config-field"><span>{tr(locale, "连接类型")}</span><select value={edge.kind ?? "material"} onChange={(event) => editEdge(index, { kind: event.target.value })}>
               {!["material", "condition", "default"].includes(edge.kind ?? "material") && <option value={edge.kind}>{edge.kind}</option>}
-              <option value="material">物料</option><option value="condition">条件</option><option value="default">默认</option>
+              <option value="material">{tr(locale, "物料")}</option><option value="condition">{tr(locale, "条件")}</option><option value="default">{tr(locale, "默认")}</option>
             </select></label>
-            <label className="config-field"><span>条件标注</span><input value={edge.condition ?? ""} onChange={(event) => editEdge(index, { condition: event.target.value || null })} /></label>
-            <button type="button" className="text-button" onClick={() => update({ ...working, edges: working.edges.filter((_, itemIndex) => itemIndex !== index) })}>移除连接</button>
+            <label className="config-field"><span>{tr(locale, "条件标注")}</span><input value={edge.condition ?? ""} onChange={(event) => editEdge(index, { condition: event.target.value || null })} /></label>
+            <button type="button" className="text-button" onClick={() => update({ ...working, edges: working.edges.filter((_, itemIndex) => itemIndex !== index) })}>{tr(locale, "移除连接")}</button>
           </fieldset>)}
           <button type="button" className="secondary-button" disabled={!canEdit || busy || working.nodes.length < 2} onClick={() => update({
             ...working, edges: [...working.edges, { id: nextEdgeId(working.edges), source: "", target: "", kind: "material" }],
-          })}>添加连接</button>
+          })}>{tr(locale, "添加连接")}</button>
         </details>
-        <details className="detail-collapse" open><summary>相对于生效版本的连接变化</summary>
-          {difference.added.length === 0 && difference.removed.length === 0 ? <p>连接没有变化。</p> : <ul className="check-list">
-            {difference.added.map((edge) => <li key={`add-${edgeSignature(edge)}`}>新增 {describeEdge(edge)}</li>)}
-            {difference.removed.map((edge) => <li key={`remove-${edgeSignature(edge)}`}>移除 {describeEdge(edge)}</li>)}
+        <details className="detail-collapse" open><summary>{tr(locale, "相对于生效版本的连接变化")}</summary>
+          {difference.added.length === 0 && difference.removed.length === 0 ? <p>{tr(locale, "连接没有变化。")}</p> : <ul className="check-list">
+            {difference.added.map((edge) => <li key={`add-${edgeSignature(edge)}`}>{tr(locale, "新增")} {describeEdge(edge)}</li>)}
+            {difference.removed.map((edge) => <li key={`remove-${edgeSignature(edge)}`}>{tr(locale, "移除")} {describeEdge(edge)}</li>)}
           </ul>}
         </details>
-        {shadow && <details className="detail-collapse" open><summary>物料回放 · {shadow.state === "passed" ? "通过" : shadow.state === "failed" ? "失败" : "未完成验证"}</summary>
-          <p>{shadow.reason === "no_completed_runs" ? "暂无已完成运行可作样本。" :
-            shadow.reason === "no_material_samples" ? "已完成运行缺少可回放的封存物料。" :
-              `已回放 ${shadow.sampleRunIds.length} 个运行样本、${shadow.replayedUnits} 次工位执行记录。`}</p>
-          {shadow.uncoveredUnitIds.length > 0 && <p>未覆盖工位 {shadow.uncoveredUnitIds.map((id) => working.nodes.find((node) => node.id === id)?.label ?? id).join("、")}</p>}
-          {shadow.omittedSampleUnitIds && <p>样本中有产出的移除工位 {shadow.omittedSampleUnitIds.map((id) => activeGraph.nodes.find((node) => node.id === id)?.label ?? id).join("、")}</p>}
+        {shadow && <details className="detail-collapse" open><summary>{tr(locale, "物料回放 ·")} {shadow.state === "passed" ? tr(locale, "通过") : shadow.state === "failed" ? tr(locale, "失败") : tr(locale, "未完成验证")}</summary>
+          <p>{shadow.reason === "no_completed_runs" ? tr(locale, "暂无已完成运行可作样本。") :
+            shadow.reason === "no_material_samples" ? tr(locale, "已完成运行缺少可回放的封存物料。") :
+              tr(locale, "已回放 {0} 个运行样本、{1} 次工位执行记录。", shadow.sampleRunIds.length, shadow.replayedUnits)}</p>
+          {shadow.uncoveredUnitIds.length > 0 && <p>{tr(locale, "未覆盖工位")} {shadow.uncoveredUnitIds.map((id) => working.nodes.find((node) => node.id === id)?.label ?? id).join("、")}</p>}
+          {shadow.omittedSampleUnitIds && <p>{tr(locale, "样本中有产出的移除工位")} {shadow.omittedSampleUnitIds.map((id) => activeGraph.nodes.find((node) => node.id === id)?.label ?? id).join("、")}</p>}
           {shadow.issues.length > 0 && <ul className="check-list">
-            {shadow.issues.map(({ runId, unitId, reason }) => <li key={`${runId}:${unitId}:${reason}`}>{working.nodes.find(({ id }) => id === unitId)?.label ?? unitId} {reason === "material_inputs_changed" ? "的物料输入发生变化" : "的预期物料变化未匹配"} · 样本 {runId}</li>)}
+            {shadow.issues.map(({ runId, unitId, reason }) => <li key={`${runId}:${unitId}:${reason}`}>{working.nodes.find(({ id }) => id === unitId)?.label ?? unitId} {reason === "material_inputs_changed" ? tr(locale, "的物料输入发生变化") : tr(locale, "的预期物料变化未匹配")} {tr(locale, "· 样本")} {runId}</li>)}
           </ul>}
-          {shadow.acceptedInputChanges && <p>已记录 {shadow.acceptedInputChanges.length} 项预期物料变化。相应工位输出仍待验证。</p>}
+          {shadow.acceptedInputChanges && <p>{tr(locale, "已记录 {0} 项预期物料变化。相应工位输出仍待验证。", shadow.acceptedInputChanges.length)}</p>}
         </details>}
-        <details className="detail-collapse"><summary>离线 Harness 样本</summary>
-          <label className="config-field"><span>工位样本 JSON</span><textarea value={offlineSamples} disabled={!canEdit || busy} onChange={(event) => {
+        <details className="detail-collapse"><summary>{tr(locale, "离线 Harness 样本")}</summary>
+          <label className="config-field"><span>{tr(locale, "工位样本 JSON")}</span><textarea value={offlineSamples} disabled={!canEdit || busy} onChange={(event) => {
             setOfflineSamples(event.target.value);
             setChanged(true);
           }} rows={4} /></label>
           {offline && <ul className="check-list">{offline.cases.map(({ unitId, state, reason }) =>
-            <li key={unitId}>{working.nodes.find(({ id }) => id === unitId)?.label ?? unitId} · {state === "passed" ? "通过" : state === "failed" ? "失败" : "待执行"}{reason ? ` · ${reason}` : ""}</li>
+            <li key={unitId}>{working.nodes.find(({ id }) => id === unitId)?.label ?? unitId} · {state === "passed" ? tr(locale, "通过") : state === "failed" ? tr(locale, "失败") : tr(locale, "待执行")}{reason ? ` · ${reason}` : ""}</li>
           )}</ul>}
-          {canEdit && selectedRelease && <button type="button" className="secondary-button" disabled={busy || changed} onClick={() => void runOffline(selectedRelease)}>运行离线样本</button>}
+          {canEdit && selectedRelease && <button type="button" className="secondary-button" disabled={busy || changed} onClick={() => void runOffline(selectedRelease)}>{tr(locale, "运行离线样本")}</button>}
         </details>
         {defect && <div className="context-note">{defect}</div>}
         {canEdit && <div className="config-actions">
-          <button type="button" className="secondary-button" disabled={busy || Boolean(defect) || (!changed && Boolean(selectedRelease))} onClick={() => void act("save")}>保存新草案</button>
+          <button type="button" className="secondary-button" disabled={busy || Boolean(defect) || (!changed && Boolean(selectedRelease))} onClick={() => void act("save")}>{tr(locale, "保存新草案")}</button>
           {selectedRelease?.status === "draft" && <button type="button" className="primary-button" disabled={busy || changed || Boolean(defect)} onClick={() => {
             const changes = shadow?.issues.filter(({ reason }) => reason === "material_inputs_changed").map(({ runId, unitId, inputDigests }) => ({ runId, unitId, inputDigests }));
             void act("publish", selectedRelease, changes?.length ? changes : undefined);
-          }}>{shadow?.issues.some(({ reason }) => reason === "material_inputs_changed") ? "发布并采用所列物料变化" : "发布所选草案"}</button>}
-          {selectedRelease && selectedRelease.status !== "draft" && selectedRelease.id !== releases.activeReleaseId && <button type="button" className="secondary-button" disabled={busy || changed} onClick={() => setRollback(selectedRelease)}>选择回滚</button>}
+          }}>{shadow?.issues.some(({ reason }) => reason === "material_inputs_changed") ? tr(locale, "发布并采用所列物料变化") : tr(locale, "发布所选草案")}</button>}
+          {selectedRelease && selectedRelease.status !== "draft" && selectedRelease.id !== releases.activeReleaseId && <button type="button" className="secondary-button" disabled={busy || changed} onClick={() => setRollback(selectedRelease)}>{tr(locale, "选择回滚")}</button>}
         </div>}
-        {rollback && <div className="context-note">将历史版本 {rollback.id} 发布为新的生效版本。
-          <button type="button" className="text-button" disabled={busy} onClick={() => void act("rollback", rollback)}>确认回滚</button>
-          <button type="button" className="text-button" onClick={() => setRollback(undefined)}>取消</button>
+        {rollback && <div className="context-note">{tr(locale, "将历史版本 {0} 发布为新的生效版本。", rollback.id)}
+          <button type="button" className="text-button" disabled={busy} onClick={() => void act("rollback", rollback)}>{tr(locale, "确认回滚")}</button>
+          <button type="button" className="text-button" onClick={() => setRollback(undefined)}>{t(locale, "recycleCancel")}</button>
         </div>}
       </>}
     </aside>}
