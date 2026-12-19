@@ -102,6 +102,7 @@ export function SessionList({ selected, scope, creating, onSelect, onClose }: Se
 }
 
 export function conflictActions(resourceId: string) {
+  if (resourceId.startsWith("git-ref:")) return ["retain","revise","escalate"];
   return resourceId.startsWith("execution:") ? ["prioritize", "escalate"] : ["retain", "adopt", "revise", "escalate"];
 }
 
@@ -116,13 +117,14 @@ function choiceLabel(locale: Locale, action: string) {
   }
 }
 
-type FileInfo = {digest:string; size:number};
+type FileInfo = {digest:string; size:number; executable?:boolean};
+const fileMode = (file:FileInfo) => file.executable ? "100755" : "100644";
 type Index = Record<string,FileInfo>;
 export function delta(before: Index, after: Index) {
   return [...new Set([...Object.keys(before),...Object.keys(after)])].sort().flatMap(path=>{
     const a=Object.hasOwn(before,path)?before[path]:undefined;
     const b=Object.hasOwn(after,path)?after[path]:undefined;
-    return a?.digest===b?.digest?[]:[{path,before:a,after:b}];
+    return a && b && a.digest===b.digest && fileMode(a)===fileMode(b) ? [] : [{path,before:a,after:b}];
   });
 }
 
@@ -168,9 +170,9 @@ function Changes({base,candidate,locale}:{base?:string|null;candidate:string;loc
     <summary>{tr(locale,"查看差异")}{items && " · "+items.length}</summary>
     {items?.map(({path,before,after})=><div className="control-entry" key={path}>
       <strong>{before?after?"~ ":"− ":"+ "}{path}</strong>
-      {before && <code>− {before.digest}</code>}
-      {after && <code>+ {after.digest}</code>}
-      {(before?.size??0)+(after?.size??0)<=128*1024 && <FileChanges locale={locale} path={path}
+      {before && <code>− {fileMode(before)} {before.digest}</code>}
+      {after && <code>+ {fileMode(after)} {after.digest}</code>}
+      {before?.digest!==after?.digest && (before?.size??0)+(after?.size??0)<=128*1024 && <FileChanges locale={locale} path={path}
         base={before?base??undefined:undefined} candidate={after?candidate:undefined} />}
     </div>)}
     {error && <p role="alert">{error}</p>}

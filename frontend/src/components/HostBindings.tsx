@@ -12,6 +12,10 @@ type Kind = typeof kinds[number];
 const loginAction = (kind: Kind) => kind === "git" ? "git.read" : kind === "browser" ? "browser.check" :
   kind === "harness" ? "harness.chat" : undefined;
 
+export function bindingScope(selected: string, spaces: readonly Pick<GraphNode, "id">[], factory: boolean) {
+  return (selected === "factory" && factory) || spaces.some(space => space.id === selected) ? selected : "";
+}
+
 export function approvedAccounts(host: Pick<Host,"state"|"local"|"capability">, scope: string, kind: Kind) {
   const action = loginAction(kind);
   if (!action || host.local || host.state !== "ready") return [];
@@ -48,7 +52,13 @@ export function HostBindings({ locale, host, hosts, spaces, reload }: {
   const [open, setOpen] = useState(false);
   const [bindings, setBindings] = useState<Binding[]>([]);
   const [kind, setKind] = useState<Exclude<Kind,"account">>("service");
-  const [scope, setScope] = useState(host.homeScope ?? spaces[0]?.id ?? (host.capability.ownerResources?.some(row=>row.scope==="factory") ? "factory" : ""));
+  const factory = Boolean(host.capability.ownerResources?.some(row => row.scope === "factory")) && !spaces.some(s => s.id === "factory");
+  const [selection, setScope] = useState(host.homeScope ?? spaces[0]?.id ?? (factory ? "factory" : ""));
+  const scope = bindingScope(selection, spaces, factory);
+  // Do not restore the old selection if a withdrawn scope returns on a later heartbeat.
+  useEffect(() => {
+    if (selection && !scope) setScope("");
+  }, [selection, scope]);
   const [machines,setMachines] = useState<{id:string;name:string}[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -95,7 +105,6 @@ export function HostBindings({ locale, host, hosts, spaces, reload }: {
   const current = (b:Binding) => !loginAction(b.kind) || approvedAccounts(host,b.scope,b.kind)
     .some(item => item.resourceId === b.resourceId && item.ownerVersion === b.ownerVersion && item.action === b.action);
   const accounts = mine.filter(b => loginAction(b.kind) && current(b) && !b.revoked && b.expiresAt > Date.now());
-  const factory = host.capability.ownerResources?.some(row => row.scope === "factory") && !spaces.some(s => s.id === "factory");
   const targets = hosts.filter(row => row.hostId !== host.hostId && row.state === "ready");
   return <details className="control-form" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{tr(locale,"绑定资源")}{host.homeScope && " · " + (spaces.find(s=>s.id===host.homeScope)?.label ?? host.homeScope)}</summary>
@@ -127,6 +136,7 @@ export function HostBindings({ locale, host, hosts, spaces, reload }: {
       {writable && <form className="floor-form" onSubmit={event => {
         event.preventDefault();
         const form = new FormData(event.currentTarget);
+        if (!scope || form.get("scope") !== scope) return;
         const selected = registered.find(row => row.ownerVersion === form.get("registration"));
         if (login && !selected) { setError(tr(locale,"操作未通过校验，请核对后重试")); return; }
         const resourceId = selected?.resourceId ?? (kind === "service" ? "machine:" : "") + String(form.get("resource")).trim();
@@ -143,7 +153,8 @@ export function HostBindings({ locale, host, hosts, spaces, reload }: {
       }}>
         <div className="config-grid">
           <label className="config-field"><span>{tr(locale,"业务范围")}</span>
-            <select value={scope} required onChange={e=>setScope(e.target.value)}>
+            <select name="scope" value={scope} required onChange={e=>setScope(e.target.value)}>
+              {!scope && <option value="" disabled>{tr(locale,"请选择")}</option>}
               {spaces.map(s=><option key={s.id} value={s.id}>{s.label}</option>)}
               {factory && <option value="factory">{tr(locale,"全厂")}</option>}
             </select>

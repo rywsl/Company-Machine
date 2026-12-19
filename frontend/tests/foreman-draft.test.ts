@@ -8,7 +8,7 @@ import { ReferenceChipBar } from "../src/components/ReferenceChipBar";
 import { createForemanDraft, createForemanDrafts } from "../src/foreman-draft";
 import { sessionTranscript } from "../src/foreman-talk-history";
 import { hostActions } from "../src/components/ExecutionHosts";
-import { approvedAccounts, replacementGrant, type Binding } from "../src/components/HostBindings";
+import { approvedAccounts, bindingScope, replacementGrant, type Binding } from "../src/components/HostBindings";
 import { gitGrant } from "../src/components/GitConnections";
 import { reviewAction } from "../src/components/RecoveryInbox";
 import { delta, conflictActions } from "../src/components/ForemanSessions";
@@ -33,6 +33,19 @@ test("named drafts and late stream events stay with the selected session", () =>
   expect(sessionTranscript("one", stored, stream, {}, []).talk).toEqual([root, stream[0]]);
   expect(sessionTranscript("two", stored, stream, {}, []).talk).toEqual([]);
   expect(sessionTranscript(undefined, [], [...stream, root], {}, []).talk).toEqual([]);
+});
+
+test("withdrawn binding scopes require an explicit selection even when another business remains", () => {
+  const spaces=[{id:"alpha"},{id:"beta"}];
+  expect(bindingScope("factory",spaces,true)).toBe("factory");
+  const cleared=bindingScope("factory",spaces,false);
+  expect(cleared).toBe("");
+  expect(bindingScope(cleared,spaces,true)).toBe("");
+  expect(bindingScope("alpha",[spaces[1]],true)).toBe("");
+  expect(bindingScope("missing-home",spaces,false)).toBe("");
+  expect(bindingScope("beta",spaces,false)).toBe("beta");
+  expect(bindingScope("factory",[],true)).toBe("factory");
+  expect(bindingScope("factory",[],false)).toBe("");
 });
 
 test("host login choices require a matching current owner registration on the selected device", () => {
@@ -67,6 +80,9 @@ test("managed host, Git, evidence and revision controls preserve approval bounda
   expect(reviewAction({kind:"delivery",value:{effect_id:"x",operation:"git.push",target_id:"repo",spec_hash:"test",fence:1}})).toBe("git");
   const a={size:3,digest:"a"}, b={size:3,digest:"b"};
   expect(delta({keep:a,edit:a,remove:b},{keep:a,edit:b,added:a}).map(row=>row.path)).toEqual(["added","edit","remove"]);
+  const executable={...a,executable:true};
+  expect(delta({enable:a,disable:executable,unchanged:a},{enable:executable,disable:a,unchanged:{...a,executable:false}}))
+    .toEqual([{path:"disable",before:executable,after:a},{path:"enable",before:a,after:executable}]);
 });
 
 test("host and conflict controls respect deployment and resource state", () => {
@@ -75,6 +91,7 @@ test("host and conflict controls respect deployment and resource state", () => {
   expect(hostActions({ local: false, state: "pending" }, true)).toEqual(["approve", "revoke"]);
   expect(hostActions({ local: false, state: "revoked" }, true)).toEqual([]);
   expect(conflictActions("execution:GPU1")).toEqual(["prioritize", "escalate"]);
+  expect(conflictActions("git-ref:demo")).toEqual(["retain", "revise", "escalate"]);
   expect(conflictActions("project:app")).toEqual(["retain", "adopt", "revise", "escalate"]);
 });
 
