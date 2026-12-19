@@ -3,6 +3,7 @@ import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { graphGuard, graphReadRequired, observeProduction, reviewFrozenDraft, submitGraphCompetition } from "./production-coordination";
+import { observeScript, reviewLegacyMove, writeScript } from "./production-coordination";
 import { productionArgumentError } from "./production-arguments";
 import { renderPrompt } from "./prompt-library";
 import { readAssetFilter, readRunWindow, runStatusQuery } from "./web-windows";
@@ -579,6 +580,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (project) return checkoutAuthoredProjectSource(storage.blob, { ...project, sources: await store.listProjectSources(id) }, workspace, container, input);
     },
     foremanMutation: async (inboxId, token, request, apply) => {
+      // Open management tables before the mailbox takes the SQL writer.
+      if(request.operation)await management.start();
       const afterCommit: MailboxTransaction["afterCommit"] = [];
       const reply = await store.applyForemanMailboxWrite(inboxId, token, request, (scoped) => apply({
         fetchBusiness: (request) => serveRequest(request, { store: scoped, inboxId, afterCommit }),
@@ -2131,6 +2134,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (unitsMatch && method === "GET") {
         const systemId = id(unitsMatch[1]);
         if (!(await visibleAsyncSystem(systemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+        const owner=foremanMailboxBindingScope(request)?.graphOwner;
+        if(owner&&!owner.sessionId)await observeProduction(business,owner,systemId);
         const units = await business.listBusinessUnits(systemId);
         const scope = await systemScope(systemId);
         const profiles = bindingProfiles(await business.listHarnessProfiles());
@@ -2298,13 +2303,18 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
         if (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator") return response({ error: "operator was not found" }, 404);
         if (!hasWholeSystemScope(systemId) && (!unit.projectId || !await visibleAsyncProject(unit.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
-        if (method === "GET") return response({ unit, script: unit.metadata.script });
+        const scriptScope=foremanMailboxBindingScope(request);
+        if (method === "GET") return response({ unit, script: unit.metadata.script,
+          baseRevision:await observeScript(business,unit,scriptScope?.graphOwner) });
         const denied = roleDenied("foreman");
         if (denied) return denied;
         const input = await body();
         if (input.language !== undefined && input.language !== "javascript") return response({ error: "script language must be javascript" }, 400);
         if (typeof input.source !== "string" || !input.source.trim() || input.source.length > 200_000) return response({ error: "script source must be a non-empty JavaScript string up to 200000 characters" }, 400);
-        const updated = await business.updateBusinessUnitScript(systemId, unitId, input.source, "foreman");
+        const {updated,review,stale}=await writeScript(business,unit,input.source,input.expectedRevision,
+          async()=>(await management.start()).resources,scriptScope,mailboxTransaction);
+        if(review)return scriptScope?.graphOwner?response(review,202):response({code:"BUSINESS_SCRIPT_REVISION_CONFLICT",...review},409);
+        if(stale)return response({code:"BUSINESS_SCRIPT_REVISION_CONFLICT",message:"请重新读取工位脚本并核对版本。"},409);
         if (!updated) return response({ error: "operator was not found" }, 404);
         await business.appendEvent("business-unit.script.changed", { unitId: updated.id, businessSystemId: updated.businessSystemId, projectId: updated.projectId });
         return response({ unit: updated, script: updated.metadata.script });
@@ -2318,6 +2328,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           input:guard?{...input,expectedRevision:guard.read.architecture}:input,projectId: setupScope?.projectId, inboxId: setupScope?.inboxId });
         if(guard && plan.body.code==="BUSINESS_ARCHITECTURE_REVISION_CONFLICT")
           return response(await submitGraphCompetition((await management.start()).resources,systemId,guard,"architecture",input.architecture,mailboxTransaction),202);
+        if(guard&&plan.event)await observeProduction(business,guard.owner,systemId,plan.body.baseRevision);
         if(graphOwner&&action==="validate"&&plan.body.valid===true)
           await observeProduction(business,graphOwner,systemId,plan.body.baseRevision);
         if (plan.status === 202 && typeof plan.body.reviewId === "string" && !plan.body.idempotent) {
@@ -2490,7 +2501,17 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
               }
             }
           } else {
-            result = await business.changeGraphRelease(systemId, { kind: "rollback", id: releaseId, expectedRevision: (await body()).expectedRevision });
+            const owner=foremanMailboxBindingScope(request)?.graphOwner;
+            const start=owner?undefined:(await business.listGraphReleases(systemId,false))?.baseRevision;
+            const expected=(await body()).expectedRevision;
+            const guard=owner?await graphGuard(business,owner,systemId,expected,false):undefined;
+            if(owner&&!guard)return response(graphReadRequired,409);
+            const expectedRevision=guard?.read.graph??expected??start;
+            result = await business.changeGraphRelease(systemId, { kind: "rollback", id: releaseId, expectedRevision,guard });
+            if(result.error==="stale"&&(owner||(!mailboxRequest&&principal?.role==="admin"))){
+              const review=await reviewLegacyMove(business,(await management.start()).resources,systemId,"rollback",expectedRevision,start,releaseId,guard,mailboxTransaction);
+              if(review)return owner?response(review,202):response({...staleGraphConflict,...review},409);
+            }
           }
         } else {
           const input = await body();
@@ -2500,7 +2521,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if (!offlineSamples) return response({ code: "GRAPH_OFFLINE_SAMPLES_INVALID", message: "离线样本格式无效" }, 400);
           result = await business.changeGraphRelease(systemId, { kind: "draft", graph: input.graph as Record<string, unknown>, offlineSamples, expectedRevision: input.expectedRevision });
         }
-        if (result.release) return response(result.release, graphReleaseMatch[2] ? 200 : 201);
+        if (result.release) {
+          if(graphOwner&&graphReleaseMatch[2])await observeProduction(business,graphOwner,systemId,undefined,result.release.id);
+          return response(result.release, graphReleaseMatch[2] ? 200 : 201);
+        }
         if (result.error === "architecture") return response(architectureGraphConflict, 409);
         if (result.error === "stale") return response(staleGraphConflict, 409);
         if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行" }, 409);
@@ -2540,6 +2564,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (denied) return denied;
         const systemId = id(graphMatch[1]);
          if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以修改业务图" }, 403);
+        const start=graphOwner?undefined:(await business.listGraphReleases(systemId,false))?.baseRevision;
         const input = await body();
         if (input.architecture !== undefined) return applySetup("graph", systemId, input);
         if (setupScope?.projectId && (await business.listBusinessUnits(systemId)).some(u => u.projectId !== setupScope.projectId)) {
@@ -2550,10 +2575,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (graphError) return response({ error: graphError }, 400);
         const guard=graphOwner?await graphGuard(business,graphOwner,systemId,input.expectedRevision,false):undefined;
         if(graphOwner&&!guard)return response(graphReadRequired,409);
-        const result = await business.changeGraphRelease(systemId, { kind: "apply",guard,expectedRevision:guard?.read.graph??input.expectedRevision,
+        const expectedRevision=guard?.read.graph??input.expectedRevision??start;
+        const result = await business.changeGraphRelease(systemId, { kind: "apply",guard,expectedRevision,
           graph });
-        if(guard&&result.error==="stale")
-          return response(await submitGraphCompetition((await management.start()).resources,systemId,guard,"graph",graph,mailboxTransaction),202);
+        if(result.release&&graphOwner)await observeProduction(business,graphOwner,systemId,undefined,result.release.id);
+        if(result.error==="stale"&&(guard||(!mailboxRequest&&principal?.role==="admin"))){
+          const review=await reviewLegacyMove(business,(await management.start()).resources,systemId,"graph",expectedRevision,start,graph,guard,mailboxTransaction);
+          if(review)return graphOwner?response(review,202):response({...staleGraphConflict,...review},409);
+        }
         if (result.error === "architecture") return response(architectureGraphConflict, 409);
         if (result.error === "stale") return response(staleGraphConflict, 409);
         if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行，请使用图版本发布入口" }, 409);

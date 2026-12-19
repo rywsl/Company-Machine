@@ -3,6 +3,7 @@ import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
 import { setupRead, setupReadiness, setupRevision, type SetupRequest } from "./production-setup";
 import { graphGuard, graphReadRequired, observeProduction, reviewFrozenDraft, submitGraphCompetition } from "./production-coordination";
+import { observeScript, reviewLegacyMove, writeScript } from "./production-coordination";
 import { productionArgumentError } from "./production-arguments";
 import { readAssetFilter, readRunWindow, runStatusQuery, type AssetFilter } from "./web-windows";
 import { hasAssetContent, webAssetContent } from "./web-asset-content";
@@ -1619,7 +1620,17 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
             }
           }
         } else {
-          result = store.changeGraphRelease(systemId, { kind: "rollback", id: releaseId, expectedRevision: (await readJson(request)).expectedRevision });
+          const owner=foremanMailboxBindingScope(request)?.graphOwner;
+          const start=owner?undefined:(store.listGraphReleases(systemId,false))?.baseRevision;
+          const expected=(await readJson(request)).expectedRevision;
+          const guard=owner?await graphGuard(store,owner,systemId,expected,false):undefined;
+          if(owner&&!guard)return response(graphReadRequired,409);
+          const expectedRevision=guard?.read.graph??expected??start;
+          result = store.changeGraphRelease(systemId, { kind: "rollback", id: releaseId, expectedRevision,guard });
+          if(result.error==="stale"&&(owner||(!foremanMailboxRequests.has(request)&&principal?.role==="admin"))){
+            const review=await reviewLegacyMove(store,(await management.start()).resources,systemId,"rollback",expectedRevision,start,releaseId,guard);
+            if(review)return owner?response(review,202):response({...staleGraphConflict,...review},409);
+          }
         }
       } else {
         const body = await readJson(request);
@@ -1630,6 +1641,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         result = store.changeGraphRelease(systemId, { kind: "draft", graph: body.graph, offlineSamples, expectedRevision: body.expectedRevision });
       }
       if (result.release) {
+        const owner=foremanMailboxBindingScope(request)?.graphOwner;
+        if(owner&&releaseId)await observeProduction(store,owner,systemId,undefined,result.release.id);
         if (result.event) events.notifyCommitted(result.event);
         return response(portableValue(result.release), releaseId ? 200 : 201);
       }
@@ -1653,6 +1666,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         input:guard?{...input,expectedRevision:guard.read.architecture}:input,projectId: setupScope?.projectId, inboxId: setupScope?.inboxId });
       if(guard && plan.body.code==="BUSINESS_ARCHITECTURE_REVISION_CONFLICT")
         return response(await submitGraphCompetition((await management.start()).resources,systemId,guard,"architecture",input.architecture),202);
+      if(guard&&plan.event)await observeProduction(store,guard.owner,systemId,plan.body.baseRevision);
       if(graphOwner&&action==="validate"&&plan.body.valid===true)
         await observeProduction(store,graphOwner,systemId,plan.body.baseRevision);
       if (plan.event) events.notifyCommitted(plan.event);
@@ -1810,6 +1824,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (graphMatch && request.method === "POST") {
       if (principal?.scoped && !canAccessBusinessSystem(principal, store, graphMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以更新业务产线" }, 403);
+      const start=graphOwner?undefined:(store.listGraphReleases(graphMatch[1],false))?.baseRevision;
       const body = await readJson(request);
       if (body.architecture !== undefined) return applySetup("graph", graphMatch[1], body);
       if (setupScope?.projectId && store.listBusinessUnits(graphMatch[1]).some(u => u.projectId !== setupScope.projectId)) {
@@ -1820,10 +1835,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (graphError) return response({ error: graphError }, 400);
       const guard=graphOwner?await graphGuard(store,graphOwner,graphMatch[1],body.expectedRevision,false):undefined;
       if(graphOwner&&!guard)return response(graphReadRequired,409);
-      const result = store.changeGraphRelease(graphMatch[1], { kind: "apply",guard,expectedRevision:guard?.read.graph??body.expectedRevision,
+      const expectedRevision=guard?.read.graph??body.expectedRevision??start;
+      const result = store.changeGraphRelease(graphMatch[1], { kind: "apply",guard,expectedRevision,
         graph: body.graph, updatedBy: body.by ?? "foreman", publicGraph: portableValue(body.graph) });
-      if(guard&&result.error==="stale")
-        return response(await submitGraphCompetition((await management.start()).resources,graphMatch[1],guard,"graph",body.graph),202);
+      if(result.release&&graphOwner)await observeProduction(store,graphOwner,graphMatch[1],undefined,result.release.id);
+      if(result.error==="stale"&&(guard||(!foremanMailboxRequests.has(request)&&principal?.role==="admin"))){
+        const review=await reviewLegacyMove(store,(await management.start()).resources,graphMatch[1],"graph",expectedRevision,start,body.graph,guard);
+        if(review)return graphOwner?response(review,202):response({...staleGraphConflict,...review},409);
+      }
       if (result.error === "architecture") return response(architectureGraphConflict, 409);
       if (result.error === "stale") return response(staleGraphConflict, 409);
       if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行，请使用图版本发布入口" }, 409);
@@ -2118,6 +2137,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const systemId = decodeURIComponent(unitsMatch[1]);
       if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
       if (principal?.scoped && !canViewBusinessSystemProjection(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      if(graphOwner&&!graphOwner.sessionId)await observeProduction(store,graphOwner,systemId);
       const profiles = store.listHarnessProfiles();
       const selectedId = url.searchParams.get("unit_id");
       const whole = !principal?.scoped || canAccessBusinessSystem(principal, store, systemId);
@@ -2259,12 +2279,17 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response({ code: "FORBIDDEN_SCOPE", message: "当前厂长轮次没有该工位的项目权限" }, 403);
       }
       if (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator") return response({ error: "找不到此业务系统的 Operator" }, 404);
-      if (request.method === "GET") return response({ unit: publicUnit(unit), script: unit.metadata.script });
+      const scriptScope=foremanMailboxBindingScope(request);
+      if (request.method === "GET") return response({ unit: publicUnit(unit), script: unit.metadata.script,
+        baseRevision:await observeScript(store,unit,scriptScope?.graphOwner) });
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以更新脚本 Operator" }, 403);
       const input = await readJson(request);
       if (input.language !== undefined && input.language !== "javascript") return response({ error: "script language must be javascript" }, 400);
       if (typeof input.source !== "string" || !input.source.trim() || input.source.length > 200_000) return response({ error: "script source must be a non-empty JavaScript string up to 200000 characters" }, 400);
-      const updated = store.updateBusinessUnitScript(systemId, unitId, input.source, "foreman");
+      const {updated,review,stale}=await writeScript(store,unit,input.source,input.expectedRevision,
+        async()=>(await management.start()).resources,scriptScope);
+      if(review)return scriptScope?.graphOwner?response(review,202):response({code:"BUSINESS_SCRIPT_REVISION_CONFLICT",...review},409);
+      if(stale)return response({code:"BUSINESS_SCRIPT_REVISION_CONFLICT",message:"请重新读取工位脚本并核对版本。"},409);
       if (!updated) return response({ error: "找不到此业务系统的 Operator" }, 404);
       events.publish("business-unit.script.changed", { unitId: updated.id, businessSystemId: updated.businessSystemId, projectId: updated.projectId });
       return response({ unit: publicUnit(updated), script: updated.metadata.script });

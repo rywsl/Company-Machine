@@ -60,7 +60,7 @@ import { fenceLocalWrites, type StateDatabase } from "./state-database";
 import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
 import { assertPublicationResources, checkPublicationAuthority, localCatalog, previousPublication, publicationAuthority, publicationForRun, publicationWrites, type PublicationRequest } from "./production-releases";
 import { readReleaseInputs, recordReleaseInputs, releaseInputDigest } from "./production-releases";
-import { graphOwnerParams, graphOwnerQuery, pendingProduction, type GraphGuard } from "./production-coordination";
+import { graphOwnerParams, graphOwnerQuery, pendingProduction, priorScriptKey, scriptRevision, scriptTarget, type ScriptGuard, type GraphGuard } from "./production-coordination";
 import { acceptsConversation, activeConversation, conversationId, conversationKey, excludeConversationCards, foremanSessionsSchema, foremanSessionIndex, pendingConversationScope, retiredQuestion, reviewScope, syncConversationAvailable, type Conversation } from "./foreman-sessions";
 import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { authoredMachineStateSchema } from "./authored-machine-state";
@@ -159,7 +159,7 @@ type GraphReleaseAction =
   | { kind: "draft"; expectedRevision?: unknown; graph: Record<string, unknown>; offlineSamples?: ShadowOperatorCase[] }
   | { kind: "apply"; guard?:GraphGuard; expectedRevision?: unknown; graph: Record<string, unknown>; updatedBy: unknown; publicGraph: unknown }
   | { kind: "publish"; id: string; expectedRevision?: unknown; expectedInputChanges?: BusinessGraphInputChange[]; request?: PublicationRequest }
-  | { kind: "rollback"; expectedRevision?: unknown; id: string; request?: PublicationRequest };
+  | { kind: "rollback"; guard?:GraphGuard; expectedRevision?: unknown; id: string; request?: PublicationRequest };
 
 const graphRelease = (row: GraphReleaseRow) => ({
   id: row.id, graph: parseJson(row.graph), baseReleaseId: row.base_release_id,
@@ -1045,7 +1045,7 @@ export class SqliteStore {
         if (!db.query(graphOwnerQuery).get(...graphOwnerParams(owner,systemId)))
           throw new FactoryError("FOREMAN_CLAIM_INACTIVE","当前工单已失效");
         if ((system.metadata.graphReleaseId??null)!==read.releaseId || localCatalog(db,systemId).resourcesDigest!==read.resources
-          || db.query(pendingProduction).get("production:"+systemId))
+          || hasTable(db,"management_conflicts")&&db.query(pendingProduction).get("production:"+systemId))
           return {status:409,body:{code:"BUSINESS_ARCHITECTURE_REVISION_CONFLICT"} as Record<string,unknown>,event:undefined};
       }
       if (plan.review) {
@@ -1145,10 +1145,10 @@ export class SqliteStore {
     }));
   }
 
-  listGraphReleases(systemId: string) {
+  listGraphReleases(systemId: string,includeHistory=true) {
     const system = this.getBusinessSystem(systemId);
     if (!system) return undefined;
-    const rows = this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? ORDER BY created_at DESC,id DESC").all(systemId);
+    const rows = includeHistory ? this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? ORDER BY created_at DESC,id DESC").all(systemId) : [];
     const units = this.listBusinessUnits(systemId).filter(({ status }) => status !== "archived");
     const graph = graphBaseline(system.metadata.graph, units, () => this.businessGraph(systemId).edges);
     const activeReleaseId = system.metadata.graphReleaseId ?? null;
@@ -1188,10 +1188,10 @@ export class SqliteStore {
       const resources = localCatalog(this.db, systemId);
       if((action.kind==="publish"||action.kind==="apply"&&!action.guard)&&hasTable(this.db,"management_conflicts")
         &&this.db.query(pendingProduction).get("production:"+systemId))return {error:"stale" as const};
-      if (action.kind==="apply"&&action.guard) {
+      if ((action.kind==="apply"||action.kind==="rollback")&&action.guard) {
         if (!this.db.query(graphOwnerQuery).get(...graphOwnerParams(action.guard.owner,systemId)))
           throw new FactoryError("FOREMAN_CLAIM_INACTIVE","当前工单已失效");
-        if(resources.resourcesDigest!==action.guard.read.resources||this.db.query(pendingProduction).get("production:"+systemId))
+        if(resources.resourcesDigest!==action.guard.read.resources||hasTable(this.db,"management_conflicts")&&this.db.query(pendingProduction).get("production:"+systemId))
           return {error:"stale" as const};
       }
       if (request) assertPublicationResources(resources,request,
@@ -1527,11 +1527,22 @@ export class SqliteStore {
     }).immediate();
   }
 
-  updateBusinessUnitScript(businessSystemId: string, id: string, source: string, updatedBy = "foreman"): BusinessUnit | undefined {
+  updateBusinessUnitScript(businessSystemId: string, id: string, source: string, updatedBy = "foreman",guard?:ScriptGuard): BusinessUnit | undefined {
     return this.db.transaction(() => {
       if (!this.getBusinessSystem(businessSystemId)) return undefined;
       const current = this.db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as any;
       if (!current) return undefined;
+      if(guard) {
+        if(guard.owner&&!this.db.query(graphOwnerQuery).get(...graphOwnerParams(guard.owner,businessSystemId)))
+          throw new FactoryError("FOREMAN_CLAIM_INACTIVE","当前工单已失效");
+        const unit=this.businessUnitFromRow(current);
+        if(guard.projectId&&guard.projectId!==unit.projectId)throw new FactoryError("FORBIDDEN_SCOPE","工位归属已变化");
+        const prior=unit.metadata.script as {source?:string}|undefined;
+        if(unit.metadata.operator_mode==="script"&&prior?.source===source)return unit;
+        if(scriptRevision(unit)!==guard.expected||hasTable(this.db,"management_conflicts")&&this.db.query(pendingProduction).get(scriptTarget(businessSystemId,id)))
+          throw new FactoryError("BUSINESS_SCRIPT_REVISION_CONFLICT","脚本已变化");
+        this.setPlatformRecord(priorScriptKey(unit),{baseRevision:guard.expected});
+      }
       const timestamp = this.timestamp();
       const metadata = redactStoredValue({
         ...parseJson(current.metadata),

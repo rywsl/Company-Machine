@@ -63,6 +63,9 @@
 - 实现：`backend/src/production-coordination.ts#graphGuard`
 - 实现：`backend/src/production-coordination.ts#submitGraphCompetition`
 - 实现：`backend/src/production-coordination.ts#reviewFrozenDraft`
+- 实现：`backend/src/production-coordination.ts#reviewLegacyMove`
+- 实现：`backend/src/production-coordination.ts#scriptRevision`
+- 实现：`backend/src/production-coordination.ts#writeScript`
 - 实现：`backend/src/management-resources.ts#productionCompetition`
 - 实现：`backend/src/production-lineage.ts#decodePinnedMachine`
 - 实现：`backend/src/production-lineage.ts#recordExecutionHistory`
@@ -84,6 +87,10 @@
 - 管理员用 `GET /api/v1/releases?businessId={id}` 读取当前生效清单、资源摘要和历史。通过 `POST /api/v1/releases/{graphId}/publish` 和 `POST /api/v1/releases/{graphId}/rollback` 变更普通图。接口要求 `businessId`、`requestId`、`expectedRevision`、`expectedResources`。发布可携带已核对的 `expectedInputChanges`。操作说明见[生产发布与回滚](../../docs/zh-CN/production-releases.md)。
 - `POST /api/v1/business-systems/{id}/improvements` 用稳定的 `artifact://` 或 `material://` 引用、可选运行和反馈建单。通过请求的 `PATCH` 或厂长邮箱 `business.improvement.plan` 选择重试、新运行、补丁或组合方案。
 - 厂长用 `business.revision.create`、`business.control.request` 和 `business.control.apply` 变更实施版本和运行状态。操作记录目标、原因、范围、状态与生效时间。
+
+默认会话以原轮次领取权和收件编号保存读取依据，`business.units` 会捕获普通图基线。重读、直接写入、发布或回滚成功时更新本轮依据。旧客户端没有显式版本时，直接写图和回滚按请求开始时的版本在写事务内核对。历史版本可确认的竞争会保留候选，过期的未改动编辑器或虚构版本只收到确定性拒绝。
+
+脚本查询返回 `baseRevision`。更新脚本可携带 `expectedRevision`。事务按 Operator 核对模式、脚本、项目归属和原轮次领取权。不同脚本独立裁决，重复候选共享同一案件，裁决不会直接改写脚本。HTTP 旧版客户端可通过服务端保留的前一版本摘要核对竞争，未确认的版本号不能触发裁决。上述行为由第七节具名会话与默认轮次共享业务图的用例同时验收。
 
 ## 4. 数据格式
 

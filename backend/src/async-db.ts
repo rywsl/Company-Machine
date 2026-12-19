@@ -51,7 +51,7 @@ import { asyncTableColumns, fenceAsyncWrites, readSnapshot, type WriteGuard, typ
 import { artifactHistory, freezeRunHistory, productionHistorySchema, type CapturedUnit } from "./production-lineage";
 import { assertPublicationResources, checkPublicationAuthority, providerCatalog, previousPublication, publicationAuthority, publicationForRun, publicationWrites, type PublicationRequest } from "./production-releases";
 import { readReleaseInputs, recordReleaseInputs, releaseInputDigest } from "./production-releases";
-import { graphOwnerParams, graphOwnerQuery, pendingProduction, pendingProductionReview, type GraphGuard } from "./production-coordination";
+import { graphOwnerParams, graphOwnerQuery, pendingProductionReview, priorScriptKey, scriptRevision, scriptTarget, type ScriptGuard, type GraphGuard } from "./production-coordination";
 import { acceptsConversation, activeConversation, conversationId, conversationKey, excludeConversationCards, foremanSessionsSchema, foremanSessionIndex, lockConversationTurn, pendingConversationScope, retiredQuestion, reviewScope, type Conversation } from "./foreman-sessions";
 import { clearNativeReview, foremanPlanModeKey, foremanPlanScope, foremanQuestionScope, parseForemanDecision, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry, type ForemanDecision, type ForemanDecisionStatus } from "./foreman-plans";
 import { archivePublicationSchema } from "./archive-publications";
@@ -877,7 +877,7 @@ export class AsyncBusinessStore {
         if (!await db.query(graphOwnerQuery).get(...graphOwnerParams(owner,systemId)))
           throw new FactoryError("FOREMAN_CLAIM_INACTIVE","当前工单已失效");
         if ((system.metadata.graphReleaseId??null)!==read.releaseId || (await providerCatalog(db,systemId)).resourcesDigest!==read.resources
-          || await db.query(pendingProduction).get("production:"+systemId))
+          || await pendingProductionReview(db,systemId))
           return {status:409,body:{code:"BUSINESS_ARCHITECTURE_REVISION_CONFLICT"} as Record<string,unknown>,event:undefined};
       }
       if (plan.review) {
@@ -982,10 +982,10 @@ export class AsyncBusinessStore {
     }));
   }
 
-  async listGraphReleases(systemId: string) {
+  async listGraphReleases(systemId: string,includeHistory=true) {
     const system = await this.getBusinessSystem(systemId);
     if (!system) return undefined;
-    const rows = await this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? ORDER BY created_at DESC,id DESC").all(systemId);
+    const rows = includeHistory ? await this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? ORDER BY created_at DESC,id DESC").all(systemId) : [];
     const units = Array.isArray((system.metadata.graph as { nodes?: unknown })?.nodes) ? [] : await this.db.query<{ id: string; kind: string }>(
       "SELECT id,kind FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY created_at,id",
     ).all(systemId);
@@ -1001,7 +1001,7 @@ export class AsyncBusinessStore {
     action: { kind: "draft"; expectedRevision?: unknown; graph: Record<string, unknown>; offlineSamples?: ShadowOperatorCase[] }
       | { kind: "apply"; guard?:GraphGuard; expectedRevision?: unknown; graph: Record<string, unknown> }
       | { kind: "publish"; id: string; expectedRevision?: unknown; expectedInputChanges?: BusinessGraphInputChange[]; request?: PublicationRequest }
-      | { kind: "rollback"; expectedRevision?: unknown; id: string; request?: PublicationRequest },
+      | { kind: "rollback"; guard?:GraphGuard; expectedRevision?: unknown; id: string; request?: PublicationRequest },
   ) {
     return this.atomic(async (db) => {
       const request = "request" in action ? action.request : undefined;
@@ -1040,10 +1040,10 @@ export class AsyncBusinessStore {
       const resources = await providerCatalog(db, systemId);
       if((action.kind==="publish"||action.kind==="apply"&&!action.guard)&&await pendingProductionReview(db,systemId))
         return {error:"stale" as const};
-      if (action.kind==="apply"&&action.guard) {
+      if ((action.kind==="apply"||action.kind==="rollback")&&action.guard) {
         if (!await db.query(graphOwnerQuery).get(...graphOwnerParams(action.guard.owner,systemId)))
           throw new FactoryError("FOREMAN_CLAIM_INACTIVE","当前工单已失效");
-        if(resources.resourcesDigest!==action.guard.read.resources||await db.query(pendingProduction).get("production:"+systemId))
+        if(resources.resourcesDigest!==action.guard.read.resources||await pendingProductionReview(db,systemId))
           return {error:"stale" as const};
       }
       if (request) assertPublicationResources(resources,request,
@@ -1675,11 +1675,22 @@ export class AsyncBusinessStore {
     });
   }
 
-  async updateBusinessUnitScript(businessSystemId: string, id: string, source: string, updatedBy = "foreman"): Promise<BusinessUnit | undefined> {
+  async updateBusinessUnitScript(businessSystemId: string, id: string, source: string, updatedBy = "foreman",guard?:ScriptGuard): Promise<BusinessUnit | undefined> {
     return this.atomic(async (db) => {
       if (!await this.lockAvailableBusinessSystem(db, businessSystemId)) return undefined;
-      const current = await db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as any;
+      const current = await db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'"+(this.dbDialect==="sqlite"?"":" FOR UPDATE")).get(id, businessSystemId) as any;
       if (!current) return undefined;
+      if(guard) {
+        if(guard.owner&&!await db.query(graphOwnerQuery).get(...graphOwnerParams(guard.owner,businessSystemId)))
+          throw new FactoryError("FOREMAN_CLAIM_INACTIVE","当前工单已失效");
+        const unit=this.businessUnitFromRow(current);
+        if(guard.projectId&&guard.projectId!==unit.projectId)throw new FactoryError("FORBIDDEN_SCOPE","工位归属已变化");
+        const prior=unit.metadata.script as {source?:string}|undefined;
+        if(unit.metadata.operator_mode==="script"&&prior?.source===source)return unit;
+        if(scriptRevision(unit)!==guard.expected||await pendingProductionReview(db,businessSystemId,scriptTarget(businessSystemId,id)))
+          throw new FactoryError("BUSINESS_SCRIPT_REVISION_CONFLICT","脚本已变化");
+        await this.setPlatformRecord(priorScriptKey(unit),{baseRevision:guard.expected},db);
+      }
       const timestamp = this.timestamp();
       const metadata = { ...parseJson(current.metadata), operator_mode: "script", script: { language: "javascript", source, updated_at: timestamp, updated_by: updatedBy } };
       await db.query("UPDATE business_units SET metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")

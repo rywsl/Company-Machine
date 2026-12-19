@@ -50,7 +50,7 @@ test("named Foreman graph writes retain competing proposals and revalidate catal
       for(const kind of ["operator","machine"] as const)
         await store.createBusinessUnit({businessSystemId:systemId,id:kind,name:kind,kind,status:"ready",metadata:{}});
       const chat=async(name:string)=>{
-        const sessionId=await createForemanConversation(store.db,store.timestamp(),name,{businessSystemId:systemId});
+        const sessionId=name==="default"?undefined:await createForemanConversation(store.db,store.timestamp(),name,{businessSystemId:systemId});
         const inboxId=(await store.enqueueForemanTalk({body:name,metadata:{foreman_session_id:sessionId,business_system_id:systemId}})).envelope.id;
         const claimToken="test-"+name;
         expect(await store.claimForemanMessage(inboxId,claimToken)).toBeTruthy();
@@ -68,7 +68,7 @@ test("named Foreman graph writes retain competing proposals and revalidate catal
       const [before,other]=await observe();
       expect(before.result.graphBaseRevision).toBe(other.result.graphBaseRevision);
       expect(await a.ask("business.graph",{systemId,graph:graph("accepted")})).toMatchObject({ok:true});
-      const first=(await store.listGraphReleases(systemId))!.activeReleaseId;
+      let first=(await store.listGraphReleases(systemId))!.activeReleaseId;
       expect(first).toBeTruthy();
       expect(await b.ask("business.graph",{systemId,expectedRevision:"invented",graph:graph("bad")})).toMatchObject({
         ok:false,error:{code:"BUSINESS_GRAPH_READ_REQUIRED"}});
@@ -95,6 +95,42 @@ test("named Foreman graph writes retain competing proposals and revalidate catal
       };
       await resolve(conflictId,candidate);
       expect((await store.listGraphReleases(systemId))!.activeReleaseId).toBe(first);
+      const legacy=await chat("default");
+      expect((await legacy.ask("business.units",{systemId})).ok).toBe(true);
+      const old=first;
+      expect(await a.ask("business.graph",{systemId,graph:graph("published-again")})).toMatchObject({ok:true});
+      first=(await store.listGraphReleases(systemId))!.activeReleaseId;
+      expect(first).not.toBe(old);
+      const oldGraph=await legacy.ask("business.graph",{systemId,graph:graph("legacy")});
+      expect(oldGraph).toMatchObject({ok:false,error:{code:"BUSINESS_GRAPH_COMPETITION"}});
+      const rollback=await legacy.ask("business.graph.release.rollback",{systemId,releaseId:old});
+      expect(rollback).toMatchObject({ok:false,error:{code:"BUSINESS_GRAPH_COMPETITION",detail:{conflictId:oldGraph.error.detail.conflictId}}});
+      expect(rollback.error.detail.candidate).not.toBe(oldGraph.error.detail.candidate);
+      await resolve(rollback.error.detail.conflictId,rollback.error.detail.candidate);
+      expect((await store.listGraphReleases(systemId))!.activeReleaseId).toBe(first);
+      const args={systemId,unitId:"operator"};
+      const script=(await legacy.ask("business.script.get",args)).result;
+      expect(script.baseRevision).toStartWith("sha256:");
+      const scriptApi=async(source:string,expectedRevision:string)=>{
+        const r=await app.fetch(new Request("http://localhost/api/v1/business-systems/"+systemId+"/units/operator/script",{
+          method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify({source,expectedRevision})}));
+        return {status:r.status,data:await r.json() as any};
+      };
+      expect(await a.ask("business.script.update",{...args,source:"const version=1;"})).toMatchObject({ok:true});
+      const contender={...args,source:"const version=2; // Bearer synthetic-private"};
+      const stale=await scriptApi(contender.source,"forged");
+      expect(stale.status).toBe(409);
+      expect(stale.data.conflictId).toBeUndefined();
+      const scriptConflict=await legacy.ask("business.script.update",contender);
+      expect(scriptConflict).toMatchObject({ok:false,error:{code:"BUSINESS_GRAPH_COMPETITION"}});
+      expect(await scriptApi(contender.source,script.baseRevision)).toMatchObject({status:409,data:scriptConflict.error.detail});
+      expect((await legacy.ask("business.script.update",contender)).error).toEqual(scriptConflict.error);
+      const proof=await api("revisions/"+scriptConflict.error.detail.candidate+"?path=proposal.json");
+      expect(proof.files["proposal.json"]).toContain("version=2");
+      expect(proof.files["proposal.json"]).not.toContain("synthetic-private");
+      await resolve(scriptConflict.error.detail.conflictId,scriptConflict.error.detail.candidate);
+      expect(await legacy.ask("business.script.get",args)).toMatchObject({ok:true,result:{source:"const version=1;"}});
+      expect(await legacy.ask("business.script.update",{...args,source:"const version=3;"})).toMatchObject({ok:true});
       const architecture=(name:string)=>({schemaVersion:"mao.business-architecture/1",revisionId:name,systemId,
         units:[unit("one","operator","machine")],conversions:[],systemInputs:[],systemOutputs:[]});
       const [,view]=await observe();

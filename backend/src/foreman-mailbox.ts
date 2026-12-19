@@ -44,7 +44,7 @@ const harnessConfigurer = new WeakMap<Request, string>();
 export const foremanMailboxHarnessConfigurer = (request: Request) => harnessConfigurer.get(request);
 const permissionGrantScopes = new WeakMap<Request, { projectId?: string }>();
 type BindingScope = { projectId?: string; foremanProfileId?: string; inboxId?: string;
-  graphOwner?: {sessionId:string;claimToken:string;inboxId:string;requestId:string} };
+  graphOwner?: {sessionId?:string;claimToken:string;inboxId:string;requestId:string} };
 const bindingScopes = new WeakMap<Request, BindingScope>();
 const configurationTargets = new WeakMap<Request, ReadonlySet<string>>();
 export const foremanMailboxConfigurationTargets = (request: Request) => configurationTargets.get(request);
@@ -126,13 +126,13 @@ export type ForemanMailboxServices = {
   publishAuthoredProject?: PublishAuthoredProject;
 };
 export type ForemanMailboxMutation = (
-  request: { id: string; digest: string },
+  request: { id: string; digest: string; operation?:string },
   apply: (services: ForemanMailboxServices) => Promise<CtlResponse>,
 ) => Promise<CtlResponse>;
 export type ForemanQuestionOption = { value: string; label: string };
 export type ForemanQuestion = { summary: string; detail?: string; input?: "project_upload"; options: ForemanQuestionOption[]; allowCustomInput?: boolean; decisionKey?: string; signalId?: string; requestId?: string };
 type Scope = {
-  graphOwner?: {sessionId:string;claimToken:string};
+  graphOwner?: {sessionId?:string;claimToken:string};
   arbitration?: ReturnType<typeof arbitrationMailbox>;
   inboxId: string;
   promptLocale?: PlatformLocale;
@@ -527,7 +527,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     const unitPath = path + "/units/" + encodeURIComponent(unitId) + "/script";
     if (op === "business.script.get") return { method: "GET", path: unitPath };
     if (typeof args.source !== "string" || !args.source.trim() || args.source.length > 200_000) return;
-    return { method: "PATCH", path: unitPath, body: { language: "javascript", source: args.source } };
+    return { method: "PATCH", path: unitPath, body: { language: "javascript", source: args.source, expectedRevision:args.expectedRevision } };
   }
   if (op === "business.operator.skill.list" || op === "business.operator.skill.read" || op === "business.operator.skill.publish") {
     if (scope.projectId && (op === "business.operator.skill.publish" || !scope.ownsClaim || !scope.handlingRunFault
@@ -627,7 +627,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       if (expectedInputChanges === undefined) return;
       return { method: "POST", path: releasePath + "/publish", body: { expectedInputChanges } };
     }
-    if (op === "business.graph.release.rollback") return { method: "POST", path: releasePath + "/rollback" };
+    if (op === "business.graph.release.rollback") return { method: "POST", path: releasePath + "/rollback",body:{expectedRevision:args.expectedRevision} };
     return { method: "POST", path: releasePath + "/shadow" };
   }
   switch (op) {
@@ -689,8 +689,9 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
   }
 }
 
+const productionWrites=new Set(["business.graph","business.graph.release.publish","business.graph.release.rollback","business.script.update"]);
 function reported(op: string, value: unknown, scope: Scope): unknown {
-  if((op==="business.graph"||op==="business.graph.release.publish")&&object(value)&&value.status==="conflict"&&typeof value.conflictId==="string"
+  if(productionWrites.has(op)&&object(value)&&value.status==="conflict"&&typeof value.conflictId==="string"
     &&typeof value.candidate==="string")return {status:"conflict",conflictId:value.conflictId,candidate:value.candidate};
   if (setupOperations.has(op) && object(value) && (value.architecture || op === "business.operator.ensure")) {
     const { id, systemId, projectId, stageKey, unitId, primaryOperatorId, reserved, ready, missing, configuration, operatorReadiness, status, reviewId,
@@ -838,7 +839,7 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   if (op === "business.script.get") {
     const unit = object(value.unit) ? value.unit : value;
     const script = object(value.script) ? value.script : object(unit.metadata) && object(unit.metadata.script) ? unit.metadata.script : undefined;
-    return { id: unit.id, language: script?.language, source: script?.source, updated_at: script?.updated_at };
+    return { id: unit.id, language: script?.language, source: script?.source, updated_at: script?.updated_at,baseRevision:value.baseRevision };
   }
   if (op === "business.script.update") {
     const unit = object(value.unit) ? value.unit : value;
@@ -986,7 +987,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     const services = { fetchBusiness, registerRepository, registerAuthoredProject: scope.registerAuthoredProject,
       publishAuthoredProject: scope.publishAuthoredProject };
     const mutate = (request: CtlRequest, apply: (services: ForemanMailboxServices) => Promise<CtlResponse>) =>
-      scope.mutate ? scope.mutate({ id: request.id, digest: digestBytes(canonicalBytes(request)) }, apply) : apply(services);
+      scope.mutate ? scope.mutate({ id: request.id, digest: digestBytes(canonicalBytes(request)),
+        ...(productionWrites.has(request.op)&&{operation:request.op}) }, apply) : apply(services);
     let operationCount = 0;
     const researchStartedAt = scope.traceNow?.();
     const researchElapsedMs = () => {
@@ -1390,7 +1392,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             runVerifications.set(businessRequest, { runId, unitRunId, attempt, inboxId: scope.inboxId });
           }
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
-          if (setupOperations.has(op) || op === "business.graph.release.publish" || op === "business.run" || op === "business.run.rebuild" || op === "business.run.parameters" || op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get" || op === "business.script.update"
+          if (setupOperations.has(op) || productionWrites.has(op) || op === "business.units" || op === "business.run" || op === "business.run.rebuild" || op === "business.run.parameters" || op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get"
             || op === "business.operator.skill.list" || op === "business.operator.skill.read") {
             bindingScopes.set(businessRequest, { inboxId: scope.inboxId, projectId: scope.projectId, foremanProfileId: scope.foremanProfileId,
               ...(scope.graphOwner && {graphOwner:{...scope.graphOwner,inboxId:scope.inboxId,requestId:id}}) });
@@ -1449,7 +1451,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         const reply = await mutate(command, apply);
         // The candidate receipt commits with the mailbox transaction. This is
         // not a successful graph write and must not count as an applied change.
-        if ((op==="business.graph"||op==="business.graph.release.publish")&&reply.ok&&object(reply.result)&&reply.result.status==="conflict")
+        if (productionWrites.has(op)&&reply.ok&&object(reply.result)&&reply.result.status==="conflict")
           return denied(id,"BUSINESS_GRAPH_COMPETITION","已保留候选并提交独立裁决，生产版本未变更。",
             {conflictId:reply.result.conflictId,candidate:reply.result.candidate});
         if (reply.ok && op !== "business.operator.ensure"

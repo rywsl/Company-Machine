@@ -8,7 +8,7 @@ import type { AsyncStateDatabase as DB } from "./state-database";
 import type { BlobProvider } from "./providers";
 import { upsert } from "./sql";
 import { providerCatalog } from "./production-releases";
-import type { ReviewTransaction } from "./production-coordination";
+import { scriptTarget, type ReviewTransaction } from "./production-coordination";
 
 const definitions = [
   `CREATE TABLE IF NOT EXISTS management_revisions (
@@ -260,14 +260,15 @@ export class ResourceManager {
     return {id,inboxId};
   }
 
-  async productionCompetition(change:{systemId:string;operation:"architecture"|"graph"|"publish"|"rollback";
+  async productionCompetition(change:{systemId:string;operation:"architecture"|"graph"|"publish"|"rollback"|"script";
+    operator?:string;foreman?:boolean;
     sessionId?:string;request:string;proposal:unknown;read:Record<string,unknown>},
     authorize:(db:DB)=>Promise<void>,transaction?:ReviewTransaction) {
     await this.open();
     const {systemId,operation,read,request,sessionId,proposal}=change;
-    const target="production:"+requiredId(systemId,128);
+    const target=change.operator?scriptTarget(systemId,change.operator):"production:"+requiredId(systemId,128);
     const catalogId="catalog:"+systemId;
-    const actor=sessionId?"foreman":admin;
+    const actor=change.foreman?"foreman":admin;
     const document={systemId,operation,read,proposal};
     const tree=await writeResourceTree(this.blob,new Map([["proposal.json",new TextEncoder().encode(canonicalJson(document))]]));
     // A frozen proposal has one business identity across sessions and clients.

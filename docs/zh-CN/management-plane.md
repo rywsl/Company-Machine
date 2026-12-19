@@ -45,6 +45,10 @@ bun --no-env-file tools/management-inventory.ts .factory .factory/factory.db
 
 如果其他会话已改变业务图或依赖的 Machine、技能、资源授权等，系统会保留脱敏的候选并返回案件编号。请在独立裁决会话查看候选。选择采用后需要基于最新业务重新核验并提交，生产运行仍使用原来已发布的版本。
 
+默认厂长会话也会核对本轮读取的图版本和回滚依据。编辑 Operator 脚本前用 `business.script.get` 读取当前版本，更新时可将 `baseRevision` 作为 `expectedRevision` 传回。脚本竞争按工位分别处理。裁决采用候选后，请先重新读取脚本，核对修改内容再提交。
+
+旧 HTTP 客户端仍可省略版本号。此时系统只能核对请求处理期间的变化。多人编辑时建议明确提供读取版本，避免覆盖请求发出前已经完成的修改。
+
 通过 `GET /api/v1/releases?businessId=业务编号` 查看新运行的图版本、工位配置摘要、运行时修订和生产契约。该清单记录创建运行时的事实。未设置的修订显示为空，历史运行没有清单时不进行推定。
 通过 `GET /api/v1/lineage?resourceId=run:运行编号` 查询直接关联。使用返回的 source_id 或 target_id 继续追踪。可按 project、business、artifact、unit-run、task、allocation、host 或 node 前缀查询。
 

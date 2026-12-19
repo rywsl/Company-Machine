@@ -122,7 +122,7 @@ function capabilityEntries(locale: PlatformLocale, library = prompts): Capabilit
       parameterSchema: { type: "object", required: ["systemId"], properties: { systemId: { type: "string" }, architecture: { type: "object", description: renderPrompt("management.business.architecture.validate.architecture", locale) } } },
     },
     capability("business.script.get", "read", "unit", "systemId unitId"),
-    capability("business.script.update", "write", "unit", "systemId unitId source", "", "business.script.get"),
+    capability("business.script.update", "write", "unit", "systemId unitId source", "expectedRevision", "business.script.get"),
     capability("business.operator.skill.list", "read", "system", "systemId", "unitId"),
     capability("business.operator.skill.read", "read", "unit", "systemId unitId versionId path"),
     capability("business.operator.skill.publish", "write", "unit", "systemId unitId versionId targetSystemId", "", "business.operator.skill.list"),
@@ -157,7 +157,7 @@ function capabilityEntries(locale: PlatformLocale, library = prompts): Capabilit
       parameterSchema: { type: "object", required: ["systemId"], properties: { systemId: { type: "string" }, expectedRevision: { type: "string", description: renderPrompt("management.business.graph.expectedRevision", locale) }, graph: { type: "object", description: renderPrompt("management.business.graph.graph", locale) }, architecture: { type: "object", description: renderPrompt("management.business.graph.architecture", locale) } } },
     },
     capability("business.graph.release.publish", "write", "system", "systemId releaseId", "expectedInputChanges"),
-    capability("business.graph.release.rollback", "write", "system", "systemId releaseId"),
+    capability("business.graph.release.rollback", "write", "system", "systemId releaseId", "expectedRevision", "business.architecture"),
     capability("business.graph.release.shadow", "write", "system", "systemId releaseId"),
     capability("business.runs", "read", "system", "systemId"),
     {
