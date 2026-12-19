@@ -45,6 +45,10 @@
 
 旧版只保存文件快照的映射无法证明父链。需要完整历史时，请从仍保有原始对象的分支重新导入。请求响应丢失时使用原请求号和相同参数，避免创建第二次操作。
 
+## 在其他管理主机上修改 Machine
+
+使用 `machine.dev.checkout` 时通过 `paths` 选择文件或目录。提交时用 `deletedPaths` 明确列出删除的文件。未检出的内容会继续沿用基线。首次接手的管理主机可以直接使用 SQL 与 CAS 检出、提交和比较差异。若本机裸仓库缺少父提交，MAO 会暂缓同步该引用。需要直接使用该镜像时，可在维护窗口通过 `MachineDevelopment.migrateVersions` 重建。
+
 ## 核对备份中的 Git 历史
 
 工厂离线时运行 `bun run tools/management-retention.ts <工厂目录>`。Git 网关的历史检查直接读取本地 SQL 快照和 CAS，无需连接远端或启动 Git。单个包的展开内容与增量合计上限为 512 MiB。子模块仓库和 Git LFS 的外部内容需要另外备份。

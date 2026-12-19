@@ -110,23 +110,34 @@ export class MachineRevisionStore extends LocalMachineGit {
   }
 
   /** A node-local Git mirror is disposable. Mirror publication cannot decide whether a SQL command committed. */
-  async project(current?:()=>Promise<boolean>) {
+  async project(current?:()=>Promise<boolean>,rebuild=false) {
     const diskRefs = await this.disk.refs();
+    // A cold controller has no parent objects. It can still commit to SQL/CAS.
+    // Never create a dangling local ref or download the whole repository on a sparse edit.
+    const present=new Set(diskRefs.values());
+    let written=false;
+    if(rebuild)for(const obj of (await this.reachable(this.heads)).values())await this.disk.write(obj);
     for (const [ref, id] of this.heads) {
       const before = this.prior.get(ref) ?? null;
       const observed = diskRefs.get(ref) ?? null;
-      if (observed === id) continue;
+      if (observed === id&&!rebuild) continue;
       const lagged=observed!==before && observed!==null;
       if(lagged && (!current || !await current()))continue;
-      const staged = this.stagedObjects.has(key("commit",id));
-      if (!lagged && staged && (!this.base || observed)) {
-        for (const [path, value] of this.stagedObjects) {
-          const kind = path.split("/")[0];
-          if (kind === "tree" || kind === "commit" || kind === "blob") await this.disk.write({ kind, body: Buffer.from(value) });
+      if(!rebuild&&!present.has(id)) {
+        const staged=this.stagedObjects.get(key("commit",id));
+        const dependencies=staged?this.parents(Buffer.from(staged)):[id];
+        for(const parent of dependencies)if(!present.has(parent)&&await this.disk.object(parent,"commit").catch(()=>undefined))present.add(parent);
+        if(dependencies.some(parent=>!present.has(parent)))continue;
+        if(staged&&!written) {
+          for (const [path, value] of this.stagedObjects) {
+            const kind = path.split("/")[0];
+            if (kind === "tree" || kind === "commit" || kind === "blob") await this.disk.write({ kind, body: Buffer.from(value) });
+          }
+          written=true;
         }
-      } else {
-        for (const obj of (await this.reachable(new Map([[ref,id]]))).values()) await this.disk.write(obj);
+        present.add(id);
       }
+      if(observed===id)continue;
       if(!current || await current())await this.disk.update(ref, id, observed);
     }
   }

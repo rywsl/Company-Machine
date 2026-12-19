@@ -170,6 +170,44 @@ test("Bun-only Machine Git preserves history, conflicting drafts and interoperab
   } finally { await rm(root,{recursive:true,force:true,maxRetries:5}); }
 });
 
+test("cold Machine mirrors and sparse diffs never fetch untouched large file bodies during a commit",{timeout:60_000},async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-cold-mirror-")),other=join(root,"cold");
+  const store=new SqliteStore(":memory:",":memory:");
+  const cas=new LocalBlobProvider(join(root,"cas"));
+  const reads:string[]=[];
+  const blob={get:(id:string)=>{reads.push(id);return cas.get(id);},head:(id:string)=>cas.head(id),
+    put:(bytes:Uint8Array,key?:string)=>cas.put(bytes,key)};
+  try {
+    const system=store.createBusinessSystem({name:"Cold mirror"});
+    const actor:MachineActor={id:"foreman",role:"foreman",businessSystemId:system.id};
+    const first=new MachineDevelopment({root,store,blob});
+    const second=new MachineDevelopment({root:other,store,blob});
+    const {machineId}=await first.execute("machine.dev.create",{name:"build"},actor) as MachineDevelopmentRecord;
+    const workspace={root,container:false};
+    await mkdir(join(root,"initial","large"),{recursive:true});
+    await writeFile(join(root,"initial","main.ts"),"start");
+    await writeFile(join(root,"initial","large","binary"),new Uint8Array(9*1024*1024).fill(7));
+    const initial=await first.execute("machine.dev.commit",{machineId,workspaceDir:"initial",expectedHead:null,message:"start"},
+      actor,workspace) as {commit:string;rootTreeDigest:string};
+    const untouched=(await resourceTreeIndex(blob,initial.rootTreeDigest)).get("large/binary")!.digest;
+    reads.length=0;
+    await second.execute("machine.dev.checkout",{machineId,workspaceDir:"patch",paths:["main.ts"]},actor,workspace);
+    await writeFile(join(root,"patch","main.ts"),"next");
+    const edit=await second.execute("machine.dev.commit",{machineId,workspaceDir:"patch",expectedHead:initial.commit,message:"edit"},
+      actor,workspace) as {commit:string;status:string};
+    expect(edit.status).toBe("committed");
+    const mirror=new MachineGit(other,machineId,blob,false);
+    expect(await mirror.head()).toBeNull();
+    const diff=await first.execute("machine.dev.diff",{machineId,from:initial.commit,to:edit.commit},actor) as {diff:string};
+    expect(diff.diff).toContain("+next");
+    expect(reads).not.toContain(untouched);
+    await second.migrateVersions(machineId,actor);
+    expect(reads).toContain(untouched);
+    expect(await mirror.head()).toBe(edit.commit);
+    expect(await mirror.changedPaths(initial.commit,edit.commit)).toEqual(["main.ts"]);
+  } finally {store.close();await rm(root,{force:true,recursive:true,maxRetries:3});}
+});
+
 test("Bun-only Machine Git persists sparse edits, explicit deletes and competing commits across control nodes", { timeout: 60_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(),"mao-sql-trees-"));
   const store = new SqliteStore(":memory:", ":memory:");

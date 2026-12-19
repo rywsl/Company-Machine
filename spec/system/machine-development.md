@@ -99,6 +99,7 @@ Git 网关导入普通文件时保留 `100644` 和 `100755`，导出修订及生
 8. 本机 Web Machine 在工厂目录外使用发布源码中的 Bun 或兼容 JavaScript 入口，分配独立回环端口。网关转发和 `healthPath` 检查使用每个实例独立的内部凭据，直接访问该端口或使用其他实例的凭据均被拒绝。发布摘要绑定源码和运行配置。关闭实例或控制面退出时回收服务进程。仅有容器镜像、依赖容器构建且缺少本机入口的服务返回 `MACHINE_LOCAL_ENTRY_REQUIRED`。
 9. Machine 开发使用内置实现。每次提交先写文件、目录和 Git 原始对象，随后在同一个 SQL 版本检查中写入 `versions.objectRoot`、`versions.refs` 和对应审批或草稿记录。SQL 提交后更新本机裸仓库投影。其他管理节点可从 SQL 与 CAS 读取所有历史。共享基线与草稿头分别保存，后续私有提交仍按完整逻辑差异核验归属。常规提交不创建 ZIP，试用时按树物化源码，发布时为现有运行时保留 ZIP。
 10. 迁移已有 Machine 前须备份每个裸仓库。在具备原目录的管理端使用 `migrateVersions`，导入分支、竞争草稿和可达对象。已迁移的记录不会重复导入。业务归档仍使用 Git bundle，恢复核对摘要、引用和对象关系。内置读取器支持自包含的 SHA-1 包，单包展开数据与增量累计上限为 512 MiB。备份完成前应按 `machineRevisionObjects` 枚举并核验所有引用。
+11. 其他控制面首次提交时，本机裸仓库可能没有父提交。此时只提交 SQL 与 CAS，暂缓更新缺少父对象的本地引用。维护时对已迁移记录调用 `migrateVersions` 会从权威历史显式重建镜像。文件差异比较跳过 Git 树编号相同的子树，路径清单不读取文件正文，正文差异只读取发生变化的文件。
 
 ## 6. 错误
 
@@ -119,6 +120,7 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/machine-development.test.ts#resource tree replacements require explicit leaf deletes and preserve executable mode across sparse edits`
 - 验收：`backend/tests/machine-development.test.ts#Machine Git keeps mode-only proposals and bidirectional file directory swaps in CAS and bundles`
 - 验收：`backend/tests/machine-development.test.ts#Bun-only Machine Git persists sparse edits, explicit deletes and competing commits across control nodes`
+- 验收：`backend/tests/machine-development.test.ts#cold Machine mirrors and sparse diffs never fetch untouched large file bodies during a commit`
 - 验收：`backend/tests/git-gateway.test.ts#Git repository grants are independently scoped, revocable and separate from remote vault bindings`
 - 验收：`backend/tests/execution-plane.test.ts#host checks use local approved targets and return only validated Git or browser evidence`
 - 验收：`backend/tests/git-gateway.test.ts#uncertain Git pushes survive login rotation and prevent competing sends until the target ref is confirmed`

@@ -203,6 +203,8 @@ export class LocalMachineGit {
     return false;
   }
 
+  protected parents(body:Buffer) {return commitData(body).parents;}
+
   async history(head:string,limit:number) {
     const queue = [head], seen = new Set<string>();
     const rows = [];
@@ -218,20 +220,40 @@ export class LocalMachineGit {
   }
 
   async changes(before:string|undefined,after:string) {
-    const prior=new Map<string,boolean>(),next=new Map<string,boolean>();
-    const a = before ? await this.files(before,undefined,prior) : new Map<string,Uint8Array>();
-    const b = await this.files(after,undefined,next);
-    const paths = [...new Set([...a.keys(),...b.keys()])].sort()
-      .filter(path=> prior.get(path)!==next.get(path) || !Buffer.from(a.get(path)!).equals(b.get(path)!));
-    const lines = (files:Map<string,Uint8Array>,path:string) => files.has(path) ? new TextDecoder().decode(files.get(path)).split("\n") : [];
-    return {paths, diff:()=>paths.map(path=>{
-      const left = lines(a,path), right = lines(b,path);
-      const changedMode=a.has(path)&&b.has(path)&&prior.get(path)!==next.get(path);
-      const mode=(flag?:boolean)=>flag?"100755":"100644";
-      return [...(changedMode?["old mode "+mode(prior.get(path)),"new mode "+mode(next.get(path))]:[]),
-        "--- "+(a.has(path)?"a/"+path:"/dev/null"), "+++ "+(b.has(path)?"b/"+path:"/dev/null"),
-        "@@ -1,"+left.length+" +1,"+right.length+" @@",...left.map(line=>"-"+line),...right.map(line=>"+"+line)].join("\n");
-    }).join("\n")};
+    const changed=new Map<string,{left?:TreeEntry;right?:TreeEntry}>();
+    const entries=async(id?:string)=>id?treeEntries(await this.object(id,"tree")):new Map<string,TreeEntry>();
+    const visit=async(a:string|undefined,b:string|undefined,prefix:string,depth:number)=>{
+      if(a===b)return;
+      if(depth>64)invalidGit();
+      const prior=await entries(a),next=await entries(b);
+      for(const name of new Set([...prior.keys(),...next.keys()])) {
+        const l=prior.get(name),r=next.get(name);
+        if(l?.id===r?.id&&l?.mode===r?.mode)continue;
+        const path=prefix+name;
+        const left=l?.kind==="blob"?l:undefined,right=r?.kind==="blob"?r:undefined;
+        if(left||right)changed.set(path,{left,right});
+        if(l?.kind==="tree"||r?.kind==="tree")await visit(l?.kind==="tree"?l.id:undefined,r?.kind==="tree"?r.id:undefined,path+"/",depth+1);
+      }
+    };
+    const tree=async(id:string)=>commitData(await this.object(id,"commit")).tree;
+    await visit(before?await tree(before):undefined,await tree(after),"",0);
+    const paths=[...changed.keys()].sort();
+    const lines=async(entry?:TreeEntry)=>entry?(await this.object(entry.id,"blob")).toString("utf8").split("\n"):[];
+    return {paths,diff:async()=>{
+      const patches:string[]=[];
+      for(const path of paths) {
+        const {left,right}=changed.get(path)!;
+        const patch=left&&right&&left.mode!==right.mode?["old mode "+left.mode,"new mode "+right.mode]:[];
+        if(left?.id!==right?.id) {
+          const a=await lines(left),b=await lines(right);
+          patch.push("--- "+(left?"a/"+path:"/dev/null"),"+++ "+(right?"b/"+path:"/dev/null"),"@@ -1,"+a.length+" +1,"+b.length+" @@");
+          for(const line of a)patch.push("-"+line);
+          for(const line of b)patch.push("+"+line);
+        } else patch.unshift("diff --git a/"+path+" b/"+path);
+        patches.push(patch.join("\n"));
+      }
+      return patches.join("\n");
+    }};
   }
 
   async reachable(refs:Map<string,string>, source?:GitObjects) {

@@ -101,8 +101,13 @@ export class MachineGit {
   async project(current?:()=>Promise<boolean>) {
     await this.versions?.project(current).catch(() => {
       // The SQL revision is committed. A stale local mirror must never cause a caller to replay the write.
-      console.warn("Machine Git projection is pending. The next operation can restore it from CAS.");
+      console.warn("Machine Git projection is pending. Rebuild it from CAS during maintenance.");
     });
+  }
+
+  async rebuildProjection(current:()=>Promise<boolean>) {
+    if(!this.versions)machineFailure("MACHINE_GIT_TREE","缺少 Machine 修订记录");
+    await this.versions.project(current,true);
   }
 
   async sourceTree(commit: string) {
@@ -314,7 +319,7 @@ export class MachineGit {
 
   async diff(from: unknown, to: unknown) {
     const [before, after] = await Promise.all([this.resolve(from), this.resolve(to)]);
-    if (this.local) return { from: before, to: after, diff: (await this.local.changes(before,after)).diff() };
+    if (this.local) return { from: before, to: after, diff: await (await this.local.changes(before,after)).diff() };
     const output = await this.call(["diff", "--no-ext-diff", "--no-textconv", before, after, "--"]);
     return { from: before, to: after, diff: output!.toString() };
   }

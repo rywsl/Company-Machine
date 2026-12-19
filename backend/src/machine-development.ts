@@ -165,9 +165,13 @@ export class MachineDevelopment {
     if (!row || !unit || unit.kind !== "machine") machineFailure("MACHINE_DEVELOPMENT_UNAVAILABLE", "Machine 不存在");
     await this.checkActor(actor, unit.businessSystemId, unit.projectId);
     const record = this.decode(row, unit);
-    if (record.state.versions) return record;
     const git = new MachineGit(this.options.root, machineId, this.options.blob, false);
     await git.openVersions(record.state);
+    if (record.state.versions) {
+      await this.guard();
+      await git.rebuildProjection(async()=>Number((await this.row(machineId))?.revision)===Number(row.revision));
+      return record;
+    }
     for (const release of [...record.state.releases, record.state.restored, ...record.state.privateRevisions ?? []]) {
       if (release) await git.resolve(release.commit);
     }
