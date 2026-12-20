@@ -21,3 +21,5 @@ Por padrão, instalações novas executam as tarefas localmente, sem contêinere
 Configure o Harness e o modelo do Foreman. O MAO reutiliza o Codex CLI ou o Claude Code já instalado e baixa o adaptador ACP quando necessário. Faça login na CLI com a mesma conta do sistema. O uso do modelo pode gerar cobranças.
 
 [Primeira execução](docs/pt-BR/getting-started.md) · [Guia da fábrica](docs/pt-BR/README.md) · [Operação e recuperação](docs/pt-BR/runtime.md)
+
+[AGPL-3.0-only](LICENSE) · [Licença e patentes](docs/legal/README.md) · [Publicações técnicas](docs/inventions/README.md) · [Como contribuir](docs/CONTRIBUTING.md)

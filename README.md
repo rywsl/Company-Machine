@@ -21,3 +21,5 @@ If MAO opens in Simplified Chinese, select **MAO → 设置 → 界面语言 →
 3. [Use the CLI](docs/en/cli.md) and [verify changes](docs/en/development.md).
 
 [All guides](docs/en/README.md) · [Architecture](docs/architecture.md) · [Deployment](deploy/README.md) · [Specifications](spec/README.md)
+
+[AGPL-3.0-only](LICENSE) · [Licensing and patents](docs/legal/README.md) · [Technical disclosures](docs/inventions/README.md) · [Contributing](docs/CONTRIBUTING.md)

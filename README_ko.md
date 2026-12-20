@@ -21,3 +21,5 @@ bun start
 Foreman의 Harness와 모델을 설정합니다. MAO는 이미 설치된 Codex CLI 또는 Claude Code를 사용하고 필요한 경우 ACP 어댑터를 다운로드합니다. MAO를 실행하는 것과 같은 OS 계정으로 해당 CLI에 로그인하세요. 모델 사용료가 발생할 수 있습니다.
 
 [첫 실행](docs/ko/getting-started.md) · [공장 안내서](docs/ko/README.md) · [운영과 복구](docs/ko/runtime.md)
+
+[AGPL-3.0-only](LICENSE) · [라이선스 및 특허](docs/legal/README.md) · [기술 공개 자료](docs/inventions/README.md) · [기여 방법](docs/CONTRIBUTING.md)

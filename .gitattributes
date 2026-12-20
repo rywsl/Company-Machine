@@ -10,3 +10,6 @@ tests/fakes/** text eol=lf
 tests/fixtures/** text eol=lf
 *.mp4 binary
 *.png binary
+LICENSE text eol=lf
+docs/inventions/*.sha256 text eol=lf
+docs/legal/third-party-notices.txt text eol=lf

@@ -21,3 +21,5 @@ bun start
 3. 查阅[命令行](docs/zh-CN/cli.md)并[验证改动](docs/zh-CN/development.md)。
 
 [全部指南](docs/zh-CN/README.md) · [架构](docs/architecture.md) · [部署](deploy/README.md) · [规格](spec/README.md)
+
+[AGPL-3.0-only](LICENSE) · [授权与专利](docs/legal/README.md) · [公开技术记录](docs/inventions/README.md) · [参与贡献](docs/CONTRIBUTING.md)

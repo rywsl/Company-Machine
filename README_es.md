@@ -21,3 +21,5 @@ Las instalaciones nuevas se ejecutan en local, sin contenedores. Usa solo proyec
 Configura el Harness y el modelo de Foreman. MAO reutiliza Codex CLI o Claude Code si ya están instalados y descarga el adaptador ACP si hace falta. Inicia sesión en la CLI con la misma cuenta del sistema. El uso del modelo puede generar costes.
 
 [Primera ejecución](docs/es/getting-started.md) · [Guía de la fábrica](docs/es/README.md) · [Operación y recuperación](docs/es/runtime.md)
+
+[AGPL-3.0-only](LICENSE) · [Licencia y patentes](docs/legal/README.md) · [Publicaciones técnicas](docs/inventions/README.md) · [Cómo contribuir](docs/CONTRIBUTING.md)

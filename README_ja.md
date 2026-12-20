@@ -21,3 +21,5 @@ bun start
 Foreman の Harness とモデルを設定します。インストール済みの Codex CLI または Claude Code を再利用し、不足している ACP アダプターを必要に応じて取得します。MAO と同じ OS ユーザーで各 CLI にログインしてください。モデルの利用には料金が発生する場合があります。
 
 [初回の実行](docs/ja/getting-started.md) · [工場ガイド](docs/ja/README.md) · [運用と復旧](docs/ja/runtime.md)
+
+[AGPL-3.0-only](LICENSE) · [ライセンスと特許](docs/legal/README.md) · [技術開示資料](docs/inventions/README.md) · [貢献方法](docs/CONTRIBUTING.md)
