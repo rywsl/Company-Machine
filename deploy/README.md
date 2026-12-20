@@ -4,7 +4,7 @@ The Bun control plane defaults to trusted local execution. For the container dep
 
 Managed Foreman images run JavaScript adapters with Bun and keep native CLI binaries. Each adapter has its own launcher under `/opt/mao-harness/bin`. A managed image must expose `/usr/local/bin/bun` and the selected command, with no `node` on its PATH. Rebuild custom images separately if you want the same runtime.
 
-The managed DeepSeek image prefetches the vendor runtime for `dsh-acp` 0.4.43 during the build. Its launchers set `DSH_ACP_CACHE_DIR` and `NODE_PATH` for the verified runtime. For custom images, make this cache readable by the unprivileged Operator and keep UnitRun sessions on their separate mount. Cold expansion can exhaust the Operator's 256 MiB `/tmp`.
+The managed DeepSeek image prefetches the vendor runtime for the [pinned `dsh-acp` adapter](harness/deepseek-harness/package.json) during the build. Its launchers set `DSH_ACP_CACHE_DIR` and `NODE_PATH` for the verified runtime. For custom images, make this cache readable by the unprivileged Operator and keep UnitRun sessions on their separate mount. Cold expansion can exhaust the Operator's 256 MiB `/tmp`.
 
 The PTC adapter runs the bundled `@deepseek-ai/dsh-ptc-runtime-node` provider on Bun. Keep the three DeepSeek preload and helper files together. The adapter checks the expected launch code in memory and preserves the provider's sandbox policy and private control pipe. Rebuild existing images to pick up these files. A requested sandbox must be available inside the image. Configure a container memory limit for a hard ceiling because the Bun worker samples resident memory growth.
 
@@ -14,7 +14,7 @@ After a provider upgrade, set `NODE_PATH` to the absolute `node_modules` directo
 bun --no-env-file --no-install --config=/dev/null --preload ./deploy/harness/deepseek-bun.mjs tools/verify-deepseek-ptc.ts "$NODE_PATH" --read-only
 ```
 
-Build the production image with Bun 1.4.5 and the repository's `bun.lock` frontend lockfile.
+Build the production image with Bun 1.5.0 and the repository's `bun.lock` frontend lockfile.
 
 Set `MAO_TRUSTED_FOREMAN_IMAGE` to the platform-owned digest-pinned Foreman image in the control-plane environment. The Harness form consumes this value as the default trusted image and only accepts a user override with the same digest format.
 
@@ -22,7 +22,7 @@ Set `MAO_TRUSTED_FOREMAN_IMAGE` to the platform-owned digest-pinned Foreman imag
 podman build -f deploy/mao-control-plane.Containerfile -t localhost/mao-control-plane:latest .
 ```
 
-For the user service, install Bun 1.4.5 and check out the repository under `~/mao`. The service runs the host checkout and uses its Web build. By default SQLite, CAS and the encrypted vault live under `~/.local/share/mao`. The same unit supports rootless Podman and headless Kiri.
+For the user service, install Bun 1.5.0 and check out the repository under `~/mao`. The service runs the host checkout and uses its Web build. By default SQLite, CAS and the encrypted vault live under `~/.local/share/mao`. The same unit supports rootless Podman and headless Kiri.
 
 ```bash
 cd ~/mao

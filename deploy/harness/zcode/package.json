@@ -2,6 +2,6 @@
   "name": "mao-runtime-zcode",
   "private": true,
   "dependencies": {
-    "zcode-acp-server": "0.98.0"
+    "zcode-acp-server": "0.118.3"
   }
 }

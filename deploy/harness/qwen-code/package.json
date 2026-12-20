@@ -2,6 +2,6 @@
   "name": "mao-runtime-qwen-code",
   "private": true,
   "dependencies": {
-    "@qwen-code/qwen-code": "0.29.1"
+    "@qwen-code/qwen-code": "0.30.8"
   }
 }

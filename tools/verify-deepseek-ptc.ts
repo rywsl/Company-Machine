@@ -42,9 +42,10 @@ async function verify(executionMode: string, readOnly = false) {
       }
     }
     new ObservedSubprocess(ctx);
+    const maxOutputBytes = 4096;
     const runtime = new NodePtcRuntime(ctx, {
       executionMode, scriptPersistence: executionMode === "vm-script",
-      timeoutMs: 15000, maxTimeoutMs: 30000, maxOutputBytes: 4096, maxMessageBytes: 65536,
+      timeoutMs: 15000, maxTimeoutMs: 30000, maxOutputBytes, maxMessageBytes: 65536,
       maxOldGenerationSizeMb: 128, maxPendingCalls: 8, stopGraceMs: 150, graceMs: 500,
     });
     const owner = {};
@@ -99,7 +100,13 @@ async function verify(executionMode: string, readOnly = false) {
     assert.deepEqual(initial.value.slice(0, 4), [42, 42, Bun.version, 0]);
     assert.notEqual(initial.value[4], process.pid);
     assert.deepEqual(initial.value.slice(5), [null, null]);
-    assert.equal(initial.logs.join("").trim(), "sum 42");
+    assert.equal(initial.outputTruncated, undefined);
+    assert(Array.isArray(initial.output));
+    assert.equal(initial.output.map((entry: { type: string; text: string }) => {
+      assert.equal(entry.type, "text");
+      assert.equal(typeof entry.text, "string");
+      return entry.text;
+    }).join("").trim(), "sum 42");
     assert.equal(sums, 1);
     assert.equal(launches.length, 1);
     assert.equal(realpathSync(launches[0][0]), realpathSync(process.execPath));
@@ -118,7 +125,12 @@ async function verify(executionMode: string, readOnly = false) {
     await runtime.release(owner);
     assert.equal((await run(inspect)).value, null);
     assert.equal((await run('throw new Error("fixture failure")')).error?.kind, "exception");
-    assert.equal((await run('console.log("x".repeat(8192))')).error?.kind, "output-limit");
+    const truncated = await run('console.log("x".repeat(8192))');
+    assert.equal(truncated.error, undefined, truncated.error?.message);
+    assert.equal(truncated.outputTruncated, true);
+    // The provider counts the JSON array brackets and string quotes against the budget.
+    assert.deepEqual(truncated.output, [{ type: "text", text: "x".repeat(maxOutputBytes - 4) }]);
+    assert.equal((await run(`${prefix}"x".repeat(8192)`)).error?.kind, "output-limit");
     const aborted = await run("await calc.cancel({}); await new Promise(() => {})", { signal: cancel.signal });
     assert(cancel.signal.aborted);
     assert.equal(aborted.error?.kind, "abort", aborted.error?.message);

@@ -2,6 +2,6 @@
   "name": "mao-runtime-deepseek-harness",
   "private": true,
   "dependencies": {
-    "@openma/deepseek-harness-acp": "0.4.43"
+    "@openma/deepseek-harness-acp": "0.4.44"
   }
 }

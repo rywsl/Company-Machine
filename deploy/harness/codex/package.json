@@ -2,7 +2,7 @@
   "name": "mao-runtime-codex",
   "private": true,
   "dependencies": {
-    "@agentclientprotocol/codex-acp": "2.12.1",
-    "@openai/codex": "0.172.0"
+    "@agentclientprotocol/codex-acp": "2.16.1",
+    "@openai/codex": "0.179.0"
   }
 }

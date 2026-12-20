@@ -1,11 +1,11 @@
 {
-  "lockfileVersion": 1,
+  "lockfileVersion": 2,
   "configVersion": 1,
   "workspaces": {
     "": {
       "name": "mao-runtime-deepseek-harness",
       "dependencies": {
-        "@openma/deepseek-harness-acp": "0.4.43",
+        "@openma/deepseek-harness-acp": "0.4.44",
       },
     },
   },
@@ -14,7 +14,7 @@
 
     "@isaacs/fs-minipass": ["@isaacs/fs-minipass@4.0.1", "", { "dependencies": { "minipass": "^7.0.4" } }, "sha512-wgm9Ehl2jpeqP3zw/7mo3kRHFp5MEDhqAdwy1fTGkHAwnkGOVsgpvQhL8B5n1qlb01jV3n/bI0ZfZp5lWA1k4w=="],
 
-    "@openma/deepseek-harness-acp": ["@openma/deepseek-harness-acp@0.4.43", "", { "dependencies": { "@agentclientprotocol/sdk": "2.0.2", "semver": "^7.8.5", "tar": "7.5.22", "yaml": "^2.9.1", "zod": "4.4.3" }, "bin": { "dsh-acp": "dist/bin.js" } }, "sha512-2uvEns+kdhNgsnFtYBaZfNYAew5ZKvIuKCwjDzgyQ/8kvXMrjNRfKQDY10g/t336SVVrg6x6dPzVckmK2LRdSg=="],
+    "@openma/deepseek-harness-acp": ["@openma/deepseek-harness-acp@0.4.44", "", { "dependencies": { "@agentclientprotocol/sdk": "2.0.2", "semver": "^7.8.5", "tar": "7.5.22", "yaml": "^2.9.1", "zod": "4.4.3" }, "bin": { "dsh-acp": "dist/bin.js" } }, "sha512-jN+4ayntlskxxIpFastDZlaWl1g6RBaGrgok9g5BqEsN3/TgOG3jipAlusaXSne7YIQFfpmEbQs333zPiXHWwg=="],
 
     "chownr": ["chownr@3.0.0", "", {}, "sha512-+IxzY9BZOQd/XuYPRmrvEVjF/nqj5kgT4kEq7VofrDoM1MxoRjEWkrCC3EtLi59TVawxTAn+orJwFQcrqEN1+g=="],
 

@@ -6,7 +6,7 @@ import antigravity from "./antigravity-cli/binaries.json";
 
 type Archive = { url: string; digest: string; algorithm: "sha256" | "sha512" };
 
-// dsh-acp 0.4.43 resolves a separately verified standalone runtime. Bun
+// dsh-acp resolves a separately verified standalone runtime. Bun
 // reads NODE_PATH before the adapter has had a chance to unpack that tree.
 export function deepSeekRuntimeModules(entry: string, cache: string): string | undefined {
   const manifest = join(dirname(entry), "..", "vendor", "runtime.json");
@@ -118,9 +118,9 @@ export async function installNativeRelease(runtime: string, root: string) {
     const arm = process.arch === "arm64";
     const arch = arm ? "arm64" : "x64";
     const bytes = await download({
-      url: "https://cdn-zcode.z.ai/zcode/electron/releases/4.0.0/linux-" + arch + "/ZCode-4.0.0-linux-" + arch + ".pkg.tar.zst",
+      url: "https://cdn-zcode.z.ai/zcode/electron/releases/4.2.1/linux-" + arch + "/ZCode-4.2.1-linux-" + arch + ".pkg.tar.zst",
       algorithm: "sha512",
-      digest: arm ? "ErmV/pyqGySJxBKOjA5gGTe8KikNdxKS5WzlfvF0kjpQjnw1BQ879DU8dxGdwZxLksLVAKSmRllIhhJ0mnjpeQ==" : "2H0nBbCTHQU3w0UBRNslUmG7IAW3KXUN+ByV8FVqbyhx02W8XoA/QBGOQwUuc5bH1LJxRLJayLdxVs2YujDBWA==",
+      digest: arm ? "51V6ZV0VhkV9F54r8mPQlGQh4090oqYK53nwaKfFrof1uJdT5xKtnlSiT9k0dTvIVMzmz481bBJpdYyscGvmXw==" : "9UdhooWtGOmOJfzpkaP9KK4rADcTJa1r/VhxRQS+gFqDhZAMwB2h5/IV1b0HXYhlua7GGlbpKuT/ci3Z0M3N7Q==",
     });
     const installed = await installArchiveFiles(bytes, root, (name) => {
       const suffix = name.match(/(?:^|\/)resources\/(glm\/.+|config\/provider\/.+)$/)?.[1] ?? name.match(/(?:^|\/)usr\/lib\/zcode\/(glm\/.+|config\/provider\/.+)$/)?.[1];

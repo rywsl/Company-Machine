@@ -2,6 +2,6 @@
   "name": "mao-runtime-kimi-code",
   "private": true,
   "dependencies": {
-    "@moonshot-ai/kimi-code": "2.8.1"
+    "@moonshot-ai/kimi-code": "2.10.1"
   }
 }

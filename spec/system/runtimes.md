@@ -102,6 +102,8 @@ ZCode 的便携脚本与应用服务使用 Bun，按普通文件运行。DeepSee
 
 DeepSeek 的可选 PTC 工具使用独立 Bun 进程。受管入口在内存中适配锁定版官方运行包的启动参数，保留原包、工具绑定校验、文件沙箱和进程管理。通过私有文件描述符 7 收发协议 2 消息，标准输出和错误分别计入输出预算。类型转换禁用 Bun 宏，保留异步函数体和脚本末表达式。脚本和异步函数体开头的 `"use strict"` 指令在类型擦除后仍须生效。默认 `per-call` 每次新建进程，`persistent-in-memory` 按所有者保留 REPL 状态，`vm-script` 仅在开启 `scriptPersistence` 时保留状态。宿主在每次调用时重新检查可用工具。官方提供方负责撤销、超时、取消、输出和消息上限以及状态释放。
 
+升级 DeepSeek 后，按 `deploy/README.md` 运行 `tools/verify-deepseek-ptc.ts` 离线核验三种执行模式。日志和返回值共用输出预算。日志超限时，运行包在 `output` 中保留可容纳的前缀并标记 `outputTruncated`。返回值本身超限时，调用以 `output-limit` 失败。
+
 子进程禁用自动安装、项目配置和环境文件。启动时只保留官方允许的系统路径和临时目录等信息，执行程序前清空 `process.env`。Bun 按 `maxOldGenerationSizeMb` 指定的 MiB 数监测进程相对启动基线的常驻内存增长，每 20 毫秒检查一次，超限终止子进程。此预算与 V8 老生代堆上限口径不同，采样间可能短暂超限。要求硬上限时还需在容器或操作系统配置资源限制。
 
 本机模型选择为 `default` 时继续使用会话当前模型。显式模型仍须确认。未指定外部端点时，本机 Codex 和 Claude Code 可沿用各自的配置目录。授权登录由对应 Harness 处理。Windows 的 Claude npm 包优先使用原生程序，旧版 JS 包复用自己的 `cli.js`。Codex 和 Claude Code 原生程序的绝对路径达到 260 个字符时，使用 Windows 扩展路径启动。已发现可执行文件、已安装协议桥、已完成 ACP 初始化和真实模型验证成功分别是不同状态。
