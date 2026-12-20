@@ -12,6 +12,9 @@ const compiler = new Bun.Transpiler({
 
 const prefix = "async function __dsh_program__() {\n";
 const suffix = "\n}";
+// Older transpilers drop strict directives unless preceded by an empty statement.
+// Newer ones preserve directives but print strings after that statement as templates.
+const directiveGuard = compiler.transformSync('"use strict";').trim() ? "" : ";";
 
 // Bun lowers some TS constructs that the provider's strip-only API rejects.
 // Mark candidates with a token invalid in code and let Bun distinguish real
@@ -29,8 +32,7 @@ const transforms = new RegExp([
 
 export function stripTypeScriptTypes(source) {
   const wrapped = source.startsWith(prefix) && source.endsWith(suffix);
-  // An empty statement keeps directives like "use strict" in the output.
-  const input = wrapped ? prefix + ";" + source.slice(prefix.length) : ";" + source;
+  const input = wrapped ? prefix + directiveGuard + source.slice(prefix.length) : directiveGuard + source;
   const output = compiler.transformSync(input).trimEnd();
   const marked = input.replace(transforms, "$1\x00");
   if (marked !== input) {

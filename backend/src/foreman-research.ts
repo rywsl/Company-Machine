@@ -729,10 +729,12 @@ async function recoverResearchFetch(
   const failures: Record<string, string> = {};
   const retryInput = { ...input };
   const retryOptions = { ...requestOptions, timeoutMs };
+  // Start both eligible probes in one turn. With separate timers a fast retry
+  // can finish before the browser probe has even started.
+  await waitForRetry(delayMs);
   const direct: RecoveryCandidate | undefined = directRetryEligible(firstError)
     ? (async () => {
         attempted.push("direct-retry");
-        await waitForRetry(delayMs);
         try {
           const document = await fetchResearchUrl(retryInput, retryOptions);
           return { evidence: summarizeResearch(document), text: new TextDecoder().decode(document.bytes).slice(0, 20_000), strategy: "direct-retry" as const };
@@ -745,7 +747,6 @@ async function recoverResearchFetch(
   const browser: RecoveryCandidate | undefined = browserGateway
     ? (async () => {
         attempted.push("browser");
-        await waitForRetry(delayMs);
         try {
           const maxBytes = typeof requestOptions.maxBytes === "number" && Number.isSafeInteger(requestOptions.maxBytes) && requestOptions.maxBytes > 0
             ? requestOptions.maxBytes : DEFAULT_MAX_BYTES;

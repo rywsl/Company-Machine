@@ -11,6 +11,8 @@ test("DeepSeek PTC keeps per-call wrapper offsets, await, return and multiline s
     return output.slice(35, output.length - 2);
   }
   expect(body("interface Empty {}")).toBe("");
+  const strict = body("'use strict'; const read = function (): unknown { return this; }; return read();");
+  expect(await runInNewContext(`(async () => {${strict}})()`)).toBeUndefined();
   const js = body('const value: number = await Promise.resolve(42); return `result:\n  ${value}`');
   expect(await runInNewContext(`(async () => {${js}})()`)).toBe("result:\n  42");
 });
@@ -27,6 +29,8 @@ test("DeepSeek PTC preserves script declarations, last expressions and runtime e
   expect(runInNewContext(strip("6 * 7"))).toBe(42);
   expect(runInNewContext(strip("process.env.NODE_ENV"), { process: { env: {} } })).toBeUndefined();
   expect(runInNewContext(strip('"use strict"; (function () { return this; })()'))).toBeUndefined();
+  expect(runInNewContext(strip('/* header */ "custom"; "use strict"; (function (): unknown { return this; })()'))).toBeUndefined();
+  expect(runInNewContext(strip('(function (): boolean { return this === globalThis; })()'))).toBe(true);
   expect(strip('const mod: unknown = await import("./fixture.mjs"); mod')).toContain("await import(");
 });
 

@@ -56,6 +56,7 @@
 - 实现：`backend/src/prompt-composition.ts#foremanContract`
 - 实现：`backend/src/prompt-composition.ts#composeForemanTask`
 - 实现：`backend/src/foreman-mailbox.ts#researchNextAction`
+- 实现：`backend/src/foreman-research.ts#recoverResearchFetch`
 - 实现：`backend/src/prompt-catalog.ts#foremanConstitutionPrompt`
 - 实现：`backend/src/prompt-catalog.ts#promptText`
 - 实现：`backend/src/foreman-mailbox.ts#foremanMailboxRunSystems`
@@ -85,6 +86,8 @@
 请求为 `{id,op,args}`。按相同 `id` 读取 `responses/<id>.json`。后续操作沿用返回的 `projectId`、`sourceId` 和 `digest`。经验按当前轮次范围保存 `key`、`appliesWhen` 和 `guidance`。
 
 ## 5. 行为
+
+厂长的 `research.fetch` 在 GET 请求发生传输错误或超时时，等待一次重试间隔，再在同一轮启动直连重试和可用的浏览器探测。先成功的结果返回，较晚打开的探测页仍会关闭。HTTP 错误只尝试浏览器探测。非 GET 请求不自动重放。
 
 厂长可以主动联系管理员授权的[外部 Agent](a2a.md)。入站委托使用独立会话，当前连接只能评价本对端，在本轮核验通过后按管理员指定的业务系统启动一次运行。其他内部操作须由管理员在本地另行确认。
 
@@ -146,6 +149,9 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 超出范围、审批未完成或领取失效时不得据此写入。邮箱拒绝和工具执行失败应分别诊断。未收到接收方回执时不能声称已通知或交付。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/foreman-research.test.ts#Foreman recovery selects a successful direct retry while probing the browser in parallel`
+- 验收：`backend/tests/foreman-research.test.ts#Foreman recovery retains both strategy failures after the probe window`
 
 - 验收：`backend/tests/a2a-mailboxes.test.ts#binds Foreman A2A calls to the claimed conversation and fences restricted turns`
 - 验收：`backend/tests/a2a-mailboxes.test.ts#requires a current positive peer review before one scoped external run and checks revocation before replay`
