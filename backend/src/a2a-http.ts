@@ -70,7 +70,8 @@ export async function a2aPublic(request:Request, registry:A2ARegistry) {
       const card = await registry.publicCard();
       return card ? json(card) : new Response(null,{status:404});
     }
-    if (url.pathname !== foremanPath || url.search) return new Response(null,{status:404});
+    if (url.pathname !== foremanPath || [...url.searchParams.keys()].some(key => key !== "A2A-Version"))
+      return new Response(null,{status:404});
     if (request.method !== "POST") return new Response(null,{status:405});
     const token = /^Bearer (\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
     if (!token) return unauthorized();
@@ -80,8 +81,9 @@ export async function a2aPublic(request:Request, registry:A2ARegistry) {
       || (!Number.isSafeInteger(rpc.id) && !validId(rpc.id)) || !only(rpc,["jsonrpc","id","method","params"]))
       return fail(null,-32600,"Invalid request");
     id = rpc.id;
-    const version = request.headers.get("A2A-Version");
-    if (version && version !== "1.0") return fail(id,-32009,"Version not supported");
+    // An unspecified version means 0.3. This interface only implements the 1.0 wire format.
+    const versions = [request.headers.get("A2A-Version"), ...url.searchParams.getAll("A2A-Version")].filter(v => v !== null);
+    if (!versions.length || versions.some(v => !/^1\.0(?:\.\d+)?$/.test(v!))) return fail(id,-32009,"Version not supported");
     if (!["SendMessage","GetTask"].includes(rpc.method)) return fail(id,-32601,"Method not found");
     const params = rpc.params;
     const invalid = () => fail(id,-32602,"Invalid parameters");
@@ -114,11 +116,14 @@ export async function a2aPublic(request:Request, registry:A2ARegistry) {
     const taskId = await registry.send(identity, {messageId:message.messageId, text,
       contextId:message.contextId as string|undefined, taskId:message.taskId as string|undefined}, object(metadata) && metadata.agentCard);
     let task = await registry.get(identity,taskId);
-    const deadline = AbortSignal.timeout(30_000);
-    while (!(object(configuration) && configuration.returnImmediately) && !request.signal.aborted && !deadline.aborted
-      && ["TASK_STATE_SUBMITTED","TASK_STATE_WORKING"].includes(task.status.state)) {
-      await new Promise(resolve => setTimeout(resolve,300));
-      task = await registry.get(identity,taskId);
+    if (!(object(configuration) && configuration.returnImmediately)) {
+      const deadline = AbortSignal.timeout(30_000);
+      while (["TASK_STATE_SUBMITTED","TASK_STATE_WORKING"].includes(task.status.state)) {
+        if (request.signal.aborted || deadline.aborted)
+          return json({jsonrpc:"2.0",id,error:{code:-32000,message:"Wait timed out. Use GetTask to continue.",data:{taskId}}});
+        await new Promise(resolve => setTimeout(resolve,300));
+        task = await registry.get(identity,taskId);
+      }
     }
     return json({jsonrpc:"2.0",id,result:{task}});
   } catch (error) {

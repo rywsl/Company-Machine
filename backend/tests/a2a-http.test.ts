@@ -31,9 +31,9 @@ const send = (overrides: object = {}) => ({ jsonrpc: "2.0", id: "rpc", method: "
 const get = (id: string) => ({ jsonrpc: "2.0", id: "rpc", method: "GetTask", params: { id } });
 
 function client(fetch: (request: Request) => Response | Promise<Response>) {
-  const request = (path: string, token?: string, body?: object) => fetch(new Request("https://factory.example" + path, {
+  const request = (path: string, token?: string, body?: object, version: string | null = "1.0") => fetch(new Request("https://factory.example" + path, {
     method: body ? "POST" : "GET",
-    headers: { "Content-Type": "application/json", "A2A-Version": "1.0",
+    headers: { "Content-Type": "application/json", ...(version !== null && { "A2A-Version": version }),
       ...(token && { authorization: "Bearer " + token }),
       ...(["admin", "worker", "viewer", "foreman"].includes(token ?? "") && { "x-mao-csrf": "test-csrf" }) },
     body: body && JSON.stringify(body),
@@ -148,6 +148,11 @@ test("both servers restrict A2A administration and publish only the Foreman with
     expect((await request(target, add.sendToken, send(intro))).status).toBe(401);
     expect((await request("/api/v1/a2a/operator", known, send())).status).not.toBe(200);
     expect((await request(target + "?operatorId=operator", known, send())).status).toBe(404);
+    for (const version of [null, "", "0.3", "2.0"]) {
+      expect(await (await request(target, known, send(), version)).json()).toMatchObject({error:{code:-32009}});
+    }
+    expect(await (await request(target + "?A2A-Version=1.0", known, get("unknown"), null)).json()).toMatchObject({error:{code:-32001}});
+    expect(await (await request(target + "?A2A-Version=0.3", known, send())).json()).toMatchObject({error:{code:-32009}});
     for (const override of [{ target: "operator" }, { message: { ...message, role: "ROLE_AGENT" } },
       { message: { ...message, metadata: { operatorId: "operator" } } }, { metadata: { target: "operator" } }]) {
       expect((await rpc(known, send(override))).error.code).toBe(-32602);
@@ -193,6 +198,7 @@ test("both servers hold A2A introductions for approval and deliver each Foreman 
     expect(calls[0]).not.toContain(guest);
     expect(receipts[0]).toMatchObject({ review: { ok: true }, outside: { ok: false, error: { code: "A2A_FOREMAN_SCOPE" } } });
     expect((await rpc(guest, send(intro))).result.task).toEqual(completed);
+    expect((await rpc(guest, send({configuration: {returnImmediately:false}}))).result.task).toEqual(completed);
     expect((await rpc(known, get(first.id))).error.code).toBe(-32001);
     expect(await queued()).toBe(1);
     const follow = { ...message, messageId: "m-2", contextId: completed.contextId, parts: [{ text: "Next request" }] };
