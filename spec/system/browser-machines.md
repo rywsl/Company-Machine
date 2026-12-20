@@ -32,6 +32,8 @@
 - 实现：`backend/src/operator-print.ts#operatorPrintChrome`
 - 实现：`backend/src/browser-machine.ts#BrowserMachineRuntime`
 - 实现：`backend/src/ui-experience.ts#UiExperienceStore`
+- 实现：`backend/src/ui-experience.ts#DesktopExperienceStore`
+- 实现：`backend/src/ui-experience.ts#DesktopExperienceScope`
 - 实现：`backend/src/ui-experience.ts#uiExperienceSchema`
 - 实现：`backend/src/ui-experience.ts#observeUiExperience`
 - 实现：`backend/src/ui-experience.ts#matchVerifiedStructure`
@@ -168,6 +170,14 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 2. 在同一工作区内，写入依据包含已批准的图标描述。提取原型时只传入裁切后的连续 RGB 数据和尺寸。匹配时只传入原型和本次同一上下文内的数字含义编号。图标变化、原型缺乏信息或上下文不符时不发布视觉结论。带原型的条目不会在图形匹配失败后退到原选择器。结构读取复查图标、授权、文档及经验修订。候选修改不能覆盖已核验条目。
 3. 相同控件有多个不同工具解释时，保留独立的情境标注，暂不附加矛盾的工具解释。适配器只识别图标，不从文字自动推导业务事实。测试用环境变量仅供隔离验收，不能用来为服务加载动态库。
 
+### 5.7 桌面宿主的经验分区
+
+宿主可以直接构造 `DesktopExperienceStore(db, scope, check, now)`。这项接口只负责存取经验，不开放桌面会话、输入或服务路由。宿主从已有授权确定 `businessSystemId`、`projectId`、`unitId` 和 `surfaceId`。最后一项是跨会话稳定的应用或工作区标识，长度为 1 至 128 个 ASCII 字符，以字母或数字开头，后续还允许点、下划线和连字符。宿主应在切换应用时重新绑定，不能由 Agent 指定分区或用网络地址代替应用标识。
+
+1. 同步和异步仓储共用 `ui_experience`。桌面分区的摘要输入为 `[businessSystemId, projectId, unitId, "desktop", surfaceId]`，网页继续使用原来的四项输入，末项为 `origin`。两者均要求系统处于活动状态、项目归属匹配且调用工位为就绪的 Operator。宿主注入的 `check()` 在授权无效时必须抛错。读写前后均检查权限，写入前在取证和复核后再次检查。永久清理业务系统时同时清除两种分区。
+2. `save(value, evidence, approve?)` 使用 5.5 的标注、条件修订和撤销格式。宿主从当前授权区域提取证据，`evidence()` 必须同时提供 160 字节的 `Uint8Array` 原型 `prototype` 和由 64 个小写十六进制字符组成的上下文摘要 `iconGroup`。桌面不接受网页结构锚点 `anchor`。工具和情境都需要视觉证据，纯文字情境不适用。撤销时跳过取证并清空载荷，保留修订号。
+3. 新建默认保存为候选，只有宿主的 `approve(scope, entry)` 明确返回 `true` 才可成为已验证记录。候选不能覆盖已验证记录，撤销后不能复活。`candidates()` 仅向宿主返回该分区最近更新的 256 条已验证记录。宿主负责核对当前上下文、图标匹配结果和修订，仅向调用者提供命中的语义说明，不传递原型或赋予操作权限。
+
 ## 6. 错误
 
 `BROWSER_MACHINE_CALL_CONFLICT` 表示复用调用标识时输入或定义不符。`BROWSER_MACHINE_BUSY` 表示并发调用或检查点变化。`BROWSER_MACHINE_RECEIPT_REQUIRED` 表示前一动作仍需核验。授权失效报 `BROWSER_MACHINE_ACCESS_ENDED`。普通页面动作遇到验证可返回 `BROWSER_HUMAN_VERIFICATION_REQUIRED`。
@@ -176,6 +186,8 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/desktop-experience.test.ts#sync desktop experience persists approved evidence and isolates surfaces through revocation and purge`
+- 验收：`backend/tests/desktop-experience.test.ts#async desktop experience persists approved evidence and isolates surfaces through revocation and purge`
 - 验收：`backend/tests/ui-experience.test.ts#Operator session and paused Machine share authorized observations but not write authority from tool arguments`
 - 验收：`backend/tests/ui-experience.test.ts#read checks revision again after model inference and rejects a different document`
 - 验收：`backend/tests/ui-experience.test.ts#missing geometry never triggers extraction and lost authorization prevents publication`

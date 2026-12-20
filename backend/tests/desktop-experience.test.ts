@@ -1,0 +1,194 @@
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openAsyncBusinessStore } from "../src/async-db";
+import { purgeAsyncBusinessRows, purgeBusinessRows } from "../src/business-purge";
+import { SqliteStore } from "../src/db";
+import { closeAsyncStorage, createAsyncStorageProviders } from "../src/storage-factory";
+import { DesktopExperienceStore, UiExperienceStore } from "../src/ui-experience";
+
+const note = {
+  id: "panel",
+  revision: 0,
+  kind: "tool",
+  semanticKey: "show_panel",
+  label: "属性",
+  context: "编辑工具栏",
+  meaning: "打开属性面板",
+  verify: "检查面板标题",
+};
+const icon = { prototype: new Uint8Array(160).fill(37), iconGroup: "a".repeat(64) };
+const evidence = async () => icon;
+const approve = async () => true;
+const now = () => new Date().toISOString();
+type Store = SqliteStore | Awaited<ReturnType<typeof openAsyncBusinessStore>>;
+
+async function exercise(mode: "sync" | "async") {
+  const root = mkdtempSync(join(tmpdir(), "mao-desktop-experience-"));
+  const path = join(root, "state.db");
+  async function open<T>(work: (store: Store) => Promise<T>) {
+    const storage =
+      mode === "async"
+        ? createAsyncStorageProviders({
+            root,
+            env: { FACTORY_ROOT: root, MAO_STORAGE_MODE: "local", BUSINESS_DB_PATH: path },
+          })
+        : undefined;
+    const store = storage ? await openAsyncBusinessStore(storage) : new SqliteStore(path, path);
+    try {
+      return await work(store);
+    } finally {
+      await store.close();
+      if (storage) await closeAsyncStorage(storage);
+    }
+  }
+  let granted = true;
+  const check = async () => {
+    if (!granted) throw new Error("surface access ended");
+  };
+  const surfaceId = "com.example.design";
+  const origin = "https://com.example.design";
+  try {
+    const owner = await open(async (store) => {
+      const system = await store.createBusinessSystem({ name: "Design" });
+      const project =
+        store instanceof SqliteStore
+          ? store.createIntake({ name: "Draft", business_system_id: system.id, skip_default_units: true })
+          : await store.createProject({ name: "Draft", businessSystemId: system.id });
+      const base = { businessSystemId: system.id, projectId: project.id };
+      const unit = await store.createBusinessUnit({
+        ...base,
+        id: "designer",
+        kind: "operator",
+        name: "Sketch",
+        status: "ready",
+        metadata: {},
+      });
+      const owner = { ...base, unitId: unit.id };
+      const scope = { ...owner, surfaceId };
+      const desktop = new DesktopExperienceStore(store.db, scope, check, now);
+      const browser = new UiExperienceStore(store.db, { ...owner, origin }, check, now);
+      for (const invalid of ["", " ", origin, "app/device", "x".repeat(129)])
+        expect(() => new DesktopExperienceStore(store.db, { ...owner, surfaceId: invalid }, check, now)).toThrow();
+      const mixed = { ...scope, origin };
+      expect(() => new DesktopExperienceStore(store.db, mixed, check, now)).toThrow();
+      for (const invalid of [
+        {},
+        { prototype: icon.prototype },
+        { iconGroup: icon.iconGroup },
+        { ...icon, anchor: "b".repeat(64) },
+        { ...icon, prototype: new Uint8Array(159) },
+        { ...icon, iconGroup: "" },
+        { ...icon, iconGroup: "not-a-digest" },
+      ])
+        await expect(desktop.save(note, async () => invalid, approve)).rejects.toThrow();
+      await expect(desktop.save({ ...note, status: "verified" }, evidence)).rejects.toThrow();
+      await expect(desktop.save({ ...note, prototype: icon.prototype }, evidence)).rejects.toThrow();
+      await expect(
+        desktop.save(note, evidence, async () => {
+          granted = false;
+          return true;
+        }),
+      ).rejects.toThrow("surface access ended");
+      await expect(desktop.candidates()).rejects.toThrow("surface access ended");
+      expect(await store.db.query("SELECT * FROM ui_experience").all()).toEqual([]);
+      granted = true;
+      expect(await desktop.save(note, evidence)).toEqual({ id: note.id, revision: 1, status: "candidate" });
+      expect(await desktop.candidates()).toEqual([]);
+      const review = { ...note, revision: 1 };
+      expect(
+        await desktop.save(review, evidence, async (binding, entry) => {
+          expect(binding).toEqual(scope);
+          expect(Object.isFrozen(binding)).toBe(true);
+          expect(entry).toEqual(review);
+          return true;
+        }),
+      ).toEqual({ id: note.id, revision: 2, status: "verified" });
+      await expect(desktop.save({ ...note, revision: 2 }, evidence)).rejects.toHaveProperty(
+        "code",
+        "UI_EXPERIENCE_CONFLICT",
+      );
+      expect(await browser.candidates()).toEqual([]);
+      await browser.save({ ...note, label: "网页属性" }, async () => ({ anchor: "b".repeat(64) }), approve);
+      const oldKey = createHash("sha256")
+        .update(JSON.stringify([system.id, project.id, unit.id, origin]))
+        .digest("hex");
+      expect(await store.db.query("SELECT revision FROM ui_experience WHERE scope_digest=?").get(oldKey)).toEqual({
+        revision: 1,
+      });
+      return owner;
+    });
+
+    await open(async (store) => {
+      const scope = { ...owner, surfaceId };
+      const desktop = new DesktopExperienceStore(store.db, scope, check, now);
+      const browser = new UiExperienceStore(store.db, { ...owner, origin }, check, now);
+      expect(await desktop.candidates()).toEqual([
+        {
+          ...note,
+          status: "verified",
+          revision: 2,
+          prototype: Array.from(icon.prototype),
+          iconGroup: icon.iconGroup,
+        },
+      ]);
+      let reads = 0;
+      const expired = new DesktopExperienceStore(
+        store.db,
+        scope,
+        async () => {
+          if (++reads > 1) throw new Error("surface access ended");
+        },
+        now,
+      );
+      await expect(expired.candidates()).rejects.toThrow("surface access ended");
+      for (const other of [
+        { surfaceId: "org.other.app" },
+        { projectId: "other" },
+        { unitId: "other" },
+        { businessSystemId: "other" },
+      ])
+        expect(await new DesktopExperienceStore(store.db, { ...scope, ...other }, check, now).candidates()).toEqual([]);
+      const edit = () => desktop.save({ ...note, revision: 2, kind: "situation" }, evidence, approve);
+      const edits = await Promise.allSettled([edit(), edit()]);
+      expect(edits.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      expect(await desktop.candidates()).toMatchObject([{ kind: "situation", revision: 3 }]);
+      await store.db.query("UPDATE business_units SET status='paused' WHERE id=?").run(owner.unitId);
+      expect(await desktop.candidates()).toEqual([]);
+      await expect(desktop.save({ ...note, revision: 3 }, evidence, approve)).rejects.toHaveProperty(
+        "code",
+        "UI_EXPERIENCE_CONFLICT",
+      );
+      await store.db.query("UPDATE business_units SET status='ready' WHERE id=?").run(owner.unitId);
+      const revoke = { id: note.id, revision: 3, revoke: true };
+      expect(
+        await desktop.save(revoke, async () => {
+          throw Error("revocation must not capture");
+        }),
+      ).toEqual({ id: note.id, status: "revoked", revision: 4 });
+      expect(await desktop.candidates()).toEqual([]);
+      expect(await store.db.query("SELECT payload FROM ui_experience WHERE status='revoked'").all()).toEqual([
+        { payload: "{}" },
+      ]);
+      await expect(desktop.save({ ...note, revision: 4 }, evidence, approve)).rejects.toHaveProperty(
+        "code",
+        "UI_EXPERIENCE_CONFLICT",
+      );
+      expect(await browser.candidates()).toMatchObject([{ label: "网页属性", revision: 1 }]);
+      await desktop.save({ ...note, id: "second" }, evidence, approve);
+      if (store instanceof SqliteStore)
+        store.db.transaction(() => purgeBusinessRows(store.db, owner.businessSystemId)).immediate();
+      else await store.db.transaction((tx) => purgeAsyncBusinessRows(tx, owner.businessSystemId));
+      expect(await store.db.query("SELECT * FROM ui_experience").all()).toEqual([]);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("sync desktop experience persists approved evidence and isolates surfaces through revocation and purge", () =>
+  exercise("sync"));
+test("async desktop experience persists approved evidence and isolates surfaces through revocation and purge", () =>
+  exercise("async"));

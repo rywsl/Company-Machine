@@ -98,6 +98,7 @@
 | `backend/tests/fault-wait-api.test.ts` | 定时复查的取消回执、访问权限、CSRF、过期请求和幂等性，以及历史复查日志的项目隔离、游标分页与 SSE |
 | `backend/tests/operator-experience-review.test.ts` | 厂长巡检开关与恢复、逐次取消、空闲跳过、业务变更唤醒与打印产物回执 |
 | `backend/tests/operator-machine-client.test.ts` | 已安装 SDK 的单次交付、回执和退避、分片校验、浏览器会话和批处理调用 |
+| `backend/tests/desktop-experience.test.ts` | 同步和异步 SQLite 关闭重开后的桌面经验、图标与上下文证据校验、宿主授权和复核、网页及应用分区隔离、并发修订、撤销和永久清理 |
 | `backend/tests/ui-experience.test.ts` | UI 经验的宿主审核、权限隔离、并发改标、撤销与同步及异步业务清理。设置 `MAO_TEST_UI_CHROME` 后使用隔离 Chrome 实测同页截图、控件框与重开后的读取。再将 `MAO_TEST_UI_NATIVE_HOST` 设为独立仓库 `integration/mao-experience-native.ts` 的绝对路径，并将 `MAO_TEST_UI_LIBRARY` 指向受信任的 MCU 库，在独立测试进程用临时副本验证 Rust 图标移位匹配、上下文隔离、空白拒绝与冲突处理 |
 | `backend/tests/operator-program.test.ts` | 托管脚本接管、自动化声明、断点、限流、失联恢复、连续故障升级与领取权 |
 | `backend/tests/operator-program-delivery.test.ts` | 双控制面下技能独立试用、漏交后修复、拒绝重复执行、Machine 交付、暂停恢复及幂等 |

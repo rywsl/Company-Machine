@@ -13,7 +13,10 @@ export const uiExperienceSchema = `
   );`;
 
 type Db = StateDatabase | AsyncStateDatabase;
-export type UiExperienceScope = { businessSystemId: string; projectId: string; unitId: string; origin: string };
+type Owner = { businessSystemId: string; projectId: string; unitId: string };
+export type UiExperienceScope = Owner & { origin: string };
+/** Stable application or surface identity assigned by the host, independent of the transport and session. */
+export type DesktopExperienceScope = Owner & { surfaceId: string };
 export type UiAnnotation = {
   id: string;
   revision: number;
@@ -39,8 +42,10 @@ export type UiExperienceMatcher = (input: {
   candidates: readonly UiExperienceCandidate[];
   capture?: () => Promise<Uint8Array>;
 }) => Promise<readonly { index: number; id: string; revision: number }[]>;
+type Approve<S> = (scope: Readonly<S>, entry: Readonly<Omit<UiAnnotation, "status">>) => Promise<boolean>;
+type Evidence = { anchor?: string; prototype?: Uint8Array; iconGroup?: string };
 export type UiExperienceHooks = {
-  approve?: (scope: Readonly<UiExperienceScope>, entry: Readonly<Omit<UiAnnotation, "status">>) => Promise<boolean>;
+  approve?: Approve<UiExperienceScope>;
   sampleIcons?: (source: UiIconSource) => Promise<ReadonlyMap<number, UiIcon>>;
 };
 type Data = Omit<UiExperienceCandidate, "id" | "revision" | "status">;
@@ -117,19 +122,20 @@ const ownerSql = `FROM business_units AS unit
     AND unit.status='ready' AND system_row.status='active'`;
 
 // One conditional DML statement works with the sync SQLite fence and async provider transactions.
-export class UiExperienceStore {
+class ScopedExperienceStore<S extends Owner> {
   private readonly partition: string;
   private readonly owner: string[];
   constructor(
     private readonly db: Db,
-    private readonly scope: UiExperienceScope,
+    private readonly scope: S,
     private readonly check: () => Promise<void>,
     private readonly now: () => string,
+    namespace: (scope: Readonly<S>) => string[],
   ) {
     this.scope = Object.freeze({ ...scope });
-    this.owner = [scope.businessSystemId, scope.projectId, scope.unitId];
-    if (this.owner.some((v) => !v) || !scope.origin || new URL(scope.origin).origin !== scope.origin) throw reject();
-    this.partition = digest([...this.owner, scope.origin]);
+    this.owner = [this.scope.businessSystemId, this.scope.projectId, this.scope.unitId];
+    if (this.owner.some((v) => !v)) throw reject();
+    this.partition = digest([...this.owner, ...namespace(this.scope)]);
   }
 
   async candidates(): Promise<UiExperienceCandidate[]> {
@@ -152,8 +158,8 @@ export class UiExperienceStore {
 
   async save(
     value: unknown,
-    evidence: () => Promise<{ anchor?: string; prototype?: Uint8Array; iconGroup?: string }>,
-    approve?: UiExperienceHooks["approve"],
+    evidence: () => Promise<Evidence>,
+    approve?: Approve<S>,
   ) {
     const item = parse(value);
     await this.check();
@@ -206,6 +212,46 @@ export class UiExperienceStore {
     if (result.changes !== 1) throw reject("UI_EXPERIENCE_CONFLICT");
     await this.check();
     return { id, revision: revision + 1, status };
+  }
+}
+
+export class UiExperienceStore extends ScopedExperienceStore<UiExperienceScope> {
+  constructor(db: Db, scope: UiExperienceScope, check: () => Promise<void>, now: () => string) {
+    super(db, scope, check, now, ({ origin }) => {
+      if (!origin || new URL(origin).origin !== origin) throw reject();
+      return [origin];
+    });
+  }
+}
+
+export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperienceScope> {
+  constructor(db: Db, scope: DesktopExperienceScope, check: () => Promise<void>, now: () => string) {
+    super(db, scope, check, now, (binding) => {
+      const { surfaceId } = binding;
+      if (
+        typeof check !== "function" ||
+        "origin" in binding ||
+        typeof surfaceId !== "string" ||
+        !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(surfaceId)
+      )
+        throw reject();
+      return ["desktop", surfaceId];
+    });
+  }
+
+  override save(value: unknown, evidence: () => Promise<Evidence>, approve?: Approve<DesktopExperienceScope>) {
+    return super.save(
+      value,
+      async () => {
+        const seen = await evidence();
+        if (!own(seen) || "anchor" in seen) throw reject();
+        const { prototype, iconGroup } = seen;
+        if (prototype === undefined || iconGroup === undefined) throw reject("UI_EXPERIENCE_NO_EVIDENCE");
+        if (typeof iconGroup !== "string" || !iconGroup) throw reject();
+        return { prototype, iconGroup };
+      },
+      approve,
+    );
   }
 }
 
