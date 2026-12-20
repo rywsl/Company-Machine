@@ -86,6 +86,7 @@ import { PassiveActionCard, PassiveSecretRequestCard } from "./components/Passiv
 import { AskForemanButton } from "./components/ReferenceChipBar";
 import { BrowserNavigation, BrowserPreferences, ChromeWorkbench, MonitorIcon, useBrowserPreferences } from "./components/BrowserWorkbench";
 import { SettingsPage } from "./components/SettingsPage";
+import { A2AProvider } from "./components/A2AConnections";
 import { RecoveryInbox } from "./components/RecoveryInbox";
 import { ResourceLineage } from "./components/ResourceLineage";
 import { ReadonlyMonacoEditor } from "./components/ReadonlyMonacoEditor";
@@ -5477,6 +5478,9 @@ export function App(): ReactElement {
   };
   return (
     <LocaleContext.Provider value={locale}>
+    <A2AProvider enabled={bootstrap.a2aAdmin === true} blocked={connection !== "connected" || Boolean(
+      activeActionCard || packagePanel || activeAsset || activeSecret || harnessConfigRole || foremanRun
+    )}>
     <FaultRefresh.Provider value={refreshRecovery}>
     <BrowserPreferences.Provider value={browserPreferences}><BrowserNavigation.Provider value={openBrowser}><div className={`app-shell dock-${sidebarDock} theme-${theme} ${sidebarOpen ? "sidebar-open" : ""}`}>
       {error && <ErrorBanner message={error} onDismiss={() => setError("")} />}
@@ -5839,6 +5843,7 @@ export function App(): ReactElement {
       )}
     </div></BrowserNavigation.Provider></BrowserPreferences.Provider>
     </FaultRefresh.Provider>
+    </A2AProvider>
     </LocaleContext.Provider>
   );
 }

@@ -1,5 +1,6 @@
 import { constitutionText, tr } from "../translations";
 import { GitConnections } from "./GitConnections";
+import { A2ASettings } from "./A2AConnections";
 import { ExecutionHosts } from "./ExecutionHosts";
 import { documentLocale, useLocale } from "../locale";
 import { thinkingLabel } from "../useThinkingOptions";
@@ -445,6 +446,7 @@ export function SettingsPage({
         </div>
       </ScheduledTasks>
       <section id="browser-settings" tabIndex={-1} className="panel shared-settings-card"><BrowserSettings /></section>
+      {bootstrap.a2aAdmin === true && <A2ASettings />}
       <section className="panel shared-settings-card">
         <div className="panel-head"><div><h2>{t(locale, "language")}</h2></div></div>
         <div className="config-grid">

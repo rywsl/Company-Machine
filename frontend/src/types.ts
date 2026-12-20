@@ -765,6 +765,7 @@ export interface RecycledWorkarea {
 
 export interface Bootstrap {
   version: string;
+  a2aAdmin?: boolean;
   businessPackages?: {
     import: boolean;
     export: string[];
