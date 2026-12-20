@@ -306,6 +306,25 @@ if (chrome) {
     await page.waitForFunction(() => !document.querySelector(".sidebar")!.getAnimations().length);
   };
 
+  const expectFormFields = async (page: Page, selector: string, count: number) => {
+    const fields = await page.$$eval(selector, elements => elements.map(el => {
+      const style = getComputedStyle(el);
+      return {
+        height: el.getBoundingClientRect().height,
+        radius: parseFloat(style.borderRadius),
+        background: style.backgroundColor,
+        arrow: el.tagName === "SELECT" ? style.backgroundImage : undefined,
+      };
+    }));
+    expect(fields).toHaveLength(count);
+    for (const field of fields) {
+      expect(field.height).toBeGreaterThanOrEqual(36);
+      expect(field.radius).toBeGreaterThanOrEqual(6);
+      expect(field.background).not.toBe("rgba(0, 0, 0, 0)");
+      if (field.arrow) expect(field.arrow).not.toBe("none");
+    }
+  };
+
   test("run details show the frozen release and verified multi-hop lineage in the existing drawer",{timeout:45_000},()=>withPage(async(page,url,app)=>{
     const system=app.store.createBusinessSystem({name:"批次核对"});
     app.store.createIntake({business_system_id:system.id,name:"班组日志"});
@@ -631,6 +650,7 @@ if (chrome) {
     await page.type(composer, "default draft");
     await page.click(".session-create");
     await page.type(".foreman-session-list input", "Development");
+    await expectFormFields(page, ".foreman-session-list input", 1);
     await page.click(".foreman-session-list .primary-button");
     await page.waitForFunction(() => document.querySelector(".session-picker")?.textContent?.includes("Development"));
     expect(await page.$eval(composer, el => (el as HTMLTextAreaElement).value)).toBe("");
@@ -712,22 +732,44 @@ if (chrome) {
   }));
 
   test("Git settings register a repository and isolate revoked client tokens from remote login", { timeout: 45_000 }, () => withPage(async (page,url) => {
+    await page.evaluateOnNewDocument(() => localStorage.setItem("mao-m18-web-layout", JSON.stringify({ theme: "dark" })));
+    await page.setViewport({width:375,height:800});
     await page.goto(url,{waitUntil:"domcontentloaded"});
     await openSidebar(page);
     await page.evaluate(()=>document.querySelectorAll<HTMLButtonElement>(".sidebar .nav-item")[4].click());
     await page.waitForSelector(".git-connections summary");
     await page.click(".git-connections summary");
     await page.waitForSelector(".git-connections input[name=name]");
+    await expectFormFields(page, ".git-connections input, .git-connections select", 2);
+    const rows = await page.$$eval(".git-connections > .session-actions", groups => groups.map(group => {
+      const field = group.querySelector("input,select")!;
+      const button = group.querySelector("button")!;
+      return {
+        label: field.closest("label")?.querySelector("span")?.textContent,
+        color: getComputedStyle(field).backgroundColor,
+        fits: group.scrollWidth <= group.clientWidth,
+        aligned: field.getBoundingClientRect().height === button.getBoundingClientRect().height,
+      };
+    }));
+    expect(rows.map(row => row.label)).toEqual(["代码仓库", "名称"]);
+    for (const row of rows) {
+      expect(row.color).not.toBe("rgb(255, 255, 255)");
+      expect(row.fits && row.aligned).toBe(true);
+    }
     await page.type(".git-connections input[name=name]","ui-repo");
+    await page.waitForFunction(() => getComputedStyle(document.activeElement!).boxShadow !== "none");
+    await page.setViewport({width:1366,height:800});
     const created=page.waitForResponse(r=>r.request().method()==="POST"&&r.url().endsWith("/git/repositories"));
     await page.click(".git-connections button[type=submit]");
     expect((await created).ok()).toBe(true);
     await page.waitForSelector(".git-connections .control-entry details summary");
     await page.click(".git-connections .control-entry details summary");
+    await expectFormFields(page, ".git-connections details :is(input,select)", 2);
     const granted=page.waitForResponse(r=>r.url().endsWith("/git/tokens"));
     await page.click(".git-connections details button[type=submit]");
     expect((await granted).ok()).toBe(true);
     await page.waitForSelector(".git-connections details input[readonly]");
+    await expectFormFields(page, ".git-connections details input[readonly]", 1);
     expect(await page.$eval(".git-connections details input[readonly]",el=>(el as HTMLInputElement).value.startsWith("mao_git_"))).toBe(true);
     await page.waitForSelector(".git-connections details .text-button:enabled");
     page.once("dialog",dialog=>void dialog.accept());
@@ -794,6 +836,7 @@ if (chrome) {
     const text=await page.$eval(entry,el=>el.textContent);
     for(const value of [target,result,before.spec_hash])expect(text).toContain(value);
     expect(await page.$(entry+" input[name=requeue]")).toBeNull();
+    await expectFormFields(page, entry+" select", 1);
     await page.select(entry+" select","applied");
     await page.type(entry+" input[name=reference]","report-018");
     await page.type(entry+" textarea[name=conclusion]","receipt verified");
@@ -840,6 +883,7 @@ if (chrome) {
     await page.waitForSelector(".session-option span");
     await page.click(".session-option span");
     await page.waitForSelector(".conflict-review form");
+    await expectFormFields(page, ".conflict-review form select", 2);
     expect(await page.$(".talk-form")).toBeNull();
     expect(await page.$eval(".conflict-review", el => el.textContent)).toContain(resourceId);
     await page.select('.conflict-review select[aria-label="冲突裁决"]', "adopt");

@@ -26,6 +26,7 @@ export const preferences = {
   "读写": ["Read and write","読み書き","읽기 및 쓰기","Lecture et écriture","Lesen und Schreiben","Lectura y escritura","Leitura e gravação","Чтение и запись"],
   "只读": ["Read only","読み取り専用","읽기 전용","Lecture seule","Nur lesen","Solo lectura","Somente leitura","Только чтение"],
   "Git 连接": ["Git connections","Git 接続","Git 연결","Connexions Git","Git-Verbindungen","Conexiones Git","Conexões Git","Подключения Git"],
+  "例如 product-web": ["e.g. product-web","例：product-web","예: product-web","Ex. product-web","z. B. product-web","p. ej. product-web","Ex. product-web","Например, product-web"],
   "有效期（小时）": ["Validity (hours)","有効期間（時間）","유효 기간(시간)","Durée (heures)","Gültigkeit (Stunden)","Validez (horas)","Validade (horas)","Срок действия (часы)"],
   "自动拉取间隔（分钟，0 关闭）": ["Fetch interval in minutes (0 to disable)","自動取得の間隔（分、0 で無効）","자동 가져오기 간격(분, 0은 끄기)","Intervalle en minutes (0 pour désactiver)","Abrufintervall in Minuten (0 zum Deaktivieren)","Intervalo en minutos (0 para desactivar)","Intervalo em minutos (0 para desativar)","Интервал загрузки в минутах (0 отключает)"],
   "Git 客户端令牌": ["Git client tokens","Git クライアントトークン","Git 클라이언트 토큰","Jetons du client Git","Git-Client-Token","Tokens del cliente Git","Tokens do cliente Git","Токены клиента Git"],

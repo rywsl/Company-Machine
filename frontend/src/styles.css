@@ -1,4 +1,5 @@
 @import "./styles/tokens.css";
+@import "./styles/controls.css";
 
 @font-face {
   font-family: "Explora";
@@ -80,21 +81,6 @@ body:has(.app-shell.sidebar-open.dock-right)::before {
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--border-strong);
-}
-button,
-textarea,
-select,
-input {
-  font: inherit;
-}
-button {
-  border: 0;
-  color: inherit;
-  cursor: pointer;
-}
-button:disabled {
-  cursor: default;
-  opacity: 0.55;
 }
 .app-shell {
   --top-bar-height: 72px;
@@ -297,16 +283,24 @@ button:disabled {
 }
 .password-input-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 .password-input-row input {
-  flex: 1;
+  flex: 1 1 144px;
+}
+.password-input-row .text-button {
+  min-height: 38px;
+  padding-inline: 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
 }
 .password-input-row .primary-button {
   width: auto;
   margin-top: 0;
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .passive-card-actions,
 .human-action-actions {
@@ -670,14 +664,16 @@ button:disabled {
   .loading-spinner { animation-duration: 1.8s; }
 }
 .text-button {
-  padding: 3px 0;
-  color: var(--blue);
+  padding: 5px 4px;
+  border-radius: 6px;
+  color: var(--control-action);
   background: transparent;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 650;
 }
-.text-button:hover {
-  color: var(--accent-primary-hover);
+.text-button:where(:hover:enabled) {
+  color: var(--control-action-hover);
+  background: var(--bg-hover);
 }
 .workarea-list {
   margin-top: 18px;
@@ -840,6 +836,9 @@ button:disabled {
 .file-picker-card strong, .file-picker-card small { display: block; }
 .file-picker-card small { margin-top: 4px; color: var(--faint); font-size: 10px; }
 .file-picker-button { position: relative; overflow: hidden; cursor: pointer; }
+.file-picker-button:has(:disabled) { opacity: .55; cursor: default; }
+.package-file-picker { grid-template-columns: minmax(0, 1fr) auto; overflow-wrap: anywhere; }
+.intake-form progress { display: block; width: 100%; height: 10px; margin: 10px 0 6px; accent-color: var(--control-action); }
 .visually-hidden-input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .project-upload-picker { width: 100%; min-width: 0; }
 .project-upload-picker .file-picker-card { display: flex; flex-wrap: wrap; margin-top: 0; }
@@ -851,7 +850,7 @@ button:disabled {
 .parameter-chip-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
 .parameter-chip { display: inline-flex; align-items: center; gap: 7px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg-surface-strong); color: var(--muted); font-size: 10px; }
 .parameter-chip input { width: 92px; padding: 4px 6px; border: 1px solid var(--line-soft); border-radius: 5px; color: var(--ink); background: var(--bg-code); font: 10px var(--mono); }
-.action-modal-backdrop { position: fixed; z-index: 100; inset: 0; display: grid; place-items: center; padding: 24px; background: rgba(13, 24, 36, 0.42); backdrop-filter: blur(8px); }
+.action-modal-backdrop { position: fixed; z-index: 100; inset: 0; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 24px; background: rgba(13, 24, 36, 0.42); backdrop-filter: blur(8px); }
 .action-modal { width: min(620px, 100%); max-height: min(760px, calc(100vh - 48px)); overflow: auto; padding: 20px; border: 1px solid var(--line); border-radius: 16px; background: var(--bg-elevated); box-shadow: var(--shadow-lg); }
 .action-modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .action-modal-head h2 { margin: 7px 0 0; font-size: 22px; }
@@ -1238,20 +1237,23 @@ button:disabled {
 .secondary-button,
 .foreman-toggle,
 .primary-button {
-  padding: 9px 15px;
+  min-height: 38px;
+  padding: 8px 14px;
   border: 1px solid var(--line);
   border-radius: 9px;
   color: var(--ink);
-  background: var(--bg-surface-strong);
-  box-shadow: var(--inset-highlight), var(--shadow-sm);
-  font-size: 11px;
+  background: var(--bg-surface-subtle);
+  font-size: 13px;
+  line-height: 1.45;
   font-weight: 600;
   transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
 }
-.secondary-button:hover:not(:disabled),
+.secondary-button:hover:not(:disabled, :has(:disabled)),
 .foreman-toggle:hover:not(:disabled) {
-  border-color: var(--blue);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
 }
+.secondary-button:active:enabled, .primary-button:active:enabled { box-shadow: inset 0 2px 4px rgb(0 0 0 / 16%); }
 .foreman-toggle {
   display: flex;
   align-items: center;
@@ -1879,6 +1881,7 @@ button:disabled {
   gap: 8px;
 }
 .foreman-session-list input, .conflict-review select { flex: 1 1 120px; min-width: 0; max-width: 100%; }
+.foreman-session-list .primary-button, .conflict-review .primary-button { width: auto; margin: 0; }
 .session-option {
   display: flex;
   width: 100%;
@@ -1897,7 +1900,19 @@ button:disabled {
 .session-option:hover, .session-option[aria-current="true"] { background: var(--bg-hover); color: var(--blue); }
 .execution-hosts, .resource-lineage { margin-block: 8px; font-size: 12px; overflow-wrap: anywhere; }
 .execution-host { padding-block: 6px; }
+.execution-hosts > .session-actions > label {
+  display: grid;
+  flex: 1 1 220px;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted);
+}
+.execution-hosts > .session-actions + .session-actions { margin-block: 8px; }
 .control-form { min-width: 0; overflow-wrap: anywhere; }
+.control-form summary { cursor: pointer; padding: 6px 0; }
+:is(.control-form, .detail-collapse) summary:hover { color: var(--control-action); }
+.human-actions-panel .control-entry .floor-form { display: grid; justify-items: start; gap: 10px; }
+.human-actions-panel .control-entry .config-field { margin: 0; width: 100%; }
 .control-form .config-grid { grid-template-columns: repeat(auto-fit, minmax(min(180px,100%),1fr)); gap: 10px; }
 .control-form .floor-form { margin-block: 10px; }
 .control-entry { padding: 10px 0; border-bottom: 1px solid var(--line); }
@@ -3187,14 +3202,12 @@ details[open] > .foreman-trace-summary::before { transform: rotate(45deg); }
 .primary-button {
   width: 100%;
   margin-top: 9px;
-  color: var(--text-on-accent);
-  border-color: var(--accent-primary);
-  background: var(--accent-gradient);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 4px 12px rgba(43, 108, 176, 0.24);
+  color: var(--control-on-action);
+  border-color: transparent;
+  background: var(--control-action);
 }
 .primary-button:hover:not(:disabled) {
-  background: var(--accent-primary-hover);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px 16px rgba(43, 108, 176, 0.32);
+  background: var(--control-action-hover);
 }
 
 [data-theme="light"] .foreman-panel {
@@ -4205,13 +4218,19 @@ html:has(.asset-preview-modal-backdrop[open]) { overflow: hidden; }
 .chip-checkbox {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 9px;
+  gap: 8px;
+  padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 7px;
   background: var(--bg-surface-subtle);
-  font-size: 11px;
+  font-size: 12px;
+  cursor: pointer;
 }
+.chip-checkbox:hover { border-color: var(--border-strong); }
+.chip-checkbox:has(:checked) { border-color: var(--control-action); background: var(--bg-active); }
+.check-list .config-field:has([type="checkbox"]) { cursor: pointer; overflow-wrap: anywhere; }
+.check-list .config-field > span:has([type="checkbox"]) { display: flex; align-items: center; gap: 8px; }
+.check-list .config-field:has(:checked) > span { color: var(--control-action); }
 
 /* Settings & MRL Editor Floor */
 .setup-banner {
@@ -4400,11 +4419,12 @@ html:has(.asset-preview-modal-backdrop[open]) { overflow: hidden; }
 .harness-table select {
   width: min(100%, 130px);
   min-height: 30px;
-  background: var(--bg-input);
+  background-color: var(--bg-input);
   color: var(--text-secondary);
   border: 1px solid var(--border-default);
   border-radius: 6px;
-  padding: 3px 5px;
+  padding: 3px 28px 3px 7px;
+  background-position: right 5px center;
   font: inherit;
 }
 .harness-switch {
@@ -4936,10 +4956,14 @@ html:has(.asset-preview-modal-backdrop[open]) { overflow: hidden; }
   border-radius: 8px;
   background: var(--bg-input);
 }
-.machine-gateway-port:focus-within { border-color: var(--border-focus); }
+.machine-gateway-port:focus-within { border-color: var(--border-focus); box-shadow: var(--control-ring); }
 .config-field .machine-gateway-port input {
   min-width: 0;
-  min-height: 34px;
+  min-height: 36px;
+  padding: 8px 11px;
+  color: var(--ink);
+  font-size: 13px;
+  outline: none;
   appearance: textfield;
   border: 0;
   background: transparent;
@@ -5008,8 +5032,7 @@ html:has(.asset-preview-modal-backdrop[open]) { overflow: hidden; }
 .machine-gateway-approval { padding: 10px 12px; margin: 8px 0; border: 1px solid var(--line-soft); border-radius: 8px; }
 .machine-gateway-approval p { margin: 4px 0 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .machine-gateway-mounts { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 12px; }
-.machine-gateway-check { display: flex; align-items: center; gap: 8px; font-size: 12px; }
-.machine-gateway-check input { width: auto; margin: 0; accent-color: var(--blue); }
+.machine-gateway-check { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
 .machine-gateway-actions { margin-top: 10px; }
 .machine-gateway-decision { margin-top: 14px; border-top: 1px solid var(--line-soft); }
 .machine-gateway-token { width: min(24rem, 100%); }
@@ -5066,12 +5089,13 @@ html:has(.asset-preview-modal-backdrop[open]) { overflow: hidden; }
 }
 .config-field {
   display: grid;
+  min-width: 0;
   gap: 6px;
   margin-top: 11px;
 }
 .config-field > span {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 .field-label-row {
@@ -5089,24 +5113,11 @@ html:has(.asset-preview-modal-backdrop[open]) { overflow: hidden; }
 }
 .field-configured { color: var(--green); }
 .field-unconfigured { color: var(--faint); }
-.config-field input,
-.config-field select,
-.config-field textarea {
+.config-field :where(input:not([type="checkbox"], [type="radio"], [type="file"]), select, textarea) {
   width: 100%;
-  min-height: 36px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  outline: none;
-  color: var(--ink);
-  background: var(--bg-input);
-  font-size: 11px;
 }
-.config-field input:focus,
-.config-field select:focus,
-.config-field textarea:focus {
-  border-color: var(--border-focus);
-}
+.config-field textarea { resize: vertical; }
+.config-field textarea:not([rows]) { min-height: 78px; }
 .model-picker {
   position: relative;
 }
@@ -5127,6 +5138,9 @@ html:has(.asset-preview-modal-backdrop[open]) { overflow: hidden; }
 .model-picker-control input {
   min-width: 0;
   min-height: 36px;
+  font-size: 13px;
+  color: var(--ink);
+  outline: none;
   padding: 8px 10px;
   border: 0;
   border-radius: 0;
@@ -5224,7 +5238,7 @@ html:has(.asset-preview-modal-backdrop[open]) { overflow: hidden; }
 }
 .config-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
   gap: 10px;
 }
 .field-hint {

@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import { t, type Locale } from "../i18n";
 import { tr } from "../translations";
 import { post } from "./ForemanSessions";
+import "./git-connections.css";
 
 const base = "/api/v1/git/";
 const methods = { public: "HTTPS", token: "Personal Access Token", manager: "Git Credential Manager",
@@ -14,6 +15,18 @@ type HostTarget = Omit<HostChoice,"name"|"version"|"login"> & {expectedVersion:n
 type Repo = { repoId: string; hostBindings?:HostChoice[]; remote?: { url: string; account: string; login: Login; write: boolean; expiresAt: number;
   authorization?: string; autoFetchMinutes: number; hostBinding?: HostTarget }; tokens: { id: string; write: boolean; expiresAt: number }[] };
 type Inventory = { gitAvailable: boolean; repositories: Repo[] };
+
+const icons = {
+  chevron: "m6 9 6 6 6-6",
+  refresh: "M21 10A9 9 0 0 0 6 5l-3 3m0-5v5h5M3 14a9 9 0 0 0 15 5l3-3m0 5v-5h-5",
+  add: "M5 12h14m-7-7v14",
+  pending: "M21 12a9 9 0 1 1-9-9",
+};
+
+function GitIcon({name}: {name: keyof typeof icons}) {
+  return <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={icons[name]} /></svg>;
+}
 
 export function gitHostKey(option:HostChoice|HostTarget) {
   return JSON.stringify([option.hostId,option.scope,option.resourceId,option.branch,option.action,
@@ -42,7 +55,10 @@ export function GitConnections({locale}: { locale: Locale }) {
   const [selection,setSelection] = useState<string>();
   const [version,setVersion] = useState(0);
   const [error,setError] = useState("");
-  const [busy,setBusy] = useState(false);
+  const [refreshing,setRefreshing] = useState(false);
+  const [pending,setPending] = useState("");
+  const busy = Boolean(pending);
+  const tokenPanel = useRef<HTMLDetailsElement>(null);
   const [token,setToken] = useState("");
   const [link,setLink] = useState("");
   const repo = data?.repositories.find(row=>row.repoId===id);
@@ -57,9 +73,11 @@ export function GitConnections({locale}: { locale: Locale }) {
   useEffect(()=>{
     if(!open) return;
     const controller = new AbortController();
+    setRefreshing(true);
     api<Inventory>(base+"repositories",{signal:controller.signal}).then(result=>{
       if (!controller.signal.aborted) setData(result);
-    }).catch(e=>{if(!controller.signal.aborted)setError(e.message);});
+    }).catch(e=>{if(!controller.signal.aborted)setError(e.message);})
+      .finally(()=>{if(!controller.signal.aborted)setRefreshing(false);});
     return ()=>controller.abort();
   },[open,version]);
   function choose(value:string) {
@@ -67,37 +85,47 @@ export function GitConnections({locale}: { locale: Locale }) {
   }
   const act = async (action:string, input:object={},repoId=id) => {
     if(busy) return;
-    setBusy(true); setError(""); setLink(""); setToken("");
+    setPending(action); setError(""); setLink(""); setToken("");
     try {
       const result=await post<{authorizeUrl?:string;token?:string}>(base+action,{requestId:crypto.randomUUID(),repoId,...input});
       if(action==="repositories")choose(repoId);
-      if(result.token)setToken(result.token);
+      if(result.token && tokenPanel.current?.open)setToken(result.token);
       if(result.authorizeUrl && new URL(result.authorizeUrl).protocol==="https:") setLink(result.authorizeUrl);
       setVersion(n=>n+1);
     } catch (e) {
       const code=e instanceof ApiError ? (e.payload as {code?:string}|null)?.code : null;
       setError((e instanceof Error ? e.message : tr(locale,"本地服务请求失败"))+(code?" · "+code:""));
-    } finally {setBusy(false);}
+    } finally {setPending("");}
   };
-  return <details className="detail-collapse control-form git-connections" onToggle={e=>{
+  return <details lang={locale} className="detail-collapse control-form git-connections" onToggle={e=>{
     setOpen(e.currentTarget.open);
     if(!e.currentTarget.open)choose("");
   }}>
-    <summary>{tr(locale,"Git 连接")}</summary>
+    <summary>{tr(locale,"Git 连接")}<GitIcon name="chevron" /></summary>
     {open && <>
-      <div className="session-actions">
-        <label>{tr(locale,"代码仓库")} <select disabled={busy} value={id} onChange={e=>choose(e.target.value)}>
+      <div className="session-actions git-row">
+        <label className="config-field"><span>{tr(locale,"代码仓库")}</span>
+          <select disabled={busy} value={id} title={id || undefined} onChange={e=>choose(e.target.value)}>
           <option value="">{tr(locale,"新建")}</option>
           {data?.repositories.map(row=><option key={row.repoId}>{row.repoId}</option>)}
         </select></label>
-        <button type="button" className="text-button" disabled={busy} onClick={()=>{setError("");setVersion(n=>n+1);}}>{t(locale,"gatewayRefresh")}</button>
+        <button type="button" className="secondary-button" disabled={busy || refreshing} aria-busy={refreshing}
+          onClick={()=>{setError("");setVersion(n=>n+1);}}>
+          <GitIcon name={refreshing ? "pending" : "refresh"} />{t(locale,"gatewayRefresh")}
+        </button>
         {data && !data.gitAvailable && <small>Git CLI · {tr(locale,"未配置")}</small>}
       </div>
-      {!id && <form className="session-actions" onSubmit={e=>{
+      {!id && <form className="session-actions git-row" onSubmit={e=>{
         e.preventDefault();
         void act("repositories",{},String(new FormData(e.currentTarget).get("name")).trim());
-      }}><input name="name" autoComplete="off" aria-label={tr(locale,"名称")} required maxLength={96} pattern="[a-z0-9][a-z0-9_\-]*" />
-        <button className="secondary-button" disabled={busy} type="submit">{tr(locale,"新建")}</button>
+      }}>
+        <label className="config-field"><span>{tr(locale,"名称")}</span>
+          <input name="name" autoComplete="off" placeholder={tr(locale,"例如 product-web")}
+            required maxLength={96} pattern="[a-z0-9][a-z0-9_\-]*" disabled={busy} />
+        </label>
+        <button className="primary-button" disabled={busy} aria-busy={pending==="repositories"} type="submit">
+          <GitIcon name={pending==="repositories" ? "pending" : "add"} />{tr(locale,"新建")}
+        </button>
       </form>}
       {repo && <div key={id} className="control-entry">
         <code>{window.location.origin}/git/{id}.git</code>
@@ -111,7 +139,7 @@ export function GitConnections({locale}: { locale: Locale }) {
               onClick={()=>void act("fetch")}>Git fetch</button>}
             {remote.login==="github-app" && <button type="button" className="text-button" disabled={busy}
               onClick={()=>void act("authorize")}>{tr(locale,"确认")}</button>}
-            <button type="button" className="text-button" disabled={busy}
+            <button type="button" className="text-button git-revoke" disabled={busy}
               onClick={()=>{if(window.confirm(tr(locale,"取消授权")+" · "+(remote.url||remote.hostBinding?.resourceId||id)))void act("disconnect");}}>{tr(locale,"取消授权")}</button>
           </div>
         </>}
@@ -162,24 +190,32 @@ export function GitConnections({locale}: { locale: Locale }) {
             <label className="config-field"><span>{tr(locale,"自动拉取间隔（分钟，0 关闭）")}</span>
               <input key={target} type="number" min={0} max={10080} name="interval" required disabled={host?.action==="git.push"} defaultValue={host?.action==="git.push"?0:remote?.autoFetchMinutes??0} /></label>
           </div>
-          <button className="secondary-button" disabled={busy||unavailable} type="submit">{tr(locale,"保存绑定")}</button>
+          <button className="primary-button" disabled={busy||unavailable} aria-busy={pending==="connect"} type="submit">
+            {pending==="connect" && <GitIcon name="pending" />}{tr(locale,"保存绑定")}
+          </button>
         </form>
-        <details onToggle={event=>{if(!event.currentTarget.open)setToken("");}}>
-          <summary>{tr(locale,"Git 客户端令牌")}</summary>
+        <details ref={tokenPanel} onToggle={event=>{if(!event.currentTarget.open)setToken("");}}>
+          <summary>{tr(locale,"Git 客户端令牌")}<GitIcon name="chevron" /></summary>
           {repo.tokens.map(row=><div className="session-actions" key={row.id}>
-            <code>{row.id}</code> · {access(row.write)} · {new Date(row.expiresAt).toLocaleString(locale)}
-            <button className="text-button" type="button" disabled={busy}
+            <div><code>{row.id}</code><small>{access(row.write)} · {tr(locale,"有效期至 {0}",new Date(row.expiresAt).toLocaleString(locale))}</small></div>
+            <button className="text-button git-revoke" type="button" disabled={busy}
               onClick={()=>{if(window.confirm(tr(locale,"撤销")+" · "+row.id))void act("revoke",{tokenId:row.id});}}>{tr(locale,"撤销")}</button>
           </div>)}
-          <form className="session-actions" onSubmit={e=>{
+          <form className="session-actions git-row git-token-form" onSubmit={e=>{
             e.preventDefault(); const form=new FormData(e.currentTarget);
             void act("tokens",{write:form.get("grant")==="write",ttlSeconds:Number(form.get("ttl"))*3600});
           }}>
-            <label>{tr(locale,"允许动作")} <select name="grant"><option value="read">{access(false)}</option><option value="write">{access(true)}</option></select></label>
-            <label>{tr(locale,"有效期（小时）")} <input required name="ttl" type="number" defaultValue={24} min={1} max={8760} /></label>
-            <button disabled={busy} className="secondary-button" type="submit">{tr(locale,"新建")}</button>
+            <label className="config-field"><span>{tr(locale,"允许动作")}</span>
+              <select name="grant" disabled={busy}><option value="read">{access(false)}</option><option value="write">{access(true)}</option></select>
+            </label>
+            <label className="config-field"><span>{tr(locale,"有效期（小时）")}</span>
+              <input required name="ttl" type="number" defaultValue={24} min={1} max={8760} disabled={busy} />
+            </label>
+            <button disabled={busy} className="primary-button" aria-busy={pending==="tokens"} type="submit">
+              <GitIcon name={pending==="tokens" ? "pending" : "add"} />{tr(locale,"新建")}
+            </button>
           </form>
-          {token && <input readOnly type="password" onFocus={e=>e.currentTarget.select()} value={token} aria-label={tr(locale,"Git 客户端令牌")} />}
+          {token && <input readOnly type="password" autoComplete="off" onFocus={e=>e.currentTarget.select()} value={token} aria-label={tr(locale,"Git 客户端令牌")} />}
         </details>
       </div>}
       {error && <p role="alert">{error}</p>}

@@ -1,0 +1,66 @@
+/* Keep standalone fields themed even outside a .config-field. Composite controls
+   draw a single border and focus ring on their outer shell. */
+button, textarea, select, input { font: inherit; }
+button { border: 0; color: inherit; cursor: pointer; }
+button:disabled { cursor: default; opacity: .55; }
+
+:is(input, select, textarea):not(:where(
+  [type="file"], [type="hidden"], [type="checkbox"], [type="radio"],
+  .browser-keyboard, .browser-omnibox *, .talk-composer-shell *, .monaco-editor *,
+  .model-picker-control *, .machine-gateway-port *
+)) {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 38px;
+  padding: 8px 11px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background-color: var(--bg-input);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.45;
+  transition: border-color .14s ease, box-shadow .14s ease, background-color .14s ease;
+
+  &:where(:enabled:hover) { border-color: var(--border-strong); }
+  &:focus {
+    outline: 2px solid transparent;
+    border-color: var(--border-focus);
+    box-shadow: var(--control-ring);
+  }
+  &:disabled { color: var(--muted); background-color: var(--bg-surface-subtle); opacity: .7; cursor: not-allowed; }
+  &[readonly] { background-color: var(--bg-code); color: var(--muted); }
+  &::placeholder { color: var(--muted); opacity: .85; }
+  &:user-invalid { border-color: var(--status-bad); }
+}
+select:where(:not([multiple], [size])) {
+  appearance: none;
+  cursor: pointer;
+  text-overflow: ellipsis;
+  padding-inline-end: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%23768d9f' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+}
+select option { background-color: var(--bg-surface-strong); color: var(--ink); }
+select option:disabled { color: var(--muted); }
+input:where([type="checkbox"], [type="radio"]) {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: var(--control-action);
+  cursor: pointer;
+}
+:where(button, summary, a[href], input[type="checkbox"], input[type="radio"]):focus-visible,
+.file-picker-button:focus-within {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 3px;
+}
+@media (forced-colors: active) {
+  select:not([multiple], [size]) {
+    appearance: auto;
+    background-image: none;
+    padding-inline-end: 8px;
+  }
+}

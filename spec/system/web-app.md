@@ -190,6 +190,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 组件按当前界面语言渲染标题、控件、读屏标签、日期和状态。只对应用定义的文案做一次参数替换，不改写已渲染的 DOM 文本。仅在事项类型、参数和平台模板一致时翻译内置文案。授权工作台使用本地化的授权页签和操作提示。普通网页标题、用户填写的事项内容、用户对话、原始工具输出、未声明字段名和自定义宪法保留原文。内置宪法仅在来源和原文均匹配内置版本时提供译文，保存及签署依据仍为实际提交文本。
 
+输入框、下拉框、文本域和操作按钮跟随明暗主题，键盘操作时提供可见焦点。模型选择、网关端口和对话输入由外层控件显示焦点。复选框与单选框按选项尺寸显示。Git 连接将仓库选择与刷新、名称与新建分别对齐，窄屏允许换行。刷新与提交显示进行中状态，收起令牌区后隐藏一次性令牌。
+
 厂长对话的 `@` 选择器读取当前授权范围的引用树，在浏览器内按界面语言筛选。仅对根节点和直接下属分组中标识与原文匹配的内置文案提供译文。用户节点的名称、摘要及选择后提交的引用保持原样。
 
 宪法签批卡仅为自动填入的摘要记录 `payload.summary_template`，区分厂长提交和普通提案。浏览器核对标记和完整文案后显示译文。手填摘要和没有标记的历史卡保留原文。
@@ -310,6 +312,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 - 验收：`backend/tests/web-runtime-settings.test.ts#host selectors show the approved Operator action and do not fall back after a Git grant disappears`
 - 验收：`backend/tests/web-runtime-settings.test.ts#Git settings register a repository and isolate revoked client tokens from remote login`
+- 验收：`backend/tests/web-runtime-settings.test.ts#named sessions switch drafts and stream only the selected inbox`
+- 验收：`backend/tests/web-runtime-settings.test.ts#Foreman conflict review claims and decides the selected candidate through the management API`
 
 前端用例 `frontend/tests/foreman-draft.test.ts` 中的 `delegated login choices distinguish Operator actions and pin the Git host branch and approval` 核对动作分离、授权版本、执行位置与分支匹配。
 

@@ -1,0 +1,105 @@
+.runtime-settings .git-connections {
+  container: git / inline-size;
+  --git-action-width: 142px;
+  margin-block: 14px;
+  padding: clamp(14px, 4cqi, 22px);
+  border: 1px solid var(--line-soft);
+  border-radius: 15px;
+  background: var(--bg-surface-strong);
+  box-shadow: var(--shadow-sm);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.git-connections:is(:lang(zh), :lang(ja)) { --git-action-width: 90px; }
+.runtime-settings .git-connections summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 9px;
+  padding: 0;
+  color: var(--ink);
+  font-size: 16px;
+  list-style: none;
+}
+.git-connections summary::-webkit-details-marker { display: none; }
+.git-connections summary svg { color: var(--muted); }
+.git-connections summary:hover svg { color: var(--control-action); }
+.git-connections[open] > summary svg,
+.git-connections details[open] > summary svg { transform: rotate(180deg); }
+.git-connections > summary + .git-row { margin-top: 18px; }
+.git-connections .git-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--git-action-width);
+  gap: 10px;
+  align-items: end;
+  margin-top: 14px;
+}
+.git-connections .git-row > small { grid-column: 1 / -1; color: var(--status-warn); }
+.git-connections .config-field { min-width: 0; margin: 0; }
+.git-connections .config-field > span { font-size: 13px; font-weight: 500; }
+.git-connections :is(input, select, textarea) {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  font: 400 14px/1.45 var(--font-sans);
+}
+.git-connections select { text-overflow: ellipsis; }
+.git-connections textarea { min-height: 96px; resize: vertical; }
+.git-connections :is(.primary-button, .secondary-button) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 0;
+  min-height: 40px;
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+.git-connections svg { flex: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .git-connections [aria-busy="true"] > svg { animation: loading-spin .8s linear infinite; }
+}
+.git-connections .control-entry {
+  margin-top: 18px;
+  padding: 0;
+  border-bottom: none;
+}
+.git-connections code {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--bg-code);
+  font-size: 13px;
+}
+.git-connections small { margin-block: 4px; color: var(--muted); font-size: 13px; }
+.git-connections .floor-form { display: grid; gap: 14px; margin-block: 18px; }
+.git-connections .config-grid { align-items: end; gap: 14px; }
+.git-connections .floor-form button { width: auto; justify-self: start; }
+.git-connections .text-button {
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--control-action);
+  font-size: 13px;
+}
+.git-connections .text-button:hover:not(:disabled) { background: var(--bg-hover); }
+.git-connections .git-revoke { color: var(--status-bad); border-color: var(--status-bad-border); }
+.git-connections .git-revoke:hover:not(:disabled) { background: var(--status-bad-bg); }
+.git-connections details { border-top: 1px solid var(--line-soft); padding-top: 16px; }
+.git-connections details > .session-actions > div { flex: 1 1 160px; min-width: 0; }
+.git-connections .git-token-form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) var(--git-action-width); }
+.git-connections input[readonly] { margin-top: 14px; }
+.git-connections [role="alert"] { color: var(--status-bad); margin-bottom: 0; }
+@container git (max-width: 500px) {
+  .git-connections .git-token-form { grid-template-columns: minmax(0, 1fr) var(--git-action-width); }
+  .git-token-form .config-field:first-child { grid-column: 1 / -1; }
+}
+@container git (max-width: 340px) {
+  .git-connections .git-row { grid-template-columns: minmax(0, 1fr); }
+  .git-connections:is(:lang(zh), :lang(ja)) .git-row { grid-template-columns: minmax(0, 1fr) 80px; }
+}
+@container git (max-width: 220px) {
+  .git-connections:is(:lang(zh), :lang(ja)) .git-row { grid-template-columns: minmax(0, 1fr); }
+}

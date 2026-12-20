@@ -1,5 +1,10 @@
 :root,
 [data-theme="light"] {
+  color-scheme: light;
+  --control-action: #276bb5;
+  --control-action-hover: #215794;
+  --control-on-action: #fff;
+  --control-ring: 0 0 0 3px color-mix(in srgb, var(--border-focus) 22%, transparent);
   --font-sans: "Helvetica Neue", Helvetica, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Arial, sans-serif;
   --font-mono: var(--font-sans);
 
@@ -77,6 +82,10 @@
 }
 
 [data-theme="dark"] {
+  color-scheme: dark;
+  --control-action: #78b8ff;
+  --control-action-hover: #93c7ff;
+  --control-on-action: #08192d;
   /* Mission Control Dark Theme — Deep Telemetry Cockpit */
   --bg-app: #0a0f14;
   --bg-app-gradient: radial-gradient(1100px 550px at 18% -10%, rgba(76, 143, 214, 0.13), transparent 65%),
