@@ -70,6 +70,19 @@ async function exercise(mode: "sync" | "async") {
       const scope = { ...owner, surfaceId };
       const desktop = new DesktopExperienceStore(store.db, scope, check, now);
       const browser = new UiExperienceStore(store.db, { ...owner, origin }, check, now);
+      // The last asynchronous grant check can coincide with a screen switch.
+      let generation = 1;
+      let grants = 0;
+      const swapping = new DesktopExperienceStore(store.db, scope, async () => {
+        if (++grants === 2) generation++;
+      }, now);
+      await expect(swapping.saveObserved(note, evidence, approve, () => generation === 1))
+        .rejects.toHaveProperty("code", "UI_EXPERIENCE_CONFLICT");
+      expect(grants).toBe(2);
+      expect(await desktop.candidates()).toEqual([]);
+      await expect(desktop.saveObserved(note, evidence, approve, (() => Promise.resolve(true)) as any))
+        .rejects.toHaveProperty("code", "UI_EXPERIENCE_CONFLICT");
+      expect(await desktop.candidates()).toEqual([]);
       for (const invalid of ["", " ", origin, "app/device", "x".repeat(129)])
         expect(() => new DesktopExperienceStore(store.db, { ...owner, surfaceId: invalid }, check, now)).toThrow();
       const mixed = { ...scope, origin };

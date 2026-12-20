@@ -156,10 +156,11 @@ class ScopedExperienceStore<S extends Owner> {
     }));
   }
 
-  async save(
+  protected async persist(
     value: unknown,
     evidence: () => Promise<Evidence>,
     approve?: Approve<S>,
+    stillCurrent?: () => boolean,
   ) {
     const item = parse(value);
     await this.check();
@@ -190,6 +191,8 @@ class ScopedExperienceStore<S extends Owner> {
         (await approve?.(Object.freeze({ ...this.scope }), Object.freeze({ ...item }))) === true ? "verified" : "candidate";
     }
     await this.check();
+    // The grant check itself may have yielded to a different observation.
+    if (stillCurrent && stillCurrent() !== true) throw reject("UI_EXPERIENCE_CONFLICT");
     const mysql = this.db.dialect === "mysql";
     const result =
       revision === 0
@@ -216,6 +219,10 @@ class ScopedExperienceStore<S extends Owner> {
 }
 
 export class UiExperienceStore extends ScopedExperienceStore<UiExperienceScope> {
+  save(value: unknown, evidence: () => Promise<Evidence>, approve?: Approve<UiExperienceScope>) {
+    return this.persist(value, evidence, approve);
+  }
+
   constructor(db: Db, scope: UiExperienceScope, check: () => Promise<void>, now: () => string) {
     super(db, scope, check, now, ({ origin }) => {
       if (!origin || new URL(origin).origin !== origin) throw reject();
@@ -239,8 +246,18 @@ export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperie
     });
   }
 
-  override save(value: unknown, evidence: () => Promise<Evidence>, approve?: Approve<DesktopExperienceScope>) {
-    return super.save(
+  save(value: unknown, evidence: () => Promise<Evidence>, approve?: Approve<DesktopExperienceScope>) {
+    return this.saveObserved(value, evidence, approve, () => true);
+  }
+
+  async saveObserved(
+    value: unknown,
+    evidence: () => Promise<Evidence>,
+    approve: Approve<DesktopExperienceScope> | undefined,
+    stillCurrent: () => boolean,
+  ) {
+    if (typeof stillCurrent !== "function") throw reject();
+    return this.persist(
       value,
       async () => {
         const seen = await evidence();
@@ -251,6 +268,7 @@ export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperie
         return { prototype, iconGroup };
       },
       approve,
+      stillCurrent,
     );
   }
 }
