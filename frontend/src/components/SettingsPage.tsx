@@ -619,7 +619,7 @@ export function SettingsPage({
                   </td>
                   <td>
                     <button type="button" role="switch" aria-checked={enabled} aria-label={item.name + " " + tr(locale, "启用状态")}
-                      className="harness-switch" aria-disabled={!platform || Boolean(savingSection)}
+                      className="harness-switch" disabled={!platform || Boolean(savingSection)}
                       onClick={() => {
                         if (platform) void handleSavePlatform("harness", { acp: { enabled: { [item.id]: !enabled } } }, item.name + (enabled ? " " + tr(locale, "已停用") : " " + tr(locale, "已启用")));
                       }}>

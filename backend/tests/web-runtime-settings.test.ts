@@ -391,6 +391,13 @@ if (chrome) {
       expect(snapshot.prompt).toBe("ja-JP");
       expect(snapshot.text).toContain(tr(id, "存储与密钥"));
       expect(snapshot.text).toContain(tr(id, "界面语言已保存"));
+      await page.setViewport({ width: 320, height: 800 });
+      await page.waitForFunction(() => !document.querySelector(".app-main")!.getAnimations().length);
+      expect(await page.$$eval(".settings-page .panel-head, .harness-table tr", rows =>
+        rows.filter(row => row.scrollWidth > row.clientWidth + 1).map(row => row.textContent))).toEqual([]);
+      expect(await page.$$eval(".harness-table select", fields =>
+        fields.length > 0 && fields.every(field => field.getBoundingClientRect().width >= 110))).toBe(true);
+      await page.setViewport({ width: 1366, height: 800 });
       if (id === "en-US" || id === "zh-CN") {
         await navigate(0);
         await page.waitForSelector(".overview-panel");
@@ -818,7 +825,8 @@ if (chrome) {
       expect(row.fits && row.aligned).toBe(true);
     }
     await page.type(".git-connections input[name=name]","ui-repo");
-    await page.waitForFunction(() => getComputedStyle(document.activeElement!).boxShadow !== "none");
+    await page.waitForFunction(() => document.activeElement?.matches(".git-connections input[name=name]") &&
+      getComputedStyle(document.activeElement).boxShadow !== "none");
     await page.setViewport({width:1366,height:800});
     const created=page.waitForResponse(r=>r.request().method()==="POST"&&r.url().endsWith("/git/repositories"));
     await page.click(".git-connections button[type=submit]");

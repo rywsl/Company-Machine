@@ -194,7 +194,7 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 组件按当前界面语言渲染标题、控件、读屏标签、日期和状态。只对应用定义的文案做一次参数替换，不改写已渲染的 DOM 文本。仅在事项类型、参数和平台模板一致时翻译内置文案。授权工作台使用本地化的授权页签和操作提示。普通网页标题、用户填写的事项内容、用户对话、原始工具输出、未声明字段名和自定义宪法保留原文。内置宪法仅在来源和原文均匹配内置版本时提供译文，保存及签署依据仍为实际提交文本。
 
-输入框、下拉框、文本域和操作按钮跟随明暗主题，键盘操作时提供可见焦点。模型选择、网关端口和对话输入由外层控件显示焦点。复选框与单选框按选项尺寸显示。Git 连接将仓库选择与刷新、名称与新建分别对齐，窄屏允许换行。刷新与提交显示进行中状态，收起令牌区后隐藏一次性令牌。
+输入框、下拉框、文本域和操作按钮跟随明暗主题，键盘操作时提供可见焦点。模型选择、网关端口和对话输入由外层控件显示焦点。复选框与单选框按选项尺寸显示。Git 连接将仓库选择与刷新、名称与新建分别对齐，窄屏允许换行。刷新与提交显示进行中状态，收起令牌区后隐藏一次性令牌。设置页在窄屏将 Harness 名称与运行位置、状态开关分行显示。设置保存期间禁用状态开关。
 
 厂长对话的 `@` 选择器读取当前授权范围的引用树，在浏览器内按界面语言筛选。仅对根节点和直接下属分组中标识与原文匹配的内置文案提供译文。用户节点的名称、摘要及选择后提交的引用保持原样。
 
@@ -335,6 +335,7 @@ Web 回归 `frontend/tests/foreman-draft.test.ts` 的 `named drafts and late str
 
 - 验收：`backend/tests/business-recycle.test.ts#every README language requires its exact recycle confirmation with the original unit name`
 - 验收：`backend/tests/web-runtime-settings.test.ts#settings offer every README language independently with translated browser controls`
+- 验收：`backend/tests/web-runtime-settings.test.ts#web switches through nine languages without rewriting user content or resetting the prompt language`
 - 验收：`backend/tests/web-contract.test.ts#scoped bootstrap exposes language defaults independently of platform editing on both stores`
 - 验收：`backend/tests/api-messages.test.ts#both HTTP servers retain diagnostic payloads and signal localized errors`
 - 验收：`backend/tests/api-messages.test.ts#known failures use exact message variants without scanning successful or untrusted data`

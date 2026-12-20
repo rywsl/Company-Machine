@@ -34,7 +34,7 @@ Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己�
 在仓库根目录执行 `bun start`。首次启动在 `.factory` 初始化 SQLite、文件存储和本地保险箱，不安装浏览器驱动。已有 Web 构建时无需全量安装开发依赖。受限网络可以在启动前设置 `BUN_CONFIG_REGISTRY`。切换运行模式无需重新初始化数据。
 
 - 在「设置 → 运行环境」选择本机、Podman 或 Kiri。新工厂默认使用本机，也可通过 `MAO_CONTAINER_RUNTIME` 指定 `local`、`podman` 或 `kiri`。保存后，新启动的源码 Machine、Web Machine 和 Registry 工位使用所选环境，已运行的应用不会自动迁移。已保存的选择优先于环境变量。
-- 在选择器下方可管理 Harness 的运行位置、安装和升级，配置厂长与 Operator 的参数和凭据，以及设置 [Machine 应用网关](machine-web-gateway.md)。选择 Podman 或 Kiri 时还会显示对应的引擎和出网设置。
+- 在选择器下方可管理 Harness 的运行位置、安装和升级，配置厂长与 Operator 的参数和凭据，以及设置 [Machine 应用网关](machine-web-gateway.md)。窄屏上，运行位置和启用开关显示在对应的 Harness 名称下方。设置保存期间开关暂不可用。选择 Podman 或 Kiri 时还会显示对应的引擎和出网设置。
 - 点击「编辑厂长参数」可在设置页直接配置厂长。关闭面板后仍停留在原处，尚未保存的运行环境设置会保留，厂长对话不会自动打开。
 - 全局切回本机时，已有 Harness 临时在本机执行，原镜像绑定保留。容器模式下可以单独更改某种 Harness 的运行位置。将该行改为本机会同时更新使用它的厂长和 Operator 配置，并清除这些配置的原镜像绑定。
 - 脚本 Operator 默认在 MAO 所在主机上执行。启用异步控制面（`MAO_ASYNC_SQL=1`）后，脚本才跟随所选运行环境。
