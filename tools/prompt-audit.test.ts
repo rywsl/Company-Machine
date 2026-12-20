@@ -8,22 +8,25 @@ import { PromptLibrary } from "../backend/src/prompt-library";
 import { promptResources } from "../backend/src/prompt-resources";
 import { auditPrompts } from "./prompt-audit";
 import { skillMirrors, syncPromptFiles } from "./prompt-index";
+import { testCompiler } from "../frontend/tests/compiler";
+
+const api = testCompiler();
 
 const root = resolve(import.meta.dir, "..");
 const copy = () => new PromptLibrary(promptResources);
 
-test("prompt audit checks the shipped catalog and warns about unreachable prompts without blocking", () => {
+test("prompt audit checks the shipped catalog and warns about unreachable prompts without blocking", async () => {
   const library = copy();
   const orphan = structuredClone(library.get("operator.contract"));
   orphan.id = "operator.unused";
   library.records.set(orphan.id, orphan);
-  const result = auditPrompts(library, root);
+  const result = await auditPrompts(api, library, root);
   expect(result.problems).toEqual([]);
   expect(result.count).toBe(Object.keys(promptResources).length);
   expect(result.warnings).toContain("operator.unused: no static entry point found");
 });
 
-test("prompt audit rejects broken translations, malformed metadata and divergent template inputs", () => {
+test("prompt audit rejects broken translations, malformed metadata and divergent template inputs", async () => {
   const library = copy();
   Reflect.deleteProperty(library.get("capability.machines").content, "ko-KR");
   library.get("capability.operator-skill").content["de-DE"] = "";
@@ -40,7 +43,7 @@ test("prompt audit rejects broken translations, malformed metadata and divergent
   library.get("foreman.sourceTask").dependencies.context = ["sources"];
   Object.assign(library.get("foreman.empty").metadata, { model: "unrequested" });
   Object.assign(library.get("operator.received"), { activation: null });
-  const issues = auditPrompts(library, root).problems.join("\n");
+  const issues = (await auditPrompts(api, library, root)).problems.join("\n");
   for (const fragment of ["capability.machines.content: expected fields", "missing translation de-DE",
     "invalid id or version", "missing natural language description", "behavior.prohibited",
     "unexpected language in en-US", "missing translation zh-CN", "malformed placeholder", "locale placeholder mismatch",
@@ -50,7 +53,7 @@ test("prompt audit rejects broken translations, malformed metadata and divergent
   }
 });
 
-test("prompt audit traces cycles, inline fragments, constructor fields and active role conditions", () => {
+test("prompt audit traces cycles, inline fragments, constructor fields and active role conditions", async () => {
   const library = copy();
   library.get("foreman.identity").dependencies.prompts.push("foreman.contract");
   library.get("operator.task").dependencies.prompts.push("operator.missing", "foreman.identity");
@@ -63,14 +66,14 @@ test("prompt audit traces cycles, inline fragments, constructor fields and activ
   task.dependencies.context.push("invented");
   for (const locale of Object.keys(task.content) as Array<keyof typeof task.content>) task.content[locale] += " {{invented}}";
   library.records.delete("foreman.empty");
-  const issues = auditPrompts(library, root).problems.join("\n");
+  const issues = (await auditPrompts(api, library, root)).problems.join("\n");
   for (const fragment of ["cyclic prompt dependency", "missing prompt dependency operator.missing", "role conflict with foreman.identity",
     "undeclared prompt include foreman.skill-pointer", "contradictory activation skills", "contradictory activation execution.nextAction",
     "facts do not match coordinator", "role conflict with foreman.contract", "invalid when field or value mode",
     "task context must match supplied fields", "missing prompt foreman.empty"]) expect(issues).toContain(fragment);
 });
 
-test("prompt audit requires real declarations, registered operations and available skills for the role", () => {
+test("prompt audit requires real declarations, registered operations and available skills for the role", async () => {
   const library = copy();
   const op = library.get("operator.contract").dependencies;
   op.capabilities.push("operator.skill.nonexistent", "business.graph", "factoryctl unregistered");
@@ -80,7 +83,7 @@ test("prompt audit requires real declarations, registered operations and availab
     { path: "backend/src/../src/operator.ts", symbol: "OperatorCoordinator", purpose: "unsafe path" });
   library.get("foreman.contract").dependencies.capabilities.push("operator.script.start");
   library.get("foreman.currentMessage").dependencies.context.push("missing");
-  const issues = auditPrompts(library, root).problems.join("\n");
+  const issues = (await auditPrompts(api, library, root)).problems.join("\n");
   for (const fragment of ["operator.skill.nonexistent", "operator business.graph", "factoryctl unregistered",
     "unavailable skill mao-foreman", "unavailable skill missing-skill", "platform-contract.ts#renderPrompt",
     "backend/src/../src/operator.ts", "foreman operator.script.start", "missing context field foreman.currentMessage.missing"]) {
@@ -88,14 +91,14 @@ test("prompt audit requires real declarations, registered operations and availab
   }
 });
 
-test("prompt audit detects a stale compiled resource index without writing files", () => {
+test("prompt audit detects a stale compiled resource index without writing files", async () => {
   const temp = mkdtempSync(join(tmpdir(), "mao-prompt-index-"));
   try {
     mkdirSync(join(temp, "prompts"));
     mkdirSync(join(temp, "backend/src"), { recursive: true });
     writeFileSync(join(temp, "backend/src/prompt-resources.ts"), "// old\n");
     writeFileSync(join(temp, "prompts/extra.yaml"), "id: new\n");
-    expect(auditPrompts(copy(), temp).problems).toContain("prompt index: stale, run bun run prompt:index");
+    expect((await auditPrompts(api, copy(), temp)).problems).toContain("prompt index: stale, run bun run prompt:index");
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

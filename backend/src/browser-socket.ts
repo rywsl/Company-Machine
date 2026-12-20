@@ -141,7 +141,7 @@ export const viewerWebSocket = {
   idleTimeout: 0, sendPings: true, maxPayloadLength: 256 * 1024,
   backpressureLimit: 8 * 1024 * 1024, closeOnBackpressureLimit: true,
   open(ws: ViewerSocket) { ws.data.viewer.open(ws); },
-  message(ws: ViewerSocket, message: string | Uint8Array) {
+  message(ws: ViewerSocket, message: string | Uint8Array<ArrayBuffer>) {
     if (!ws.data.executor && Buffer.byteLength(message)>128*1024) return ws.close(1009,"control frame limit");
     ws.data.viewer.receive(message);
   },
@@ -259,7 +259,7 @@ export class WorkbenchViewer {
       else this.socket?.close(1011,"snapshot unavailable");
     }).finally(() => { this.snapshotBusy = false; if (this.dirty && this.socket) this.refresh(); });
   }
-  receive(raw: string | Uint8Array) {
+  receive(raw: string | Uint8Array<ArrayBuffer>) {
     if (typeof raw !== "string" || !this.socket) return this.close(true);
     let m;
     try { m = JSON.parse(raw); } catch { this.close(true); return; }

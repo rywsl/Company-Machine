@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import ts from "../frontend/node_modules/typescript/lib/typescript.js";
+import { type API, ts } from "../frontend/typescript-api";
 import { listFiles } from "../backend/mrl/factory/paths";
 import { loadDocuments, YamlError } from "../backend/mrl/factory/yamlio";
 
@@ -43,11 +43,12 @@ export function registryFixtureNames(root: string): Set<string> {
   return names;
 }
 
-export function registryLiteralProblems(file: string, text: string, names: ReadonlySet<string>): string[] {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+export async function registryLiteralProblems(api: API, file: string, text: string, names: ReadonlySet<string>): Promise<string[]> {
+  await using lease = await api.createSourceFile(file, text);
+  const source = lease.sourceFile;
   const problems: string[] = [];
   const inspect = (node: ts.Node): void => {
-    if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
+    if (ts.isStringLiteralLikeNode(node) || ts.isTemplateLiteralToken(node)) {
       const literal = node.text;
       const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source));
       const location = file + ":" + (line + 1) + ":" + (character + 1);
@@ -60,7 +61,7 @@ export function registryLiteralProblems(file: string, text: string, names: Reado
         }
       }
     }
-    ts.forEachChild(node, inspect);
+    node.forEachChild(inspect);
   };
   inspect(source);
   return problems;

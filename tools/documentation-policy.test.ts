@@ -5,6 +5,9 @@ import { dirname, join } from "node:path";
 import { chapters, exampleProblem, inspectComponents, inspectPages } from "./documentation-policy";
 import { acceptanceProblems, parseAcceptanceReport } from "./spec-consistency";
 import { expected as harnessMatrix } from "../backend/tests/harness-matrix/catalog";
+import { testCompiler } from "../frontend/tests/compiler";
+
+const api = testCompiler();
 
 const roots: string[] = [];
 const doc = "spec/system/demo.md";
@@ -40,47 +43,47 @@ function fixture() {
   write(doc, text);
   write(impl, "export class Run { finish() {} }");
   write(suite, 'describe("run", () => { test("settles a & b", () => {}); });');
-  const check = () => inspectComponents(root, ["demo.md"], new Set([suite]));
+  const check = () => inspectComponents(api, root, ["demo.md"], new Set([suite]));
   return { root, write, text, check };
 }
 
-test("resolves the component against a declaration and an exact literal case", () => {
+test("resolves the component against a declaration and an exact literal case", async () => {
   const { check, write } = fixture();
-  expect(check().problems).toEqual([]);
-  expect(check().cases).toEqual([{ spec: doc, file: suite, name: "settles a & b" }]);
+  expect((await check()).problems).toEqual([]);
+  expect((await check()).cases).toEqual([{ spec: doc, file: suite, name: "settles a & b" }]);
   write(impl, 'export function renamed() { service.finish(); } // function finish() {}');
-  write(suite, '// test("settles a & b")\n test.skip("settles a & b", () => {});');
-  expect(check().problems.join("\n")).toContain("找不到实现声明");
-  expect(check().problems.join("\n")).toContain("找不到验收声明");
+  write(suite, '// test("settles a & b")\n test.skip("settles a & b", async () => {});');
+  expect((await check()).problems.join("\n")).toContain("找不到实现声明");
+  expect((await check()).problems.join("\n")).toContain("找不到验收声明");
 });
 
-test("binds managed Harness preload declarations without accepting arbitrary deployment scripts", () => {
+test("binds managed Harness preload declarations without accepting arbitrary deployment scripts", async () => {
   const { text, check, write } = fixture();
   const path = "deploy/harness/example.mjs";
   write(path, "export function finish() {}");
   write(doc, text.replace(impl, path));
-  expect(check().problems).toEqual([]);
+  expect((await check()).problems).toEqual([]);
   write(path, "export function renamed() {}");
-  expect(check().problems.join("\n")).toContain("找不到实现声明");
+  expect((await check()).problems.join("\n")).toContain("找不到实现声明");
   write("deploy/example.mjs", "export function finish() {}");
   write(doc, text.replace(impl, "deploy/example.mjs"));
-  expect(check().problems.join("\n")).toContain("无效的实现文件");
+  expect((await check()).problems.join("\n")).toContain("无效的实现文件");
 });
 
-test("binds the shipped Operator SDK and validates its declaration without allowing unrelated modules", () => {
+test("binds the shipped Operator SDK and validates its declaration without allowing unrelated modules", async () => {
   const { text, check, write } = fixture();
   const sdk = "backend/src/operator-machine-client.mjs";
   write(sdk, "async function finish() {}");
   write(doc, text.replace(impl, sdk));
-  expect(check().problems).toEqual([]);
+  expect((await check()).problems).toEqual([]);
   write(sdk, "async function renamed() {}");
-  expect(check().problems.join("\n")).toContain("找不到实现声明");
+  expect((await check()).problems.join("\n")).toContain("找不到实现声明");
   write("backend/src/other.mjs", "function finish() {}");
   write(doc, text.replace(impl, "backend/src/other.mjs"));
-  expect(check().problems.join("\n")).toContain("无效的实现文件");
+  expect((await check()).problems.join("\n")).toContain("无效的实现文件");
 });
 
-test("rejects wrong chapters, illustrative bindings and tests outside the mapped suite", () => {
+test("rejects wrong chapters, illustrative bindings and tests outside the mapped suite", async () => {
   const { text, check, write } = fixture();
   for (const invalid of [
     text.replace(sourceBinding, "```md\n" + sourceBinding + "\n```"),
@@ -92,13 +95,13 @@ test("rejects wrong chapters, illustrative bindings and tests outside the mapped
     text + "\n## 10. 历史约定",
   ]) {
     write(doc, invalid);
-    expect(check().problems.length).toBeGreaterThan(0);
+    expect((await check()).problems.length).toBeGreaterThan(0);
   }
 });
 
-test("a passing sibling or a same-named test in a different file cannot cover a missing case", () => {
+test("a passing sibling or a same-named test in a different file cannot cover a missing case", async () => {
   const { root, check } = fixture();
-  const spec = { mappedFiles: new Set([suite]), bindings: check() };
+  const spec = { mappedFiles: new Set([suite]), bindings: await check() };
   const report = '<testcase name="settles a &amp; b" classname="run" file="backend\\tests\\work.test.ts"/>';
   const parsed = parseAcceptanceReport(root, report);
   expect(acceptanceProblems(spec, parsed)).toEqual([]);

@@ -274,6 +274,13 @@ test("redirects, streaming request bodies, SSE and WebSocket stay on approved ro
       websocket.addEventListener("error", () => reject(new Error("WebSocket failed")));
     });
     expect(received).toEqual(["opened", "ping"]);
+    websocket.binaryType = "arraybuffer";
+    const frame = new Promise<ArrayBuffer>((resolve, reject) => {
+      websocket.addEventListener("message", event => resolve(event.data), { once: true });
+      websocket.addEventListener("close", () => reject(new Error("WebSocket closed before binary echo")), { once: true });
+    });
+    websocket.send(new Uint8Array([1, 0, 255, 254, 2]).subarray(1, 4));
+    expect([...new Uint8Array(await frame)]).toEqual([0, 255, 254]);
     expect(websocket.protocol).toBe("echo");
     const disconnected = new Promise<number>(resolve => websocket.addEventListener("close", event => resolve(event.code), { once: true }));
     gateway.replace({ routes: [], sharedPort });

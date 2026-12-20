@@ -1,3 +1,4 @@
+import type { API } from "../frontend/typescript-api";
 import { readFileSync, readdirSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { listFiles } from "../backend/mrl/factory/paths";
@@ -29,7 +30,7 @@ function codeWords(source: string, pattern: RegExp): Set<string> {
   return new Set([...source.matchAll(pattern)].map((match) => match[1]));
 }
 
-export function inspectSpecifications(root: string) {
+export async function inspectSpecifications(api: API, root: string) {
   const problems: string[] = [];
   const files = readdirSync(join(root, "spec/system"))
     .filter((file) => file.endsWith(".md") && file !== "README.md").sort();
@@ -89,7 +90,7 @@ export function inspectSpecifications(root: string) {
     }
   }
 
-  const bindings = inspectComponents(root, files, mappedFiles);
+  const bindings = await inspectComponents(api, root, files, mappedFiles);
   problems.push(...bindings.problems, ...documentationProblems(root, files));
   return {
     problems,
@@ -101,7 +102,7 @@ export function inspectSpecifications(root: string) {
   };
 }
 
-export function activePolicyProblems(root: string): string[] {
+export async function activePolicyProblems(api: API, root: string): Promise<string[]> {
   const problems: string[] = [];
   const sources = ["backend/src", "backend/runtime", "backend/mrl"];
   const transpiler = new Bun.Transpiler({ loader: "ts", trimUnusedImports: false });
@@ -113,7 +114,7 @@ export function activePolicyProblems(root: string): string[] {
     for (const file of listFiles(join(root, path)).filter((file) => file.endsWith(".ts") && !file.endsWith(".test.ts"))) {
       productionFiles.push(file);
       const source = readFileSync(file, "utf8");
-      problems.push(...registryLiteralProblems(relativePath(root, file), source, fixtureNames));
+      problems.push(...await registryLiteralProblems(api, relativePath(root, file), source, fixtureNames));
       for (const entry of transpiler.scanImports(source)) {
         if (entry.path.startsWith(".")) {
           const target = relativePath(root, resolve(file, "..", entry.path));
@@ -129,7 +130,7 @@ export function activePolicyProblems(root: string): string[] {
       }
     }
   }
-  problems.push(...modulePolicyProblems(root, productionFiles));
+  problems.push(...await modulePolicyProblems(api, root, productionFiles));
   problems.push(...sqlPolicyProblems(root, productionFiles));
   for (const path of ["backend", "tools", "tests"]) {
     for (const file of listFiles(join(root, path)).filter((file) => file.endsWith(".py"))) {
@@ -164,7 +165,7 @@ export function parseAcceptanceReport(root: string, source: string): AcceptanceC
   return cases;
 }
 
-export function acceptanceProblems(spec: { mappedFiles: Set<string>; bindings: Pick<ReturnType<typeof inspectComponents>, "cases"> }, cases: AcceptanceCase[]): string[] {
+export function acceptanceProblems(spec: { mappedFiles: Set<string>; bindings: Pick<Awaited<ReturnType<typeof inspectComponents>>, "cases"> }, cases: AcceptanceCase[]): string[] {
   const failures = cases.filter((item) => !item.passed).map(({ file, name }) => `${file}::${name} 失败或跳过`);
   const results = new Map<string, Map<string, number>>();
   for (const { file, name, passed } of cases) {

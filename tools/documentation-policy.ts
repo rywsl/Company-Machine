@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import ts from "../frontend/node_modules/typescript/lib/typescript.js";
+import { type API, ts } from "../frontend/typescript-api";
 import { listFiles } from "../backend/mrl/factory/paths";
 import { factoryCommands } from "../backend/src/cli";
 import { isStationFlag, isStationScope } from "../backend/src/station-cli";
@@ -40,8 +40,8 @@ export function markdown(source: string) {
 
 // Use declarations and literal Bun tests. A comment, call site or string containing
 // the same name must never satisfy a reference to removed code.
-function declarations(path: string, source: string) {
-  const tree = ts.createSourceFile(path, source, ts.ScriptTarget.Latest);
+async function declarations(api: API, path: string, source: string) {
+  await using lease = await api.createSourceFile(path, source);
   const names = new Set<string>();
   const visit = (node: ts.Node) => {
     if (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node) || ts.isMethodDeclaration(node)
@@ -51,14 +51,14 @@ function declarations(path: string, source: string) {
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)
       && ["test", "it"].includes(node.expression.text) && node.arguments.length >= 2
-      && ts.isStringLiteralLike(node.arguments[0])) names.add("#" + node.arguments[0].text);
-    ts.forEachChild(node, visit);
+      && ts.isStringLiteralLikeNode(node.arguments[0])) names.add("#" + node.arguments[0].text);
+    node.forEachChild(visit);
   };
-  visit(tree);
+  visit(lease.sourceFile);
   return names;
 }
 
-export function inspectComponents(root: string, files: string[], mapped: Set<string>) {
+export async function inspectComponents(api: API, root: string, files: string[], mapped: Set<string>) {
   const problems: string[] = [];
   const cases: Binding[] = [];
   const implementations: Binding[] = [];
@@ -94,7 +94,7 @@ export function inspectComponents(root: string, files: string[], mapped: Set<str
           problems.push(spec + ": 无效的" + parts[1] + "文件 " + file);
           continue;
         }
-        if (!symbols.has(file)) symbols.set(file, declarations(file, read(root, file)));
+        if (!symbols.has(file)) symbols.set(file, await declarations(api, file, read(root, file)));
         if (!symbols.get(file)!.has((test ? "#" : "") + name)) {
           problems.push(spec + ": 找不到" + parts[1] + "声明 " + file + "#" + name);
           continue;
@@ -108,7 +108,7 @@ export function inspectComponents(root: string, files: string[], mapped: Set<str
   return { problems, cases, implementations };
 }
 
-const flags = (command: string) => command.match(/--[a-z][\w-]*/g) ?? [];
+const flags = (command: string): string[] => command.match(/--[a-z][\w-]*/g) ?? [];
 const mrlCommands = mrlUsage.split("\n").filter(line => /^  [a-z]/.test(line)).map(line => line.trim());
 
 function factoryProblem(args: string[]) {

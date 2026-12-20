@@ -3,8 +3,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { modulePolicyProblems } from "./module-policy";
+import { testCompiler } from "../frontend/tests/compiler";
 
-function scan(files: Record<string, string>): string[] {
+const api = testCompiler();
+
+async function scan(files: Record<string, string>): Promise<string[]> {
   const root = mkdtempSync(join(tmpdir(), "mao-module-policy-"));
   try {
     const paths = Object.entries(files).map(([name, source]) => {
@@ -13,12 +16,12 @@ function scan(files: Record<string, string>): string[] {
       writeFileSync(file, source, "utf8");
       return file;
     });
-    return modulePolicyProblems(root, paths);
+    return await modulePolicyProblems(api, root, paths);
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
-test("reports imported object mutations without confusing local variables for imports", () => {
-  expect(scan({
+test("reports imported object mutations without confusing local variables for imports", async () => {
+  expect(await scan({
     "backend/src/config.ts": "export default { value: 0 }; export const config = { value: 0, nested: { flag: true } };",
     "backend/src/service.ts": [
       'import setting, { config as shared } from "./config";',
@@ -33,8 +36,8 @@ test("reports imported object mutations without confusing local variables for im
   })).toEqual([2, 3, 4, 5, 6].map((line) => `backend/src/service.ts:${line}:${line === 4 ? 8 : 1} 控制面禁止修改导入对象`));
 });
 
-test("reports bracket and reflection access to other classes' private members", () => {
-  expect(scan({
+test("reports bracket and reflection access to other classes' private members", async () => {
+  expect(await scan({
     "backend/src/config.ts": [
       'export class Config {',
       '  private secret = "x";',
@@ -54,8 +57,8 @@ test("reports bracket and reflection access to other classes' private members", 
   })).toEqual([3, 4, 5, 6].map((line) => `backend/src/service.ts:${line}:1 控制面禁止绕过私有成员 secret 的访问边界`));
 });
 
-test("reserves stdout for CLI and executable entrypoints while permitting stderr diagnostics", () => {
-  expect(scan({
+test("reserves stdout for CLI and executable entrypoints while permitting stderr diagnostics", async () => {
+  expect(await scan({
     "backend/src/cli.ts": 'console.log("command result"); process.stdout.write("result");',
     "backend/src/library.ts": [
       'import { log as print } from "node:console";',
@@ -74,8 +77,8 @@ test("reserves stdout for CLI and executable entrypoints while permitting stderr
     `backend/src/library.ts:${line}:${col} 控制面标准输出仅用于命令行和进程入口`));
 });
 
-test("reserves wall time, elapsed time, ID randomness and cwd for their boundaries", () => {
-  const problems = scan({
+test("reserves wall time, elapsed time, ID randomness and cwd for their boundaries", async () => {
+  const problems = await scan({
     "backend/src/legacy/foundation.ts": 'import { randomUUID } from "node:crypto"; Date.now(); randomUUID();',
     "backend/src/legacy/factoryctl.ts": 'import { randomUUID } from "node:crypto"; performance.now(); randomUUID();',
     "backend/src/vault.ts": 'import { randomBytes } from "node:crypto"; randomBytes(32);',
@@ -101,8 +104,8 @@ test("reserves wall time, elapsed time, ID randomness and cwd for their boundari
   ]);
 });
 
-test("checks explicit UTF-8, explained catch blocks, and the archived SQLite version boundary", () => {
-  const problems = scan({
+test("checks explicit UTF-8, explained catch blocks, and the archived SQLite version boundary", async () => {
+  const problems = await scan({
     "backend/src/library.ts": [
       'import { readFileSync, writeFileSync as save } from "node:fs";',
       'const bytes = readFileSync("bytes");',

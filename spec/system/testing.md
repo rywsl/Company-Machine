@@ -11,6 +11,7 @@
 - 实现：`tools/acceptance-git-fixture.ts#prepareAcceptanceGitFixture`
 - 实现：`tools/spec-consistency.ts#inspectSpecifications`
 - 实现：`tools/spec-consistency.ts#acceptanceProblems`
+- 实现：`tools/module-policy.ts#modulePolicyProblems`
 - 实现：`tools/documentation-policy.ts#inspectComponents`
 - 实现：`tools/prompt-audit.ts#auditPrompts`
 - 实现：`tools/prompt-index.ts#syncPromptFiles`
@@ -27,6 +28,8 @@
 ## 5. 行为
 
 类型检查、Vite 开发服务和发布构建在执行包内命令时指定 `--bun`，即使系统已安装 Node，带 Node 启动声明的工具也使用 Bun 执行。
+
+文档、模块策略、提示词与界面文案检查使用前端工作区的 TypeScript 7 原生编译器。检查通过异步接口读取语法树和符号，等待全部诊断完成后释放编译器。安装依赖时须保留当前平台的 TypeScript 二进制包。
 
 1. 检查组件、手册、MRL 诊断与标准库、Factory Profile 输入关系、测试清单。按目录收集验收文件，不从文档中拼接待执行命令。
 2. 分片运行验收，合并 JUnit，检查绑定用例真实通过。启动分片前为无头浏览器用例定位 `MAO_TEST_CHROME`、系统浏览器或已核验的本机缓存，未找到则提前报错。仅显式传入 `MAO_TEST_CHROME` 时同时启用额外的有界面桌面授权用例。这项要求仅用于仓库验收。验收分片中每个用例默认限时 15 秒，以容纳并行归档与恢复的磁盘开销。用例显式指定的时限优先。`tests/fakes` 提供转录、校验器与上游替身。Machine 产物验收覆盖直接写入被拒、授权、来源证明、重试及私有修订。

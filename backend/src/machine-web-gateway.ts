@@ -314,7 +314,7 @@ class MachineSocketProxy {
     if (socket && (socket.getBufferedAmount() > 4 * 1024 * 1024 || socket.send(message) === 0)) this.revoke();
   }
 
-  receive(message: string | Uint8Array) {
+  receive(message: string | Uint8Array<ArrayBuffer>) {
     if (this.upstream.readyState !== WebSocket.OPEN || this.upstream.bufferedAmount > 4 * 1024 * 1024) return this.revoke();
     this.upstream.send(message);
   }

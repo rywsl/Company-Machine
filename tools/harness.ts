@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { API } from "../frontend/typescript-api";
 import { runMrlConformance } from "./mrl-conformance";
 import { prepareAcceptanceGitFixture } from "./acceptance-git-fixture";
 import { acceptanceProblems, acceptanceRoots, activePolicyProblems, inspectSpecifications, parseAcceptanceReport } from "./spec-consistency";
@@ -93,7 +94,7 @@ async function runAcceptanceShard(files: string[], report: string, json: boolean
   return files.length;
 }
 
-async function acceptance(spec: ReturnType<typeof inspectSpecifications>, json: boolean) {
+async function acceptance(spec: Awaited<ReturnType<typeof inspectSpecifications>>, json: boolean) {
   const directory = mkdtempSync(join(tmpdir(), "mao-acceptance-"));
   try {
     const env = prepareAcceptanceGitFixture(directory);
@@ -119,7 +120,7 @@ async function acceptance(spec: ReturnType<typeof inspectSpecifications>, json: 
   }
 }
 
-function verifyMrl(spec: ReturnType<typeof inspectSpecifications>) {
+function verifyMrl(spec: Awaited<ReturnType<typeof inspectSpecifications>>) {
   const mrl = runMrlConformance(root, spec.kernelCodes);
   const unwitnessedRules = spec.diagnosticRules.filter((rule) => !mrl.coveredRules[rule.file + ":" + rule.line]);
   return { mrl, unwitnessedRules };
@@ -129,7 +130,7 @@ function checkBackendTypes(json: boolean): void {
   run("后端 TypeScript", [process.execPath, "--bun", "run", "--cwd", "frontend", "tsc", "--noEmit", "-p", "../backend/tsconfig.json", "--pretty", "false"], json);
 }
 
-function verifyParity(spec: ReturnType<typeof inspectSpecifications>, caseCount: number, json: boolean): number {
+function verifyParity(spec: Awaited<ReturnType<typeof inspectSpecifications>>, caseCount: number, json: boolean): number {
   const { mrl, unwitnessedRules } = verifyMrl(spec);
   const checks = {
     mrl,
@@ -148,6 +149,13 @@ function verifyParity(spec: ReturnType<typeof inspectSpecifications>, caseCount:
     || checks.kernelRulesWithoutExecutionEvidence.length || checks.policyMigrationRemaining.length ? 1 : 0;
 }
 
+async function checkPolicies(docsOnly: boolean) {
+  await using api = new API();
+  const spec = await inspectSpecifications(api, root);
+  reportProblems([...spec.problems, ...(docsOnly ? [] : await activePolicyProblems(api, root))]);
+  return spec;
+}
+
 async function main(): Promise<number> {
   const [command = "verify", ...args] = Bun.argv.slice(2);
   const json = args.length === 1 && args[0] === "--json";
@@ -155,8 +163,7 @@ async function main(): Promise<number> {
     console.error("bun run tools/harness.ts <docs|acceptance|verify|parity [--json]>");
     return 2;
   }
-  const spec = inspectSpecifications(root);
-  reportProblems([...spec.problems, ...(command === "docs" ? [] : activePolicyProblems(root))]);
+  const spec = await checkPolicies(command === "docs");
   if (!json) console.error(`✔ 活动规范一致性（${spec.componentSpecs} 个组件、${spec.mappedFiles.size} 个验收文件、${spec.bindings.implementations.length} 个实现绑定、${spec.bindings.cases.length} 个用例绑定）`);
   if (command === "docs") return 0;
   const caseCount = await acceptance(spec, json);

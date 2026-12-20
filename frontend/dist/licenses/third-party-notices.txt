@@ -9,8 +9,8 @@ of components used by an individual frontend build may vary.
 Package and version                 Declared license              Text
 ------------------------------------------------------------------------------
 @vscode/diff@0.0.2-145              MIT                           [01]
-@xyflow/react@13.0.2                MIT                           [02]
-@xyflow/system@1.0.0                MIT                           [02]
+@xyflow/react@13.1.0                MIT                           [02]
+@xyflow/system@1.0.2                MIT                           [02]
 classcat@5.0.5                      MIT                           [03]
 d3-color@3.1.1                      ISC                           [04]
 d3-dispatch@3.0.2                   ISC                           [04]
@@ -70,8 +70,8 @@ DOMPurify 3.4.17 | (c) Cure53 and other contributors | Released under the Apache
 
 ==============================================================================
 [02]
-@xyflow/react@13.0.2  /  LICENSE
-@xyflow/system@1.0.0  /  LICENSE
+@xyflow/react@13.1.0  /  LICENSE
+@xyflow/system@1.0.2  /  LICENSE
 ==============================================================================
 
 MIT License

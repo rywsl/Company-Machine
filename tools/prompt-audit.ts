@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import ts from "../frontend/node_modules/typescript/lib/typescript.js";
+import { API, ts } from "../frontend/typescript-api";
 import { browserCapabilityOperations, machineBrowserActions, sessionBrowserActions } from "../backend/src/browser-capabilities";
 import { factoryCommands } from "../backend/src/cli";
 import { machineDevelopmentOperations } from "../backend/src/machine-development";
@@ -29,7 +29,7 @@ const same = (a: Iterable<string>, b: Iterable<string>) => JSON.stringify([...a]
 const read = (root: string, path: string) => readFileSync(join(root, path), "utf8").replaceAll("\r\n", "\n");
 const safeSource = /^backend\/(?:[\w.-]+\/)*[\w.-]+\.(?:ts|mjs)$/;
 
-function inspectCode(root: string, library: PromptLibrary) {
+async function inspectCode(api: API, root: string, library: PromptLibrary) {
   const declarations = new Map<string, Set<string>>();
   const roots = new Set<string>();
   const calls: { path: string; id: string; fields?: string[] }[] = [];
@@ -58,12 +58,14 @@ function inspectCode(root: string, library: PromptLibrary) {
     }
   }
   for (const path of files) {
-    let source: ts.SourceFile;
+    let content: string;
     try {
       const local = relative(realpathSync(root), realpathSync(resolve(root, path))).replaceAll("\\", "/");
       if (!local.startsWith("backend/")) continue;
-      source = ts.createSourceFile(path, read(root, path), ts.ScriptTarget.Latest, true);
+      content = read(root, path);
     } catch { continue; } // An unresolved file cannot satisfy any code dependency.
+    await using lease = await api.createSourceFile(path, content);
+    const source = lease.sourceFile;
     const names = new Set<string>();
     declarations.set(path, names);
     const composition = path === "backend/src/prompt-composition.ts";
@@ -73,12 +75,12 @@ function inspectCode(root: string, library: PromptLibrary) {
         || ts.isInterfaceDeclaration(node) || ts.isEnumDeclaration(node)) {
         if (node.name && ts.isIdentifier(node.name)) names.add(node.name.text);
       }
-      if (ts.isStringLiteralLike(node) && library.records.has(node.text) && !ts.isLiteralTypeNode(node.parent)) roots.add(node.text);
+      if (ts.isStringLiteralLikeNode(node) && library.records.has(node.text) && !ts.isLiteralTypeNode(node.parent)) roots.add(node.text);
       if (composition && ts.isFunctionDeclaration(node)) {
         const role = roles.find(role => node.name?.text === role + "Contract");
         const type = node.parameters[1]?.type;
         if (role && type && ts.isTypeLiteralNode(type)) for (const field of type.members) {
-          if (!ts.isPropertySignature(field) || !ts.isIdentifier(field.name) || !field.type) continue;
+          if (!ts.isPropertySignatureDeclaration(field) || !ts.isIdentifier(field.name) || !field.type) continue;
           if (field.type.kind === ts.SyntaxKind.BooleanKeyword) domains[role].set(field.name.text, [true, false]);
           if (ts.isUnionTypeNode(field.type)) domains[role].set(field.name.text, field.type.types.flatMap(t =>
             ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal) ? [t.literal.text] : []));
@@ -98,10 +100,10 @@ function inspectCode(root: string, library: PromptLibrary) {
           const key = node.arguments[name === "promptText" ? 1 : 0];
           const input = node.arguments[name === "operatorFeedback" ? 1 : 2];
           const fields = !input ? [] : ts.isObjectLiteralExpression(input) && !input.properties.some(ts.isSpreadAssignment)
-            ? input.properties.flatMap(p => p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? [p.name.text] : []) : undefined;
+            ? input.properties.flatMap(p => "name" in p && p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? [p.name.text] : []) : undefined;
           const capture = (v: ts.Expression) => {
             if (ts.isConditionalExpression(v)) { capture(v.whenTrue); capture(v.whenFalse); }
-            if (!ts.isStringLiteralLike(v)) return;
+            if (!ts.isStringLiteralLikeNode(v)) return;
             const id = (name === "operatorFeedback" ? "operator." : "") + v.text;
             roots.add(id);
             calls.push({ path, id, fields });
@@ -120,7 +122,7 @@ function inspectCode(root: string, library: PromptLibrary) {
               : ts.isStringLiteral(first) && first.text === key);
             const inputs = node.arguments[task ? 2 : 3];
             if (role && inputs && ts.isObjectLiteralExpression(inputs)) for (const property of inputs.properties) {
-              if (property.name && ts.isIdentifier(property.name)) (task ? taskFields : contractFields)[role].add(property.name.text);
+              if ("name" in property && property.name && ts.isIdentifier(property.name)) (task ? taskFields : contractFields)[role].add(property.name.text);
             }
           }
         }
@@ -135,7 +137,7 @@ function inspectCode(root: string, library: PromptLibrary) {
           || path.endsWith("/legacy/change-review.ts") && ["op", "type"].includes(key)
           || path.endsWith("/acp.ts") && key === "method" && value.startsWith("mao.")) auxiliary.add(value);
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
     visit(source);
   }
@@ -146,7 +148,7 @@ function inspectCode(root: string, library: PromptLibrary) {
   return { roots, calls, declarations, domains, taskFields, contractFields, foreman, operator, auxiliary };
 }
 
-export function auditPrompts(library: PromptLibrary = prompts, root = process.cwd()): { problems: string[]; warnings: string[]; count: number } {
+export async function auditPrompts(api: API, library: PromptLibrary = prompts, root = process.cwd()): Promise<{ problems: string[]; warnings: string[]; count: number }> {
   const problems: string[] = [], warnings: string[] = [];
   const report = (where: string, issue: string) => { problems.push(where + ": " + issue); };
   const shape = (where: string, value: unknown, keys: readonly string[]) => {
@@ -166,7 +168,7 @@ export function auditPrompts(library: PromptLibrary = prompts, root = process.cw
   try {
     if (promptIndex(root) !== read(root, "backend/src/prompt-resources.ts")) report("prompt index", "stale, run bun run prompt:index");
   } catch { report("prompt index", "missing or invalid files"); }
-  const code = inspectCode(root, library);
+  const code = await inspectCode(api, root, library);
   for (const mirror of skillMirrors) {
     code.roots.add(mirror.id);
     const record = library.records.get(mirror.id);
@@ -359,7 +361,8 @@ export function auditPrompts(library: PromptLibrary = prompts, root = process.cw
 }
 
 if (import.meta.main) {
-  const result = auditPrompts();
+  await using api = new API();
+  const result = await auditPrompts(api);
   console.log(JSON.stringify(result, null, 2));
   if (result.problems.length) process.exitCode = 1;
 }
