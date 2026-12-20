@@ -144,6 +144,14 @@ Operator 的原生工具只能对当前领取且已有权限的操作申请单�
 
 Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查询 `browser.session.capabilities`。网页 Machine 则用 `machineId` 查询 `machine.browser.capabilities`。按 `actions` 中的完整操作名和 `required` 调用。恢复暂停的 Machine 时请沿用原请求编号和输入。
 
+在授权会话或等待接管的网页 Machine 上，`browser.session.observe` 和 `machine.browser.observe` 保留当前页面结构 `page`。宿主通过 `browserPerception` 接入 MCU 原生视觉模型并授权后，普通观察默认附带 `perception`，其中 `source: "fused"` 表示融合网页结构和视觉结果。可用它核对工具栏和画布区域。匹配到网页控件时，`index` 对应 `page.elements` 的下标，可同时读到已核准的标注。感知对象标有 `can_act: false`，操作仍走原有授权流程。未启用、未获准或页面出现验证码时，普通观察不附加该视图。
+
+脚本用 `const tab = browserPage(target)` 绑定原目标。调用 `await tab.observe()` 读取完整结果，`await tab.snapshot()` 仅返回 `page`。只需当前网页结构时用 `await tab.observe({source: "browser"})` 跳过 MCU 采集。直接调用邮箱时将同样的选项放在 `perception` 字段中。
+
+从返回的 `perception` 取出 `viewId` 和 `frame`，用 `await tab.observe({source: "vision", viewId, frame, details: true})` 复读同帧视觉细节。`perception.retained` 为真时，只有 `perception` 对应历史画面，`page` 仍是当前页面。细节和裁图要求 `quality: "exact"`。取得独立像素授权后可加 `region: [left, top, right, bottom]`，按原图像素计，右、下边界不包含在内。相对当前尝试邮箱的 PNG 路径见 `perception.attachment.path`。
+
+复读不会延长保留期，也不会把当前标注套用到旧帧。请在同一尝试、原授权会话或暂停调用、原标签页和文档内使用。遇到 `BROWSER_PERCEPTION_EXPIRED` 时重新观察，`BROWSER_PERCEPTION_DENIED` 时停止读取受限画面。不要用历史帧标注当前控件或确认业务结果。
+
 宿主启用控件经验后，读取页面可在 `page.elements[i].annotations` 中看到已核准的用途、适用条件和核验方法。记录限定在当前业务系统、项目、工位与站点。普通观察不会主动发消息，也不会替你点击。仍应核对实际业务回执。
 
 宿主可以选用 Rust 图标匹配。启用前须指定可信动态库，分别授权图标读取和经验采纳。只有能与页面正文分离、具备实际控件框且处于允许范围内的图标才适合提取原型。图标移位后仍可能匹配。出现相互矛盾的解释或视觉证据不足时，请重新查看当前画面。
