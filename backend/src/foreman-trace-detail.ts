@@ -156,6 +156,23 @@ function contentEvidence(content: unknown[]) {
 
 type ToolContext = { private: boolean; path?: string };
 
+// Shell transports can split a single mailbox invocation across a command, output deltas and a final result.
+export function privateA2ATool() {
+  const calls = new Set<string>();
+  return (event: HarnessEvent) => {
+    if (event.type !== "tool.started" && event.type !== "tool.finished" && event.type !== "raw") return false;
+    const meta = event.metadata ?? event.raw ?? {};
+    const update = object(meta.update ?? meta.item ?? meta);
+    const action = { ...object(update.toolCall ?? update.tool_call), ...object(update.toolCallUpdate ?? update.tool_call_update), ...update };
+    const id = text(action.toolCallId, action.tool_call_id, action.callId, action.call_id, action.id, meta.toolCallId, meta.callId);
+    if (id && calls.has(id)) return true;
+    const input = action.rawInput ?? action.input ?? action.arguments ?? action.args ?? action.command ?? action.cmd ?? action.title;
+    if (input === undefined || !/\ba2a\.(?:send|get|list|review)\b/.test(JSON.stringify(input))) return false;
+    if (id) calls.add(id);
+    return true;
+  };
+}
+
 export function foremanTraceCapture(redact: Redact) {
   const contexts = new Map<string, ToolContext>();
   return (event: HarnessEvent) => harnessForemanTraceDetail(event, redact, contexts);
@@ -203,7 +220,7 @@ export function harnessForemanTraceDetail(event: HarnessEvent, redact?: Redact, 
   const context = callId ? contexts?.get(callId) : undefined;
   const reportedPath = text(inputFields.path, inputFields.filePath, inputFields.file_path, action.path, context?.path);
   const restricted = context?.private || reportedPath !== undefined && privateFile.test(reportedPath)
-    || Boolean(command && (privateFile.test(command) || credentialCommand.test(command) || command.includes("browser.authorization.")))
+    || Boolean(command && (privateFile.test(command) || credentialCommand.test(command) || command.includes("browser.authorization.") || command.includes("a2a.")))
     || Boolean(patch && sensitivePatch(patch)) || reported.some(file => Boolean(file.path && privateFile.test(file.path)));
   if (callId && (restricted || reportedPath)) contexts?.set(callId, { private: Boolean(restricted), path: reportedPath });
   const before = text(inputFields.oldText, inputFields.old_string, inputFields.old_text);
@@ -233,6 +250,7 @@ export function harnessForemanTraceDetail(event: HarnessEvent, redact?: Redact, 
 }
 
 export function foremanMailboxTraceDetail(op: string, args: unknown, result: unknown, redact?: Redact): TraceDetail | undefined {
+  if (op.startsWith("a2a.")) return;
   const request = object(args);
   const response = object(result);
   if (op.startsWith("browser.authorization.")) {

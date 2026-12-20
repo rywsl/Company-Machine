@@ -42,9 +42,12 @@ function toolScope(request: HarnessSessionRequest, call: Record<string, unknown>
       return "covered";
     }
     if (Object.keys(input).length === 1 && request.operatorMailbox && request.platformContractRoot
-      && Array.isArray(command) && command.length === 3 && command[0] === "bun"
-      && command[1] === platformContractTarget + "/machine.mjs"
-      && ["machine.list", "operator.task.get", "tool.list", "browser.session.list"].includes(command[2])) return "covered";
+      && Array.isArray(command) && command[0] === "bun" && command[1] === platformContractTarget + "/machine.mjs") {
+      if (command.length === 3 && ["machine.list", "operator.task.get", "tool.list", "browser.session.list", "a2a.list"].includes(command[2])) return "covered";
+      if (command.length === 4 && ["a2a.list", "a2a.send", "a2a.get", "a2a.review"].includes(command[2])) {
+        try { if (record(JSON.parse(command[3]))) return "covered"; } catch { return; }
+      }
+    }
     return;
   }
   if (call.kind !== "edit" && call.kind !== "read") return;

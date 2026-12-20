@@ -15,7 +15,7 @@ export function isDeploymentVaultReference(ref: string, provider: "local" | "ope
   const namespace = provider === "openbao"
     ? key.split("/").find((segment) => segment && segment !== ".")
     : key.split("/", 1)[0];
-  return namespace === "shadow" || namespace === "kms";
+  return namespace === "shadow" || namespace === "kms" || namespace === "a2a";
 }
 
 export interface VaultAccess {

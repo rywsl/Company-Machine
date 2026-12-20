@@ -1051,6 +1051,75 @@ describe("official Harness boundary", () => {
     expect(events[2]).toMatchObject({ sessionId: "session", metadata: { kind: "report" } });
   });
 
+  test("keeps external A2A Foreman launches out of autonomous CLI and ACP modes", async () => {
+    const request = { ...acpRequest, externalForeman: true, trustedForeman: true, foremanManagement: true,
+      nativeToolPassthrough: true, foremanResearch: true, foremanMailbox: "/host/box",
+      containerImage: "local/foreman@sha256:" + "a".repeat(64) };
+    const cli = (runtime: string) => officialCliInvocation(officialHarness(runtime)!, request);
+    expect(cli("claude-code")).not.toContain("--dangerously-skip-permissions");
+    expect(cli("zcode")).toContain("guarded");
+    expect(cli("codex")).not.toContain("--dangerously-bypass-approvals-and-sandbox");
+    expect(cli("codex")).not.toContain("--search");
+    expect(cli("codex")).toContain('sandbox_workspace_write.writable_roots=["/mao/foreman/requests"]');
+    expect(cli("codex")).toContain("sandbox_workspace_write.network_access=false");
+    const init = frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } });
+    const end = frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+    const mode = { id: "mode", category: "mode", currentValue: "agent-full-access", options: [{ value: "agent" }, { value: "agent-full-access" }] };
+    const created = frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", configOptions: [mode] } });
+    const fixture = terminalFixture([init, created,
+      frame({ jsonrpc: "2.0", id: 4, result: { configOptions: [{ ...mode, currentValue: "agent" }] } }), end], false, officialHarness("codex")!);
+    await collectPrompt(await fixture.transport.start(request));
+    expect(fixture.spawnedEnv()?.INITIAL_AGENT_MODE).toBe("agent");
+    expect(fixture.writes[1].params?.additionalDirectories).toEqual(["/mao/foreman/requests"]);
+    expect(fixture.writes[2]).toMatchObject({ method: "session/set_config_option", params: { configId: "mode", value: "agent" } });
+    const failed = terminalFixture([init, created,
+      frame({ jsonrpc: "2.0", id: 4, result: { configOptions: [mode] } })], false, officialHarness("codex")!);
+    await expect(failed.transport.start(request)).rejects.toThrow("requested=agent, actual=agent-full-access");
+    expect(failed.writes.some(({ method }) => method === "session/prompt")).toBe(false);
+    const argv: string[] = [];
+    const kimi = new AcpTransport(officialHarness("kimi-code")!, args => {
+      argv.push(...args);
+      return { stdout: new ReadableStream({ start(controller) {
+        for (const chunk of [init, frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s" } }), end]) controller.enqueue(chunk);
+        controller.close();
+      } }), stdin: { write() {} }, kill() {} };
+    });
+    await collectPrompt(await kimi.start(request));
+    expect(argv).not.toContain("--auto");
+  });
+
+  test("approves only single scoped A2A Foreman mailbox commands through ACP", async () => {
+    const helper = "/factory/ctl/platform/foreman-mailbox.mjs";
+    const review = ["bun", helper, "a2a.review", JSON.stringify({ peer: "p", verdict: "positive", reason: "verified" })];
+    const run = 'bun "$MAO_PLATFORM_CONTRACT_ROOT/foreman-mailbox.mjs" business.run \'{"systemId":"factory"}\'';
+    const ask = (id: number, command: unknown, sessionId = "s", toolCallId = String(id), kind = "allow_once", extra = {}) =>
+      frame({ jsonrpc: "2.0", id, method: "session/request_permission", params: { sessionId,
+        toolCall: { kind: "execute", toolCallId, rawInput: { command, ...extra } },
+        options: [{ kind, optionId: "allow" }, { kind: "reject_once", optionId: "deny" }],
+      } });
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s" } }),
+      ask(70, ["bun", helper, "management.capabilities"]),
+      ask(71, ["bun", helper, "management.help", '{"op":"business.run"}']),
+      ask(72, review), ask(73, run),
+      ask(74, ["bun", helper, "business.run.parameters", '{"systemId":"factory"}']),
+      ask(80, review, "other"), ask(81, review, "s", "72"), ask(82, review, "s", "82", "allow_always"),
+      ask(83, run + " && bun other.mjs"), ask(84, ["bun", helper, "a2a.send", "{}"]),
+      ask(85, ["bun", helper, "business.run", '{"systemId":"factory","mode":"debug"}']),
+      ask(86, ["bun", helper, "business.units"]), ask(87, ["bun", "foreman-mailbox.mjs", "management.capabilities"]),
+      ask(88, review, "s", "88", "allow_once", { elevated: true }), ask(89, ["bun", helper, "a2a.review", "{}"]),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, officialHarness("codex")!);
+    await collectPrompt(await fixture.transport.start({ ...acpRequest, externalForeman: true, nativeToolPassthrough: false,
+      foremanMailbox: "/host/mailbox", platformContractRoot: "/host/contract", trustedForeman: true,
+      containerImage: "local/foreman@sha256:" + "a".repeat(64) }));
+    const approvals = fixture.writes.filter(entry => entry.id >= 70);
+    expect(approvals).toHaveLength(15);
+    for (const response of approvals) expect(response).toMatchObject({ result: { outcome:
+      response.id < 80 ? { outcome: "selected", optionId: "allow" } : { outcome: "cancelled" } } });
+  });
+
   test("confirms trusted factory execution permissions before dispatching a Codex prompt", async () => {
     const definition = officialHarness("codex")!;
     const permission = { id: "mode", category: "mode", currentValue: "agent",

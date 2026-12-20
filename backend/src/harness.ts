@@ -146,6 +146,8 @@ export interface HarnessSessionRequest {
   onOfficialSession?: (sessionId: string) => Promise<void>;
   /** Forward the official Harness tool surface for this Foreman turn. */
   nativeToolPassthrough?: boolean;
+  /** An external A2A turn uses the restricted mailbox even in a trusted Foreman container. */
+  externalForeman?: boolean;
   operatorPermissionActive?: () => boolean | Promise<boolean>;
   foremanMode?: "plan" | "default";
   /** Enables full external research actions during a trusted Foreman plan turn. */
@@ -438,29 +440,26 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
     const foremanContainer = codexCliForemanContainer(request);
     const fullOperatorContainer = request.operatorHarnessAccess === "full_container" && Boolean(request.containerImage) && !request.trustedForeman;
     const unattended = foremanContainer && request.foremanManagement || fullOperatorContainer || request.containerImage && request.operatorWritableWorkspace;
-    const researchPlan = request.foremanMode === "plan" && request.foremanResearch === true && foremanContainer;
-    const planAccess = request.foremanMode === "plan"
+    const mailboxOnly = request.externalForeman || request.foremanMode === "plan" && !foremanContainer;
+    const writable = request.foremanMailbox ? [request.containerImage ? foremanMailboxTarget + "/requests" : join(request.foremanMailbox, "requests")] : [];
+    const access = mailboxOnly
       ? [
         "-c", 'approval_policy="never"',
         "-c", 'sandbox_mode="workspace-write"',
-        "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify([foremanMailboxTarget + "/requests"])}`,
+        "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(request.externalForeman ? writable : [foremanMailboxTarget + "/requests"])}`,
         "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
         "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
-        // The fallback plan transport keeps writes scoped to the mailbox.
-        "-c", `sandbox_workspace_write.network_access=${request.foremanResearch ? "true" : "false"}`,
+        "-c", `sandbox_workspace_write.network_access=${!request.externalForeman && request.foremanResearch ? "true" : "false"}`,
       ]
-      : unattended || researchPlan ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
-    const access = request.foremanMode === "plan" && foremanContainer ? ["--dangerously-bypass-approvals-and-sandbox"]
-      : request.foremanMode === "plan" ? planAccess : unattended
-      ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
-    return [executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...(request.nativeToolPassthrough ? ["--search"] : []), ...access, ...provider, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
+      : unattended || request.foremanMode === "plan" && foremanContainer ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
+    return [executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...(request.nativeToolPassthrough && !request.externalForeman ? ["--search"] : []), ...access, ...provider, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
   }
   if (definition.id === "claude-code") {
     const effort = request.thinkingEffort && ["low", "medium", "high", "xhigh", "max"].includes(request.thinkingEffort)
       ? ["--effort", request.thinkingEffort] : [];
     const context = typeof request.contextTokens === "number" && Number.isInteger(request.contextTokens) && request.contextTokens >= 100_000 && request.contextTokens <= 1_000_000
       ? ["--autocompact", String(request.contextTokens)] : [];
-    const trust = request.trustedForeman || request.operatorWritableWorkspace ? ["--dangerously-skip-permissions"] : [];
+    const trust = !request.externalForeman && (request.trustedForeman || request.operatorWritableWorkspace) ? ["--dangerously-skip-permissions"] : [];
     return [executable, "--print", "--model", request.model, ...effort, ...context, ...trust, "--output-format", "stream-json", "--verbose", "--include-partial-messages", ...(request.resumeId ? ["--resume", request.resumeId] : []), "--", prompt];
   }
   if (definition.id === "kimi-code") return [executable, "--model", request.model, "--output-format", "stream-json", ...(request.resumeId ? ["--session", request.resumeId] : []), "--prompt", prompt];
@@ -472,7 +471,7 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
     ...(request.env?.MAO_PI_BASE_URL ? ["--provider", "openai", ...(request.containerImage ? ["--no-session"] : [])] : []), "--model", request.model,
     ...(request.resumeId ? ["--session", request.resumeId] : []), prompt];
   if (definition.id === "zcode") return [...(zcodeCliPrefix() ?? [executable]), "--prompt", prompt, "--json", "--no-color",
-    "--mode", request.trustedForeman || request.operatorWritableWorkspace ? "yolo" : "guarded", ...(request.resumeId ? ["--resume", request.resumeId] : [])];
+    "--mode", !request.externalForeman && (request.trustedForeman || request.operatorWritableWorkspace) ? "yolo" : "guarded", ...(request.resumeId ? ["--resume", request.resumeId] : [])];
   if (definition.id === "qwen-code") return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json",
     ...(request.env?.OPENAI_API_KEY ? ["--auth-type", "openai"] : [])];
   return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];

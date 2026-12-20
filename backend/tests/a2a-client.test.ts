@@ -92,7 +92,7 @@ test("A2A task polling and follow-ups bind local handles to the peer and actor",
 
 test("A2A rejects unauthorized peers, extra fields and revoked claims before dispatch", async () => {
   let reads = 0, requests = 0;
-  const client = createA2AClient([peer, { ...peer, peer: "inbound", endpoint: undefined, receiveSecretRef: "vault://in" },
+  const client = createA2AClient([peer, { ...peer, peer: "inbound", endpoint: undefined },
     { ...peer, peer: "foreman", operatorIds: [] }, { ...peer, peer: "operator", foreman: false }],
   async () => { reads++; return secret(); }, {
     lookup, fetcher: async (_, init) => { requests++; return result(body(init).id, { message }); },

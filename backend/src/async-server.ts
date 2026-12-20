@@ -1,3 +1,5 @@
+import { A2ARegistry } from "./a2a-directory";
+import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
 import { readOperatorPrograms } from "./operator-program";
 import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
@@ -562,7 +564,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     return latest?.image === image && latest.image_origin === "managed" ? ready(latest) : undefined;
   };
   const foremanResearch = createForemanResearchGateway({ browser: researchBrowser });
+  const a2a = new A2ARegistry(async () => (await management.start()).ledger, storage.secret, id => {
+    void Promise.all([storePromise, dispatchersPromise]).then(([store, d]) => dispatch("foreman", id, store, d)).catch(() => undefined);
+  });
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise, machineWeb]).then(([store, kernel, web]) => options.dispatchers ?? createAsyncDispatchers({
+    a2a: a2a.client,
     skills: new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString()),
     machineDevelopment:web.development,
     machineGateway: web,
@@ -897,6 +903,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const baseStore = await storePromise;
       if (!mailboxTransaction && !["GET","HEAD","OPTIONS"].includes(method) && !(await authority.status()).writer)
         return response({code:"MANAGEMENT_FENCED"},503);
+      const originalPath = new URL(request.url).pathname;
+      if (a2aPublicRoute(originalPath)) return a2aPublic(request, a2a);
       const business = mailboxTransaction?.store ?? baseStore;
       const legacy = await legacyPromise;
       const kernel = await kernelPromise;
@@ -913,6 +921,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (url.pathname.startsWith("/api/") && !publicIngress && !mailboxRequest && (!principal || !authorizedRequest(request))) {
           return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
         }
+        if (a2aAdminRoute(originalPath)) return a2aAdmin(request, a2a, !mailboxRequest && principal?.role === "admin");
         if (managementPath.test(new URL(request.url).pathname)) return management.admin(request, !mailboxRequest && principal?.role === "admin");
         if (principal && !mailboxRequest && machineWebApiPath.test(url.pathname)) {
           return handleMachineWebApi(request,await machineWeb,{role:principal.role,subject:managementActor(request,principal.role),
@@ -1543,7 +1552,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const { total: assetTotal, olderCursor: assetOlderCursor } = assets;
         const assetWindow = assets.records.map(({ artifact, systemId }) => assetView(artifact, systemId));
         return {
-          version: "async-bun/1", eventCursor, pendingForemanReplies: {}, foremanTurns: projectedInbox, foremanPlans: await business.listForemanPlans(projectedInbox.map(({ id }) => id)),
+          version: "async-bun/1", a2aAdmin: principal?.role === "admin" && !mailboxRequest, eventCursor, pendingForemanReplies: {}, foremanTurns: projectedInbox, foremanPlans: await business.listForemanPlans(projectedInbox.map(({ id }) => id)),
           languagePreferences: { uiLocale: platformSettings.uiLocale, promptLocale: platformSettings.promptLocale, canManage: roleAllowed() },
           businessPackages: {
             import: roleAllowed(),
@@ -4125,6 +4134,7 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
       const path = new URL(request.url).pathname;
       if (path === nodePath+"socket") return app.management.upgrade(request,server);
       if (path.startsWith(nodePath)) return app.management.node(request,()=>server.timeout(request,0));
+      if (a2aPublicRoute(path) || a2aAdminRoute(path)) server.timeout(request,45);
       if (gitRequestPath.test(path)) server.timeout(request,gitIdleSeconds);
       if (workbenchSocketPath.test(path)) return (await app.browserWorkbench).sockets.upgrade(request,server);
       if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events" || browserStreamPath.test(path)))

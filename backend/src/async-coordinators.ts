@@ -1,3 +1,4 @@
+import { externalGrant } from "./a2a-directory";
 import { foremanNotice } from "./foreman-resource-reply";
 import { composeOperatorTask, effectiveOperatorRequirements, operatorContract } from "./prompt-composition";
 import { OperatorProgram } from "./operator-program";
@@ -31,7 +32,7 @@ import type { ContainerProvider, Mount } from "../runtime/podman";
 import { foremanOperatorInstructions } from "./foreman-operator-instructions";
 import { configurationFaultTargets, foremanQuestionFromSignal, openForemanMailbox, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal, type ForemanQuestion, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
-import { foremanTraceCapture } from "./foreman-trace-detail";
+import { foremanTraceCapture, privateA2ATool } from "./foreman-trace-detail";
 import { isLocalObjectiveProfile, isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
 import { renderPrompt } from "./prompt-library";
@@ -75,6 +76,7 @@ import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runti
 import { businessResourceSignal, listBusinessResourceGrants, readBoundBusinessSecrets } from "./business-resource-grants";
 import { foremanFaultEvidence, operatorTerminalDelta, operatorVisibleText, scriptMachineCall } from "./run-work-log";
 import type { ResearchBrowserRuntime } from "./research-browser";
+import type { A2AClient } from "./a2a-client";
 
 export interface AsyncCoordinatorOptions extends RemoteHarnessOptions {
   authoredMachines?: AuthoredMachineRuntime;
@@ -111,6 +113,7 @@ export interface AsyncCoordinatorOptions extends RemoteHarnessOptions {
   factoryRoot?: string;
   research?: ForemanResearchGateway;
   researchBrowser?: ResearchBrowserRuntime;
+  a2a?: A2AClient;
 }
 
 export interface AsyncLegacyRuntime {
@@ -410,6 +413,12 @@ export class AsyncForemanCoordinator {
     if (!envelope || envelope.status !== "queued") return;
     const metadata = message?.metadata ?? {};
     const remoteSession = conversationId(metadata);
+    const external = remoteSession?.startsWith("a2a-") ? await externalGrant(store,metadata) : undefined;
+    if (remoteSession?.startsWith("a2a-") && !external) {
+      const token = randomUuid();
+      if (await store.claimForemanMessage(id,token)) await store.failForemanMessage(id,"A2A_PEER_DENIED",token);
+      return;
+    }
     const pinned = await store.getForemanExecution(id);
     if (store.harnessHost && pinned && pinned.origin?.hostId !== store.harnessHost.id) return;
     if (remoteSession?.startsWith("fs-") && this.options.hasRemoteHarness && !(store.harnessHost && pinned)) {
@@ -540,7 +549,7 @@ export class AsyncForemanCoordinator {
         void turn.close();
       };
       if (this.options.foremanFetch) {
-        const systems = new Set(systemId ? [systemId] : projectId ? [] : (await this.options.store.listBusinessSystems()).map(({ id }) => id));
+        const systems = new Set(external ? (external.systemId ? [external.systemId] : []) : systemId ? [systemId] : projectId ? [] : (await this.options.store.listBusinessSystems()).map(({ id }) => id));
         const register = this.options.registerRepository;
         let permissionSignal: ForemanPermissionSignal | null | undefined;
         if (metadata.signal_kind === "permission_request") {
@@ -551,6 +560,9 @@ export class AsyncForemanCoordinator {
         mailbox = openForemanMailbox(
           {
             arbitration,
+            a2a: this.options.a2a,
+            externalPeer: external?.peer,
+            externalActive: async () => Boolean(await externalGrant(store,metadata)),
             graphOwner: {sessionId:conversation,claimToken},
             promptLocale: locale, inboxId: id, foremanProfileId: profile.id, systems, projectId, permissionSignal, projectSystem: (id) => projectSystem.get(id),
             experience: (!systemId || await store.getBusinessSystem(systemId)) && (!projectId || (systemId && projectSystem.get(projectId) === systemId))
@@ -647,7 +659,7 @@ export class AsyncForemanCoordinator {
         : promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) });
       const task = composeForemanTask(locale, {
         history, appended: appendedSession ? redactForemanText(appendedSession.text, credential?.value) : undefined,
-        current: currentMessage, reference: context, source: sourceTask, decision: arbitration ? "" : decisionPrompt, question: originalQuestion,
+        current: currentMessage, reference: context, summary: external?.systemId, source: sourceTask, decision: arbitration || external ? "" : decisionPrompt, question: originalQuestion,
       });
       const contract = foremanContract(locale, {
         mode: readOnlyResult ? "result" : planMode ? "plan" : "execute",
@@ -674,7 +686,7 @@ export class AsyncForemanCoordinator {
         network: foremanContainerNetwork(profile.image, profile.network),
         egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
         trustedForeman: Boolean(profile.image),
-        foremanManagement: Boolean(mailbox && !planMode && !readOnlyResult && !arbitration),
+        foremanManagement: Boolean(mailbox && !planMode && !readOnlyResult && !arbitration && !external),
         foremanResearch: planMode && Boolean(profile.image),
         ...(planMode ? { foremanMode: "plan" } : {}),
         foremanWorkspace: !readOnlyResult && profile.image ? workspace : undefined,
@@ -685,7 +697,8 @@ export class AsyncForemanCoordinator {
           ...(workspace ? { MAO_FOREMAN_WORKSPACE: profile.image ? "/workspace" : workspace } : {}) },
         foremanMailbox: mailbox?.root,
         platformContractRoot,
-        nativeToolPassthrough: true,
+        nativeToolPassthrough: !external,
+        externalForeman: Boolean(external),
         resumeId: attemptResumeId,
         requireSessionResume: requireResume || Boolean(recovering && attemptResumeId),
         continueTruncatedText: !planning && !readOnlyResult,
@@ -705,6 +718,7 @@ export class AsyncForemanCoordinator {
         if (session.officialSessionId && session.officialSessionId !== officialSessionId) await recordOfficialSession(session.officialSessionId);
         let currentFailure: string | undefined;
         const captureTrace = foremanTraceCapture(value => credential?.value ? value.replaceAll(credential.value, "[REDACTED]") : value);
+        const privateTool = privateA2ATool();
         const toolNames = new Map<string, string>();
         for await (const event of turn.events(session)) {
           if (!await store.ownsForemanClaim(id, claimToken)) return "foreman-claim-lost";
@@ -716,12 +730,12 @@ export class AsyncForemanCoordinator {
           }
           if (event.type === "tool.started" || event.type === "tool.finished") {
             const receipt = harnessForemanToolReceipt(event, toolNames);
-            const detail = receipt.diagnosticSource === "harness_tool" ? captureTrace(event) : undefined;
+            const detail = !privateTool(event) && receipt.diagnosticSource === "harness_tool" ? captureTrace(event) : undefined;
             await store.appendEvent(`foreman.session.${event.type}`, { inboxId: id, ...receipt, ...(detail && { detail }) });
             continue;
           }
           if (event.type === "operator.signal") {
-            if (arbitration || message?.metadata.execution_fault === true) continue;
+            if (external || arbitration || message?.metadata.execution_fault === true) continue;
             const metadata = event.metadata ?? {};
             const question = foremanQuestionFromSignal({
               ...metadata,
@@ -1045,7 +1059,7 @@ export class AsyncOperatorCoordinator {
         const definition=resolveOfficialHarness(profile.runtime);
         if (!definition || (!this.options.spawn && !this.options.acpSpawn &&
           !(getActivePlatformSettings().acp.enabled[definition.id] ?? definition.id==="codex"))) throw new Error("harness-disabled");
-        const outputs=await runRemoteOperator({store,unit,claimed,route:remote,runtime:profile.runtime,model,claim:claimId,
+        const outputs=await runRemoteOperator({store,unit,claimed,route:remote,runtime:profile.runtime,model,claim:claimId,a2a:this.options.a2a,
           signal:controller.signal,maxTurns:profile.max_turns??profile.maxTurns,machines:this.options.authoredMachines,log:(name,data)=>store.appendEvent(name,data),
           report:(data,refs)=>this.reportSignal(unit,claimed,data,"harness",claimId,refs)});
         if (outputs) {
@@ -1158,7 +1172,7 @@ export class AsyncOperatorCoordinator {
           const refs = await store.recordMachineOutputs({ machineId: machine.id, operatorId: caller.unitId, runId: caller.runId,
             unitRunId: caller.unitRunId, attempt: claimed.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest, products });
           refs.forEach((ref) => machineOutputs.add(ref));
-        }, this.options.researchBrowser, { files: mounted?.files, script: true });
+        }, this.options.researchBrowser, { files: mounted?.files, script: true }, this.options.a2a);
       mailbox = openOperatorMailbox(async (args) => {
         await verifyOwnership();
         await this.reportSignal(unit, claimed, args, "script", claimId, machineOutputs);
@@ -1414,7 +1428,7 @@ export class AsyncOperatorCoordinator {
             const refs = await store.recordMachineOutputs({ machineId: machine.id, operatorId: caller.unitId, runId: caller.runId,
               unitRunId: caller.unitRunId, attempt: claimed.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest, products });
             refs.forEach((ref) => machineOutputs.add(ref));
-          }, this.options.researchBrowser, { files: mounted?.files });
+          }, this.options.researchBrowser, { files: mounted?.files }, this.options.a2a);
         mailbox = openOperatorMailbox(async (args) => {
           await verifyOwnership();
           const safe = redactCredentialValues(args, environment) as Record<string, unknown>;
@@ -1520,6 +1534,7 @@ export class AsyncOperatorCoordinator {
         const activity = { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId,
           unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, attempt: claimed.attempt };
         let finished = false;
+        const privateTool = privateA2ATool();
         let failure: string | undefined;
         try {
           for await (const emitted of turn.events(session)) {
@@ -1534,7 +1549,7 @@ export class AsyncOperatorCoordinator {
             }
             if (event.type === "tool.started" || event.type === "tool.finished" || operatorTerminalDelta(event)) {
               await store.appendEvent(event.type === "raw" ? "operator.session.tool.delta" : `operator.session.${event.type}`,
-                { ...activity, metadata: event.metadata, text: event.text });
+                privateTool(event) ? activity : { ...activity, metadata: event.metadata, text: event.text });
             }
             const visible = emitted.type === "text.delta" && operatorVisibleText(emitted);
             if (visible) {

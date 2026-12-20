@@ -19,6 +19,7 @@ roles:
       - {id: foreman.trustedContainer, when: {mode: execute, container: true}}
       - {id: foreman.platformContract, when: {mode: execute, mounted: true}}
       - {id: foreman.mailboxContract, when: {mode: [execute, plan], mailbox: true}}
+      - {id: shared.a2a, when: {mode: execute, mailbox: true}}
       - {id: foreman.nativeBusinessContract, when: {mode: execute, mailbox: false}}
       - {id: foreman.businessSequence, when: {mode: execute, mailbox: false, intake: true}}
       - {id: foreman.nativeRegistrationContract, when: {mode: execute, mailbox: false, intake: false}}
@@ -35,6 +36,7 @@ roles:
       - {id: operator.developerContract, when: {mode: developer}}
       - {id: capability.machine-pointer, when: {mailbox: true, machines: true}}
       - {id: capability.tools-pointer, when: {mailbox: true}}
+      - {id: shared.a2a, when: {mailbox: true}}
       - {id: operator.experience, when: {skills: true}}
       - {id: operator.pinned, when: {skills: true, pinned: true}}
       - {id: operator.skillTrial, when: {skills: true, trial: true}}

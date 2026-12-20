@@ -50,7 +50,7 @@ export async function handleForemanSessions(request: Request, store: Store, admi
     const sessions = await db.query<Conversation>(`SELECT c.*,
       CASE WHEN EXISTS (SELECT 1 FROM foreman_outbox t WHERE t.conversation_id=c.id AND t.status IN ('claimed','processing')) THEN 1 ELSE 0 END AS running,
       CASE WHEN EXISTS (SELECT 1 FROM foreman_outbox t WHERE t.conversation_id=c.id AND t.status='queued') THEN 1 ELSE 0 END AS queued
-      FROM foreman_conversations c ORDER BY c.created_at DESC,c.id DESC`).all();
+      FROM foreman_conversations c WHERE c.kind<>'a2a' ORDER BY c.created_at DESC,c.id DESC`).all();
     return Response.json({ foremanId: "foreman", items: sessions.map(publicSession) });
   }
   const lookup = (key: string) => db.query<Conversation>("SELECT * FROM foreman_conversations WHERE id=?").get(key);

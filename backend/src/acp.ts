@@ -1,6 +1,8 @@
 import { prompts } from "./prompt-library";
 import { rememberThinkingOptions } from "./thinking-capabilities";
 import { operatorAcpPermission } from "./operator-acp-permission";
+import { externalForemanPermission } from "./a2a-mailbox";
+import { foremanMailboxTarget } from "./foreman-mailbox";
 import { delimiter, dirname, join } from "node:path";
 import { ensureHarnessAdapter, managedAcpCommand } from "./harness-adapters";
 import { hostHarness, managedWindowsExecutable } from "./harness-local";
@@ -253,6 +255,7 @@ function reportedCodexPermissionMode(state: Record<string, unknown>): string | u
 }
 
 function unattendedCodexForeman(request: HarnessSessionRequest): boolean {
+  if (request.externalForeman) return false;
   const pinnedContainer = /^[^\s@]+@sha256:[a-f0-9]{64}$/i.test(request.containerImage ?? "");
   const fullOperatorContainer = request.operatorHarnessAccess === "full_container" && Boolean(request.containerImage) && !request.trustedForeman;
   const researchForeman = request.foremanResearch === true && request.trustedForeman === true && Boolean(request.foremanMailbox);
@@ -518,6 +521,7 @@ class AcpSession implements HarnessSession {
   private promptStarted = false;
   private nativeToolPassthrough = false;
   private operatorPermission?: ReturnType<typeof operatorAcpPermission>;
+  private externalPermission?: ReturnType<typeof externalForemanPermission>;
   private permissionEvent?: HarnessEvent;
   private promptLibrary = prompts;
   private locale = getActivePlatformSettings().promptLocale;
@@ -534,8 +538,9 @@ class AcpSession implements HarnessSession {
   get officialSessionId(): string { return this.sessionId; }
 
   async initialize(request: HarnessSessionRequest, nativeModel: boolean, definition: HarnessDefinition): Promise<void> {
-    this.nativeToolPassthrough = request.nativeToolPassthrough === true;
-    if (request.operatorPermissionActive && !request.foremanMode && !this.workerMcp) this.operatorPermission = operatorAcpPermission(request);
+    this.nativeToolPassthrough = !request.externalForeman && request.nativeToolPassthrough === true;
+    if (request.externalForeman) this.externalPermission = externalForemanPermission(request);
+    else if (request.operatorPermissionActive && !request.foremanMode && !this.workerMcp) this.operatorPermission = operatorAcpPermission(request);
     this.foremanMode = request.foremanMode;
     const clientCapabilities = {
       ...(definition.clientCapabilities ?? {}),
@@ -547,14 +552,16 @@ class AcpSession implements HarnessSession {
       clientCapabilities,
     });
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent did not negotiate protocol version 1");
-    const additionalDirectories = [
+    const additionalDirectories = request.externalForeman
+      ? request.foremanMailbox ? [request.containerImage ? foremanMailboxTarget + "/requests" : join(request.foremanMailbox, "requests")] : []
+      : [
       ...(request.containerImage && request.operatorWritableWorkspace && request.materialFiles ? [materialOutputRoot] : []),
       ...(request.operatorMailbox ? [request.containerImage ? operatorMailboxTarget + "/requests" : join(request.operatorMailbox, "requests")] : []),
       ...(!request.containerImage && request.foremanMailbox ? [join(request.foremanMailbox, "requests")] : []),
       ...(request.machineWorkspace ? [request.containerImage ? machineWorkspaceTarget : request.machineWorkspace] : []),
     ];
     const mcpServers = [
-      ...(request.mcpServers ?? []),
+      ...(!request.externalForeman && request.mcpServers || []),
       ...(this.workerMcp ? [{
         name: "factory", command: request.containerImage ? objectiveWorkerMcpBun : process.execPath,
         args: request.containerImage ? [objectiveWorkerMcpTarget + "/bridge.mjs"] : [objectiveWorkerMcpBridge, this.workerMcp.root], env: [],
@@ -562,7 +569,7 @@ class AcpSession implements HarnessSession {
     ];
     const workspace = {
       cwd: request.containerImage ? "/tmp" : request.cwd,
-      ...(definition.id === "codex" && !request.trustedForeman && additionalDirectories.length ? { additionalDirectories } : {}),
+      ...(definition.id === "codex" && (!request.trustedForeman || request.externalForeman) && additionalDirectories.length ? { additionalDirectories } : {}),
       // The ACP v1 SDK validates this as an array, including for sessions
       // with no client-provided MCP servers.
       mcpServers,
@@ -670,24 +677,27 @@ class AcpSession implements HarnessSession {
     }
     if (definition.id === "codex" && (request.trustedForeman || request.foremanMailbox || request.foremanMode)) {
       state = mergeConfigState(state, this.takeConfiguration());
-      if (unattendedCodexForeman(request) && reportedCodexPermissionMode(state) !== "agent-full-access") {
+      const currentMode = reportedCodexPermissionMode(state);
+      const desired = request.externalForeman && (currentMode === "agent-full-access" || currentMode === "custom")
+        ? "agent" : unattendedCodexForeman(request) ? "agent-full-access" : undefined;
+      if (desired && currentMode !== desired) {
         const mode = configOptions(state).find(option => option.id === "mode" && (!option.category || option.category === "mode"));
         const available = mode ? optionValues(mode.options) : (Array.isArray(object(state.modes)?.availableModes)
           ? (object(state.modes)!.availableModes as unknown[]).map(value => object(value)?.id) : []);
-        if (available.includes("agent-full-access")) {
+        if (available.includes(desired)) {
           const method = mode ? "session/set_config_option" : "session/set_mode";
-          const selection = mode ? { configId: "mode", value: "agent-full-access" } : { modeId: "agent-full-access" };
+          const selection = mode ? { configId: "mode", value: desired } : { modeId: desired };
           const updated = await this.request(requestId(), method, { sessionId: this.id, ...selection });
           state = mergeConfigState(mergeConfigState(state, updated), this.takeConfiguration());
         }
         const actual = reportedCodexPermissionMode(state) ?? "unknown";
-        if (actual !== "agent-full-access") throw new Error(`foreman-harness-permission-unconfirmed: codex ACP, requested=agent-full-access, actual=${actual}`);
+        if (actual !== desired) throw new Error(`foreman-harness-permission-unconfirmed: codex ACP, requested=${desired}, actual=${actual}`);
       }
       const foremanPermissionMode = reportedCodexPermissionMode(state);
       if (foremanPermissionMode) this.queued.push({ type: "record", sessionId: this.id, metadata: { foremanPermissionMode } });
     }
-    if (request.foremanMode) await this.configureForemanMode(request, state, requestId);
-    if (request.foremanMode === "plan") this.reviewPlan = request.onForemanPlanReview;
+    if (!request.externalForeman && request.foremanMode) await this.configureForemanMode(request, state, requestId);
+    if (!request.externalForeman && request.foremanMode === "plan") this.reviewPlan = request.onForemanPlanReview;
     if (request.onAcpConfiguration) {
       const agent = object(initialized.agentInfo);
       const effort = optionFor(state, "thinkingEffort");
@@ -836,6 +846,12 @@ class AcpSession implements HarnessSession {
             this.reviewError = error instanceof Error ? error : new Error("ACP plan review failed");
             void this.reader.cancel().catch(() => {});
           });
+          continue;
+        }
+        if (this.externalPermission && message.method === "session/request_permission") {
+          const optionId = this.externalPermission(object(message.params), this.promptStarted ? this.id : "");
+          const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
+          await this.write({ jsonrpc: "2.0", id: message.id, result: { outcome } });
           continue;
         }
         if (this.operatorPermission && message.method === "session/request_permission") {
@@ -1096,15 +1112,16 @@ export class AcpTransport implements HarnessTransport {
 
   async start(request: HarnessSessionRequest, signal?: AbortSignal): Promise<HarnessSession> {
     const nativeModel = !this.argvSuffix.length && this.definition.id === "kimi-code";
-    if (request.objectiveWorkerMcp && (!nativeModel || (!request.containerImage && !isLocalRuntime()) || request.network !== "none" || request.trustedForeman || request.resumeId)) {
+    if (request.objectiveWorkerMcp && (!nativeModel || (!request.containerImage && !isLocalRuntime()) || request.network !== "none" || request.trustedForeman || request.externalForeman || request.resumeId)) {
       throw new Error("Objective Worker MCP requires a new offline Kimi Code ACP session");
     }
     const args = this.argvSuffix.length ? this.argvSuffix
-      : nativeModel ? [...(inheritModel(request) ? [] : ["--model", request.model]), ...(request.trustedForeman ? ["--auto"] : []), "acp"] : [];
+      : nativeModel ? [...(inheritModel(request) ? [] : ["--model", request.model]), ...(request.trustedForeman && !request.externalForeman ? ["--auto"] : []), "acp"] : [];
     const command = this.argvSuffix.length ? [this.definition.executable, ...this.argvSuffix] : [...officialAcpExecutable(this.definition, request.containerImage), ...args];
     const launchEnv = { ...request.env };
     configureAcpModel(this.definition, request, launchEnv);
-    if (this.definition.id === "codex" && unattendedCodexForeman(request)) launchEnv.INITIAL_AGENT_MODE = "agent-full-access";
+    if (this.definition.id === "codex" && request.externalForeman) launchEnv.INITIAL_AGENT_MODE = "agent";
+    else if (this.definition.id === "codex" && unattendedCodexForeman(request)) launchEnv.INITIAL_AGENT_MODE = "agent-full-access";
     const process = await this.spawn(command, {
       runtimeId: this.definition.id,
       ...(this.definition.id === "zcode" ? { zcodeModel: request.model } : {}),

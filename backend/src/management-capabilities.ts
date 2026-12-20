@@ -81,6 +81,10 @@ function capabilityEntries(locale: PlatformLocale, library = prompts): Capabilit
     capability("foreman.diagnostics.get", "read", "turn"),
     capability("foreman.experience.list", "read", "experience", "", "key"),
     capability("foreman.experience.save", "write", "experience", "key appliesWhen guidance", "", "foreman.experience.list"),
+    capability("a2a.list", "read", "turn"),
+    capability("a2a.send", "write", "turn", "peer text messageId", "contextId taskId", "a2a.get"),
+    capability("a2a.get", "read", "turn", "peer taskId"),
+    capability("a2a.review", "write", "turn", "peer verdict reason", "", "a2a.list"),
     capability("research.fetch", "read", "turn", "url", "method headers body maxBytes outputPath"),
     capability("research.search", "read", "turn", "query", "maxResults"),
     {

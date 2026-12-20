@@ -32,10 +32,12 @@ import { getActivePlatformSettings } from "./platform-settings";
 import { composeOperatorTask, effectiveOperatorRequirements, operatorContract } from "./prompt-composition";
 import type { OperatorPermissionFeedback } from "./operator-permission-feedback";
 import { operatorVisibleText, scriptMachineCall } from "./run-work-log";
+import { privateA2ATool } from "./foreman-trace-detail";
 import { ForemanReplyRedactor } from "./foreman-credentials";
 import { randomUuid } from "./legacy/foundation";
 import { businessResourceSignal, isBusinessCredentialName, listBusinessResourceGrants, readBoundBusinessSecrets, type BusinessResourceBinding } from "./business-resource-grants";
 import type { ResearchBrowserRuntime } from "./research-browser";
+import type { A2AClient } from "./a2a-client";
 
 import { hasTable } from "./legacy/schema";
 import { operatorRoute, runRemoteOperator } from "./remote-operator";
@@ -66,6 +68,7 @@ export interface OperatorCoordinatorOptions extends RemoteHarnessOptions {
   /** Optional request/response mailbox for script-compatible Foreman messages. */
   operatorMailbox?: string;
   researchBrowser?: ResearchBrowserRuntime;
+  a2a?: A2AClient;
 }
 
 type MaterialRecord = ReturnType<SqliteStore["resolveBusinessRunMaterialRefs"]>[number];
@@ -325,7 +328,7 @@ export class OperatorCoordinator {
           products,
         });
         onProducts?.(refs);
-      }, this.options.researchBrowser, task);
+      }, this.options.researchBrowser, task, this.options.a2a);
   }
 
   private async runScript(runId: string, unitRun: UnitRun, unit: BusinessUnit, script: ScriptOperator): Promise<string | null | undefined> {
@@ -606,7 +609,7 @@ export class OperatorCoordinator {
       }, 1_000);
       this.options.events.publish("operator.run.claimed", { runId, unitRunId, unitId: unit.id, sessionId, harness: definition.id, transport: remote ? "remote" : useAcp ? "acp" : "official-cli", model });
       if (remote) {
-        const outputs = await runRemoteOperator({store:this.options.store,unit,claimed,route:remote,model,
+        const outputs = await runRemoteOperator({store:this.options.store,unit,claimed,route:remote,model,a2a:this.options.a2a,
           runtime:definition.id,claim:owner.token,maxTurns:configuredProfile.maxTurns,signal:turn.signal,machines:this.options.authoredMachines,
           log:(name,data)=>this.options.events.publish(name,data),
           report:(data,refs)=>foremanActionRequested=this.reportSignal(unit,claimed!,data,"harness",owner.token,refs)});
@@ -808,6 +811,7 @@ export class OperatorCoordinator {
         const redactors = secretValues.map(value => new ForemanReplyRedactor(value));
         let finished = false;
         let recordsProduced = false;
+        const privateTool = privateA2ATool();
         for await (const emitted of turn.events(session)) {
           if (this.closed || secretRestartPending()) return;
           const event = redactCredentialValues(emitted, secretValues) as HarnessEvent;
@@ -846,7 +850,8 @@ export class OperatorCoordinator {
             const text = visible && redactors.reduce((value, redactor) => redactor.write(value), visible);
             if (text) this.options.events.publish("operator.session.text.delta", { ...identity, text });
           } else {
-            const payload = { ...identity, text: event.text, metadata: event.metadata, ...(source ? { source } : {}), ...(event.raw ? { raw: event.raw } : {}) };
+            const payload = privateTool(event) ? identity :
+              { ...identity, text: event.text, metadata: event.metadata, ...(source ? { source } : {}), ...(event.raw ? { raw: event.raw } : {}) };
             this.options.events.publish(`operator.session.${event.type}`, payload);
           }
           if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {

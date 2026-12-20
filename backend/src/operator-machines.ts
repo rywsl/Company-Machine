@@ -12,6 +12,8 @@ import type { BusinessUnit, UnitRun } from "./models";
 import type { AttemptBrowserVision } from "./browser-vision";
 import { isMachineDevelopmentRead, machineDevelopmentOperations, machineOwnershipDigest, privateMachineTrial, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import type { ResearchBrowserRuntime } from "./research-browser";
+import type { A2AClient } from "./a2a-client";
+import { a2aMailboxError } from "./a2a-mailbox";
 import { browserCapabilityOperations, sessionBrowserActions, machineBrowserActions } from "./browser-capabilities";
 import { evaluateDelivery, frozenProduction, productionInputs, selectFrozen, selectProducts, selectSources, type FrozenRow, type ProductRow, type ReviewRequest, type SourceRow } from "./production-delivery";
 import { reviewPassed, reviewerBinding } from "./production-quality";
@@ -235,13 +237,23 @@ export function operatorMachines(
   log: (event: string, data: Record<string, unknown>) => unknown,
   development?: { service: MachineDevelopment; workspace: MachineWorkspace },
   recordProducts?: (input: { machine: BusinessUnit; caller: AuthoredMachineCaller; requestId: string; result: AuthoredMachineResult; products: MachineProductDraft[] }) => Promise<void> | void,
-  researchBrowser?: ResearchBrowserRuntime, task?: OperatorTaskContext,
+  researchBrowser?: ResearchBrowserRuntime, task?: OperatorTaskContext, a2a?: A2AClient,
 ) {
-  if (!runtime && !development && !researchBrowser && !task) return;
+  if (!runtime && !development && !researchBrowser && !task && !a2a) return;
   const caller = { unitId: unit.id, unitRunId: attempt.id, runId: attempt.runId, businessSystemId: unit.businessSystemId, projectId: unit.projectId };
   const eventScope = { ...caller, attempt: attempt.attempt };
   return async (op: string, args: Record<string, unknown>, envelopeId: string, vision?:AttemptBrowserVision) => {
     if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+    if (op === "a2a.list" || op === "a2a.send" || op === "a2a.get" || op === "a2a.review") {
+      if (!a2a || unit.kind !== "operator") throw new FactoryError("A2A_UNAVAILABLE", "当前工位未启用 A2A");
+      const actor = { role: "operator" as const, unitId: unit.id, unitRunId: attempt.id, attempt: attempt.attempt };
+      // A peer may have received a send even if the transport times out. Never auto-rebuild across this boundary.
+      if (op === "a2a.send") await log("operator.a2a.send.started", eventScope);
+      const result = await a2a.call(actor, op, args, active).catch(cause => { throw a2aMailboxError(cause); });
+      if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+      if (op === "a2a.send") await log("operator.a2a.send.finished", eventScope);
+      return result;
+    }
     if(op==="browser.operator") {
       if(!runtime?.executionPlane)throw new FactoryError("HOST_SERVICE_UNAVAILABLE","当前工位没有远程浏览器执行权限");
       return runBrowserOperator(await runtime.executionPlane(),unit,attempt,ownerToken,

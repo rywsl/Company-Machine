@@ -1,3 +1,5 @@
+import { A2ARegistry } from "./a2a-directory";
+import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
 import { readOperatorPrograms } from "./operator-program";
 import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
@@ -746,7 +748,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   const foremanMailboxRequests = new WeakSet<Request>();
   const foremanResearch = createForemanResearchGateway({ browser: researchBrowser });
+  const a2a = new A2ARegistry(async () => (await management.start()).ledger, storage.secret, id => dispatchForemanIfConfigured(id));
   const foreman = new ForemanCoordinator({
+    a2a: a2a.client,
     machineDevelopment:machineWeb.development,
     machineGateway: machineWeb,
     store, events, ...options.foreman, ensureRuntime,
@@ -798,6 +802,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   };
   const operator = new OperatorCoordinator({
+    a2a: a2a.client,
     ...delegatedHarness(()=>management.execution()),
     factoryRoot: storageRoot,
     skills: operatorSkills,
@@ -1287,6 +1292,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const url = new URL(request.url);
     if (url.pathname.startsWith(nodePath)) return management.node(request);
     if (url.pathname.startsWith("/git/")) return management.smartGit(request);
+    if (a2aPublicRoute(url.pathname)) return a2aPublic(request, a2a);
     if (url.pathname === browserCallbackPath) return browserWorkbench.callback(request);
     if (archiveRoutesAvailable && isArchiveRoute(url.pathname)) return archiveRequest(request);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...defaultHeaders(), "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS", "access-control-allow-headers": "authorization,content-type,last-event-id,x-mao-csrf" } });
@@ -1303,6 +1309,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const principal: AuthPrincipal | undefined = trustedMailbox ? { role: "admin", scoped: false } : authenticateRequest(request);
     const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
     if (url.pathname.startsWith("/api/") && !publicIngress && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
+    if (a2aAdminRoute(url.pathname)) return a2aAdmin(request, a2a, !foremanMailboxRequests.has(request) && principal?.role === "admin");
     if (managementPath.test(new URL(request.url).pathname)) return management.admin(request, !foremanMailboxRequests.has(request) && principal?.role === "admin");
     if (principal && !foremanMailboxRequests.has(request) && machineWebApiPath.test(url.pathname)) {
       return handleMachineWebApi(request,machineWeb,{role:principal.role,subject:managementActor(request,principal.role),
@@ -4066,7 +4073,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           workareas: { page: "compose" }, exceptions: { page: "logs", filter: "exception" },
         },
       };
-      return response({ version: "backend-v1", connection: { state: "connected" }, status: { at: store.timestamp(), runs: Object.fromEntries(runs) },
+      return response({ version: "backend-v1", a2aAdmin: principal?.role === "admin" && !foremanMailboxRequests.has(request), connection: { state: "connected" }, status: { at: store.timestamp(), runs: Object.fromEntries(runs) },
         dashboard,
         ...(archiveRoutesAvailable ? { businessPackages: {
           import: Boolean(principal?.role === "admin"),
@@ -5185,6 +5192,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
         const path = new URL(request.url).pathname;
         if (path === nodePath+"socket") return app.management.upgrade(request,server);
         if (path.startsWith(nodePath)) return app.management.node(request,()=>server.timeout(request,0));
+        if (a2aPublicRoute(path) || a2aAdminRoute(path)) server.timeout(request,45);
         if (gitRequestPath.test(path)) server.timeout(request,gitIdleSeconds);
         if (workbenchSocketPath.test(path)) return app.browserWorkbench.sockets.upgrade(request,server);
         if ((request.method === "GET" && (path === "/api/v1/events" || browserStreamPath.test(path)))

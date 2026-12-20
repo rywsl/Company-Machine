@@ -23,7 +23,7 @@ export const excludeConversationCards = ` AND NOT EXISTS (SELECT 1 FROM foreman_
 export const retiredQuestion = `DELETE FROM foreman_decisions WHERE scope_key=? AND decision_key=? AND source_turn_id=? AND status='pending'`;
 
 export type Conversation = {
-  id: string; kind: "chat" | "arbitration"; name: string; status: "active" | "paused" | "closed";
+  id: string; kind: "chat" | "arbitration" | "a2a"; name: string; status: "active" | "paused" | "closed";
   business_system_id: string | null; project_id: string | null; scope_key: string; plan_mode: number; created_at: string;
 };
 type Scope = { businessSystemId?: string; projectId?: string };
@@ -34,7 +34,7 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 export function conversationId(metadata?: Record<string, unknown>): string | undefined {
   const id = metadata?.foreman_session_id;
   if (id === undefined) return;
-  if (typeof id !== "string" || !/^(?:fs-[0-9a-f-]{36}|arb-[0-9a-f]{64})$/.test(id)) throw new Error("FOREMAN_SESSION_NOT_AVAILABLE");
+  if (typeof id !== "string" || !/^(?:(?:fs|a2a)-[0-9a-f-]{36}|arb-[0-9a-f]{64})$/.test(id)) throw new Error("FOREMAN_SESSION_NOT_AVAILABLE");
   return id;
 }
 

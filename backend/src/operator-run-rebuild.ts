@@ -146,6 +146,7 @@ export async function readFaultRepair(store: SqliteStore | AsyncBusinessStore, i
 }
 
 const effectEvents = `('operator.machine.call.started','operator.machine.call.finished','operator.machine.exec.started',
+  'operator.a2a.send.started','operator.a2a.send.finished',
   'operator.machine.exec.finished','operator.machine.review.finished','operator.machine.development.started',
   'operator.browser.action.started','operator.browser.action.finished','operator.script.call.started','operator.script.call.finished')`;
 

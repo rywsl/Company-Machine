@@ -1,5 +1,7 @@
 import { productionArgumentError, productionId } from "./production-arguments";
 import type { arbitrationMailbox } from "./foreman-arbitration";
+import type { A2AClient } from "./a2a-client";
+import { a2aMailboxError, externalOperations } from "./a2a-mailbox";
 import { resourceArgumentError, resourceResponseError } from "./resource-arguments";
 import { getActivePlatformSettings, type PlatformLocale } from "./platform-settings";
 import { renderPrompt } from "./prompt-library";
@@ -132,6 +134,9 @@ export type ForemanMailboxMutation = (
 export type ForemanQuestionOption = { value: string; label: string };
 export type ForemanQuestion = { summary: string; detail?: string; input?: "project_upload"; options: ForemanQuestionOption[]; allowCustomInput?: boolean; decisionKey?: string; signalId?: string; requestId?: string };
 type Scope = {
+  a2a?: A2AClient;
+  externalPeer?: string;
+  externalActive?: () => Promise<boolean>;
   graphOwner?: {sessionId?:string;claimToken:string};
   arbitration?: ReturnType<typeof arbitrationMailbox>;
   inboxId: string;
@@ -684,7 +689,8 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       return {
         method: "POST",
         path: path + "/runs",
-        body: { trigger: "foreman", inputs, parameters: args.parameters, mode: args.mode, idempotency_key: `foreman:${scope.inboxId}:${id}` },
+        body: { trigger: "foreman", inputs, parameters: args.parameters, mode: args.mode,
+          idempotency_key: `foreman:${scope.inboxId}:${scope.externalPeer !== undefined ? "a2a-run" : id}` },
       };
   }
 }
@@ -703,6 +709,7 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   }
   if (op === "business.run.parameters") {
     const contract = businessRunParameterContract(value);
+    if (scope.externalPeer !== undefined) return { declared: contract.declared, parameters: contract.parameters };
     return {
       declared: contract.declared,
       parameters: contract.parameters,
@@ -982,6 +989,35 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     chmodSync(requests, 0o1777);
     chmodSync(responses, 0o755);
     const systems = new Set(scope.systems);
+    const external = scope.externalPeer !== undefined;
+    // Reviews authorize this claimed turn only. Stored peer ratings and previous turns never authorize a run.
+    let positiveReview = false;
+    let externalRun: { digest: string; reply: CtlResponse } | undefined;
+    const externalActive = async () => {
+      if (!external) return true;
+      try {
+        return Boolean(active && scope.externalPeer && scope.ownsClaim && await scope.externalActive?.() === true);
+      } catch { return false; }
+    };
+    const externalDenied = (id: string) => denied(id, "A2A_FOREMAN_SCOPE",
+      locale === "zh-CN" ? "该操作超出外部对话授权，请管理员在本地另行确认。" : "This operation requires separate approval from a local administrator.");
+    const externalAccess = async ({ id, op, args }: CtlRequest) => {
+      if (!await externalActive() || !externalOperations.has(op)) return externalDenied(id);
+      if (op === "management.help" && (typeof args.op !== "string" || !externalOperations.has(args.op))) return externalDenied(id);
+      if (op === "a2a.review") {
+        if (args.peer !== scope.externalPeer || Object.keys(args).some(k => !["peer", "verdict", "reason"].includes(k))) return externalDenied(id);
+        positiveReview = false;
+      }
+      if (op === "business.run.parameters" || op === "business.run") {
+        if (!identifier(args.systemId) || !systems.has(args.systemId)
+          || Object.keys(args).some(k => k !== "systemId" && !(k === "parameters" && op === "business.run"))) return externalDenied(id);
+        if (op === "business.run") {
+          if (!scope.canWrite?.()) return externalDenied(id);
+          if (!positiveReview) return denied(id, "A2A_REVIEW_REQUIRED", locale === "zh-CN"
+            ? "请先核验本次请求并提交 a2a.review，只有本轮肯定评价才能启动业务。" : "Verify the request and submit a positive a2a.review for this turn before starting a run.");
+        }
+      }
+    };
     const registeredProjects = new Map<string, string>();
     const operations = { ...scope, systems, projectSystem: (id: string) => registeredProjects.get(id) ?? scope.projectSystem(id) };
     const services = { fetchBusiness, registerRepository, registerAuthoredProject: scope.registerAuthoredProject,
@@ -1074,6 +1110,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             if (entry.scope === "arbitration") return false;
             if (scope.handlingExecutionFault && executionCardOperations.has(entry.op)) return false;
             if (entry.op === "business.question.answer") return Boolean(!scope.readOnly && scope.onQuestionAnswer && scope.canWrite?.());
+            if (entry.op.startsWith("a2a.") && (!scope.a2a || !scope.foremanProfileId || !scope.ownsClaim || scope.readOnly
+              || entry.effect === "write" && !scope.canWrite?.())) return false;
             if (scope.readOnly) return entry.op === "business.run.show" || entry.scope === "turn";
             if (entry.op === "operator.signal") return Boolean(scope.onQuestion);
             if (entry.op === "foreman.experience.list") return Boolean(scope.experience);
@@ -1100,6 +1138,16 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             return true;
           }, locale);
           recordEffect("read");
+          if (external) {
+            // Avoid advertising host management paths, readbacks or unsupported run fields to an external turn.
+            const items = result.items.filter(entry => externalOperations.has(entry.op)).map(entry => ({
+              op: entry.op, effect: entry.effect, available: entry.available
+                && (!entry.op.startsWith("business.") || systems.size > 0)
+                && (entry.op !== "business.run" || positiveReview && !externalRun && Boolean(scope.canWrite?.())),
+              parameters: entry.op === "business.run" ? { required: ["systemId"], optional: ["parameters"] } : entry.parameters,
+            }));
+            return { id, ok: true, result: { schema: result.schema, items }, error: null };
+          }
           return { id, ok: true, result, error: null };
         }
         if (op === "foreman.diagnostics.get") {
@@ -1213,6 +1261,26 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         // call that cannot run in this mode.
         if (scope.canWrite?.() === false && managementCapabilities.get(op)?.effect === "write") {
           return refusePlanWrite();
+        }
+        if (op === "a2a.list" || op === "a2a.send" || op === "a2a.get" || op === "a2a.review") {
+          if (!scope.a2a || !scope.foremanProfileId || !scope.ownsClaim) return denied(id, "A2A_UNAVAILABLE", "本轮厂长未启用 A2A");
+          const write = op === "a2a.send" || op === "a2a.review";
+          if (write && !scope.canWrite?.()) return refusePlanWrite();
+          const actor = { role: "foreman" as const, profileId: scope.foremanProfileId, sessionId: scope.graphOwner?.sessionId };
+          const current = async () => active && (!write || Boolean(scope.canWrite?.())) && await scope.ownsClaim!() && await externalActive();
+          try {
+            const result = await scope.a2a.call(actor, op, args, current);
+            if (!await current()) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
+            if (external && op === "a2a.review") {
+              if (!object(result) || result.recorded !== true) return denied(id, "A2A_REVIEW_FAILED", "A2A_REVIEW_FAILED");
+              positiveReview = args.verdict === "positive";
+            }
+            recordEffect(write ? "written" : "read");
+            return { id, ok: true, result, error: null };
+          } catch (cause) {
+            const error = a2aMailboxError(cause);
+            return denied(id, error.code, error.message);
+          }
         }
         if (op === "machine.gateway.settings.get" || op === "machine.gateway.settings.configure") {
           const gateway = scope.machineGateway;
@@ -1402,7 +1470,10 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           }
           if (op === "business.permission.respond") permissionResponseScopes.set(businessRequest, scope.inboxId);
           if (op === "factory.resources" || op === "external.resources" || op === "project.secret.request" || op.startsWith("business.resource.") || op.startsWith("external.resource.")) resourceScopes.set(businessRequest, { inboxId: scope.inboxId, projectScope: scope.projectId });
+          if (external && (!await externalActive() || op === "business.run" && !positiveReview)) return externalDenied(id);
           const response = await fetchBusiness(businessRequest);
+          if (external && !response.ok) return denied(id, "A2A_RUN_FAILED",
+            locale === "zh-CN" ? "业务请求未成功，请管理员在本地核对。" : "Request failed. Ask a local administrator to verify it.");
           if (op === "project.secret.request" && response.status === 400) {
             return denied(id, "FOREMAN_OPERATION_INVALID", "项目密钥名称无效");
           }
@@ -1448,7 +1519,17 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           return { id, ok: true, result, error: null };
         };
         if (read) return apply(services);
-        const reply = await mutate(command, apply);
+        let reply: CtlResponse;
+        if (external) {
+          // Check the grant and the latest review before any local or persistent receipt can be replayed.
+          if (op !== "business.run" || !positiveReview || !scope.canWrite?.() || !await externalActive()) return externalDenied(id);
+          const digest = digestBytes(canonicalBytes(command));
+          if (externalRun) return externalRun.digest === digest ? externalRun.reply : externalDenied(id);
+          // A stable slot per inbox also prevents a second run after reclaiming a stale turn.
+          const result = scope.mutate ? await scope.mutate({ id: "a2a-run", digest }, apply) : await apply(services);
+          reply = { ...result, id };
+          if (reply.ok) externalRun = { digest, reply };
+        } else reply = await mutate(command, apply);
         // The candidate receipt commits with the mailbox transaction. This is
         // not a successful graph write and must not count as an applied change.
         if (productionWrites.has(op)&&reply.ok&&object(reply.result)&&reply.result.status==="conflict")
@@ -1459,6 +1540,10 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         return reply;
     };
     const handle = async (command: CtlRequest) => {
+        if (external) {
+          const rejection = await externalAccess(command);
+          if (rejection) return rejection;
+        }
         const graph = command.op === "business.graph" || command.op === "business.unit.declare";
         const operator = command.op === "business.bind" || command.op === "business.script.update";
         const publish = command.op === "business.machine.publish" && identifier(command.args.unitId);
@@ -1503,7 +1588,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           await scope.onOperation?.({
             inboxId: scope.inboxId, ...foremanMailboxReceipt({ op: command.op, ok: reply.ok, code: reply.error?.code, effect }),
             startedAt, completedAt: scope.traceNow?.(),
-            detail: foremanMailboxTraceDetail(command.op, command.args, reply.ok ? reply.result : reply.error, scope.traceRedact),
+            detail: external ? undefined : foremanMailboxTraceDetail(command.op, command.args, reply.ok ? reply.result : reply.error, scope.traceRedact),
           });
         }
         // Enrich only the scoped single-unit reply, after recording the ordinary mailbox trace.
