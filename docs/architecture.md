@@ -4,6 +4,8 @@
 
 从一次实际运行出发，可以沿着请求、持久化记录、执行证据和交付记录定位问题。用户操作见[首次运行](zh-CN/getting-started.md)，部署参数见[运行与维护](zh-CN/runtime.md)。
 
+[公开技术记录](inventions/README.md)按固定版本列出计划审批、业务迁移、恢复接管等机制及对应的源码和测试。
+
 ## 服务与存储
 
 [服务入口](../backend/src/index.ts)按 `MAO_ASYNC_SQL` 选择控制面。默认模式由 [server.ts](../backend/src/server.ts) 处理请求，主要业务记录见 [db.ts](../backend/src/db.ts)。异步模式由 [async-server.ts](../backend/src/async-server.ts) 处理请求，使用 [异步仓储](../backend/src/async-db.ts) 和 [协调器](../backend/src/async-coordinators.ts)。生产 PostgreSQL 或 MySQL 需要异步模式。两个入口的路由和实现存在差异，跨模式的行为变更要分别验证。
