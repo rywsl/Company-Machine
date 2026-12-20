@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=oven/bun:1.4.5
+ARG BASE_IMAGE=oven/bun:1.5.0
 
 FROM ${BASE_IMAGE} AS build
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

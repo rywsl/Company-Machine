@@ -6,7 +6,7 @@ Transforme um projeto em um fluxo de trabalho repetível. Descreva o objetivo ao
 
 ## Primeira execução
 
-No Windows, macOS ou Linux, execute este comando com o Bun 1.4.5 na raiz do repositório. Se o aplicativo web pré-compilado estiver ausente, o MAO instala as dependências de compilação e gera o aplicativo. O driver só é necessário ao iniciar o navegador integrado.
+No Windows, macOS ou Linux, execute este comando com o Bun 1.5.0 na raiz do repositório. Se o aplicativo web pré-compilado estiver ausente, o MAO instala as dependências de compilação e gera o aplicativo. O driver só é necessário ao iniciar o navegador integrado.
 
 ```bash
 bun start

@@ -6,6 +6,8 @@
 
 ## 2. 依赖
 
+- 实现：`backend/runtime/machine-service-ports.ts#machineBaseImage`
+
 - 实现：`backend/src/harness-image-upgrade.ts#buildLatestHarnessImage`
 - 实现：`backend/src/harness-upgrade.ts#createHarnessUpgrade`
 - 实现：`backend/src/trusted-foreman-image.ts#defaultTrustedForemanImage`
@@ -28,6 +30,8 @@
 
 ## 5. 行为
 
+工作区、CI、控制面和测试镜像使用同一 Bun 稳定版本。Machine 和受管厂长构建共用该版本的多架构镜像摘要。升级时同步核对 Docker Hub 的发布摘要与构建文件，保留用户显式指定的镜像。
+
 1. 优先采用有效的显式默认摘要。测试环境跳过本机自动发现。其他环境只检查目标 Runtime 对应的托管候选，从检查结果提取固定摘要。
 2. 准备可更新的托管镜像时，Podman 和 Kiri 在断网容器中验证声明的可执行程序、`/usr/local/bin/bun` 和 PATH 中没有 `node`。对旧摘要和原有标签执行同一检查，旧镜像不符合要求时由提供方重新构建，构建后再次验证。相同并发准备请求可共享解析工作。
 3. 托管配置可在镜像轮换后重新解析。显式固定或已冻结的引用须精确匹配，不能静默指向另一个摘要。
@@ -39,6 +43,8 @@
 无效默认值不会被选用。缺少构建能力、无法执行所需程序或固定引用未就绪时应报告准备失败，禁止自动采用测试夹具。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/deployment.test.ts#keeps Bun versions aligned across the workspace, CI and container builds`
 
 - 验收：`backend/tests/harness-upgrade.test.ts#cancels obsolete verification probes only after a successful upgrade`
 - 验收：`backend/tests/harness-image-upgrade.test.ts#stages stable CLI and ACP packages in an isolated upgrade context`

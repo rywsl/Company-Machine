@@ -6,7 +6,7 @@ Choose a small project you may use and a sample with no sensitive data. For exam
 
 ## 1. Start and check the local factory
 
-Use Bun 1.4.5 as specified in the [manifest](../../package.json). Run these commands at the repository root.
+Use Bun 1.5.0 as specified in the [manifest](../../package.json). Run these commands at the repository root.
 
 ```bash
 bun start

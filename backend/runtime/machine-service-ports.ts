@@ -3,7 +3,7 @@ import { randomUuid } from "../src/legacy/foundation";
 import type { CommandRunner } from "./podman";
 import type { ContainerEgress } from "./egress-relay";
 
-export const machineBaseImage = "docker.io/oven/bun@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18";
+export const machineBaseImage = "docker.io/oven/bun@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8";
 type LocalServicePort = { guestPort: number; host: string; hostPort: number };
 export type MachineDatabasePort = LocalServicePort;
 const allocated = new WeakSet<LocalServicePort>();

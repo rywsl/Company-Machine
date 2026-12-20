@@ -66,7 +66,7 @@ bun --no-env-file tools/execution-node.ts run $manager
   "memoryMiB": 8192,
   "platform": "win32",
   "arch": "x64",
-  "bun": "1.4.5",
+  "bun": "1.5.0",
   "capabilities": ["cas.verify", "machine.bun", "machine.checkpoint.v1"],
   "gpus": [{"id":"0","memoryMiB":16384,"backend":"cuda"}],
   "cache": [],

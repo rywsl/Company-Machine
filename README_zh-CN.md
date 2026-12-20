@@ -6,7 +6,7 @@
 
 ## 打开本地工厂
 
-在仓库根目录操作。[项目清单](package.json)指定 Bun 1.4.5。
+在仓库根目录操作。[项目清单](package.json)指定 Bun 1.5.0。
 
 ```bash
 bun start

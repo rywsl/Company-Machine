@@ -1,3 +1,4 @@
+import { machineBaseImage } from "../runtime/machine-service-ports";
 import { bindingDifference, callBinding, pinnedDefinition, sharedOutputScope } from "./machine-call-receipt";
 import type { MachineTrial } from "./machine-development-types";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
@@ -22,7 +23,7 @@ import { validateInlineSchema } from "../mrl/factory/schema";
 
 export { asyncAuthoredMachineState, syncAuthoredMachineState } from "./authored-machine-state";
 
-const image = "docker.io/oven/bun@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18";
+const image = machineBaseImage;
 const codePath = "/mao/machine";
 const runnerPath = "/mao/machine-input";
 const resultPath = "/tmp/mao-machine-result.json";

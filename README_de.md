@@ -6,7 +6,7 @@ Machen Sie aus einem Projekt einen wiederholbaren Ablauf. Beschreiben Sie Forema
 
 ## Erster Lauf
 
-Führen Sie im Stammverzeichnis des Repositorys unter Windows, macOS oder Linux mit Bun 1.4.5 diesen Befehl aus. MAO installiert die Build-Abhängigkeiten und erstellt die Webanwendung nur, wenn die fertige Version fehlt. Der Browsertreiber wird erst beim Start des integrierten Browsers benötigt.
+Führen Sie im Stammverzeichnis des Repositorys unter Windows, macOS oder Linux mit Bun 1.5.0 diesen Befehl aus. MAO installiert die Build-Abhängigkeiten und erstellt die Webanwendung nur, wenn die fertige Version fehlt. Der Browsertreiber wird erst beim Start des integrierten Browsers benötigt.
 
 ```bash
 bun start

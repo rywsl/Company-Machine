@@ -483,7 +483,7 @@ async function main(): Promise<void> {
     throw new Error("用法 bun run tools/verify-runtime.ts [--foreman]");
   }
   if (typeof Bun.YAML?.parse !== "function" || typeof Bun.YAML?.stringify !== "function") {
-    throw new Error(`Bun ${Bun.version} 缺少运行时验收所需的 Bun.YAML 接口。请使用已验证的 Bun 1.4.5`);
+    throw new Error(`Bun ${Bun.version} 缺少运行时验收所需的 Bun.YAML 接口。请使用已验证的 Bun 1.5.0`);
   }
   const provider = selectedContainerProvider();
   const health = await provider.ensureReady();

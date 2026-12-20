@@ -6,7 +6,7 @@ Turn a project into a repeatable workflow. Describe the result to **Foreman**, r
 
 ## Open the local factory
 
-From the repository root, use Bun (the [manifest](package.json) pins 1.4.5).
+From the repository root, use Bun (the [manifest](package.json) pins 1.5.0).
 
 ```bash
 bun start
