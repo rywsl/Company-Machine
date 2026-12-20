@@ -55,6 +55,7 @@ declare module "node:vm" {
 }
 
 declare module "node:zlib" {
+  export function crc32(data: Uint8Array): number;
   export function deflateRawSync(bytes: Uint8Array): Buffer;
   export function inflateSync(bytes: Uint8Array, options?: { maxOutputLength?: number }): Buffer;
 }

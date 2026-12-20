@@ -119,6 +119,7 @@ import type { RunPlan } from "./legacy/runplan";
 import { FactoryError } from "./legacy/errors";
 import { AuthoredMachineRuntime, asyncAuthoredMachineState, parseAuthoredMachinePublication, prepareAuthoredMachinePublication } from "./authored-machine";
 import { BrowserMachineRuntime, browserMachineDefinition, parseBrowserMachinePublication } from "./browser-machine";
+import { matchVerifiedStructure, type UiExperienceHooks, type UiExperienceMatcher } from "./ui-experience";
 import { selectedContainerProvider } from "../runtime/selected";
 import type { ContainerProvider, RuntimeHealth } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
@@ -317,6 +318,7 @@ export interface AsyncDispatchers {
 
 export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveReviewContext, "archiveHarnessProfiles" | "archiveHarnessSecretRef"> & {
   browser?: { executable?: string; allowLoopback?: boolean };
+  uiExperience?: UiExperienceHooks & { matcher?: UiExperienceMatcher };
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
   stopArchiveRun?: (runId: string) => Promise<void>;
   dispatchers?: AsyncDispatchers;
@@ -572,7 +574,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     skills: new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString()),
     machineDevelopment:web.development,
     machineGateway: web,
-    authoredMachines: new AuthoredMachineRuntime({ execution: () => management.execution(), provider: () => runtime, prepareSources, reviewBlob: storage.blob, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser), postgres:web.callablePostgres }),
+    authoredMachines: new AuthoredMachineRuntime({ execution: () => management.execution(), provider: () => runtime, prepareSources, reviewBlob: storage.blob, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser, undefined,
+      options.uiExperience ? options.uiExperience.matcher ?? matchVerifiedStructure : undefined, options.uiExperience), postgres:web.callablePostgres }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),
     projectUploadBlob: storage.blob,

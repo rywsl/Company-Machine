@@ -14,7 +14,7 @@ export type BrowserAction =
   | { type: "navigate"; url: string }
   | { type: "cdp"; method: string; params?: Record<string, unknown>; scope?: "target" | "browser"; timeoutMs?: number; maxBytes?: number }
   | { type: "script"; expression: string; context?: "isolated" | "main"; frameId?: string; awaitPromise?: boolean; userGesture?: boolean; timeoutMs?: number; maxBytes?: number }
-  | { type: "snapshot" }
+  | { type: "snapshot"; geometry?: boolean }
   | { type: "cardControl"; control: CardControl; activate?: boolean; documentId?: string }
   | { type: "click"; selector: string }
   | { type: "fill"; selector: string; text: string }
@@ -28,7 +28,8 @@ export type BrowserAction =
   | { type: "clickAt"; x: number; y: number }
   | { type: "drag"; fromX: number; fromY: number; toX: number; toY: number };
 
-type ElementInfo = { tag: string; role?: string; label: string; selector?: string; checked?: BrowserCheckedState };
+type ElementInfo = { tag: string; role?: string; label: string; selector?: string; checked?: BrowserCheckedState;
+  box?:number[]; icon?:true; annotations?:import("./ui-experience").UiAnnotation[] };
 export type BrowserActionResult = {
   url: string; title: string; text?: string; elements?: ElementInfo[]; matches?: boolean; documentId?: string;
   checked?: BrowserCheckedState; captcha?: CaptchaScan; viewport?: { width: number; height: number };
@@ -455,7 +456,21 @@ async function inspectPage(
       const role = roleOf(element);
       const checked = checkedState(element, role);
       const nativeControl = element instanceof HTMLInputElement && ["checkbox", "radio", "submit"].includes(element.type);
+      let box:number[]|undefined,icon=false;
+      if(action.geometry && window.visualViewport?.scale===1 && !element.closest(privateField) && !element.querySelector(privateField)) {
+        const {left,top,right,bottom}=element.getBoundingClientRect();
+        const hit=document.elementFromPoint((left+right)/2,(top+bottom)/2);
+        if(left>=0&&top>=0&&right<=innerWidth&&bottom<=innerHeight&&right>left&&bottom>top&&hit&&element.contains(hit)){
+          box=[Math.floor(left),Math.floor(top),Math.ceil(right),Math.ceil(bottom)];
+          icon=(tag==="button"||role==="button") && right-left<=192 && bottom-top<=192
+            && !textOf(element).trim() && !element.querySelector("video,canvas,iframe,object,embed")
+            && [0.15,0.5,0.85].every(u=>[0.15,0.5,0.85].every(v=>
+              element.contains(document.elementFromPoint(left+(right-left)*u,top+(bottom-top)*v))));
+        }
+      }
       return {
+        ...(box && {box}),
+        ...(icon && {icon:true as const}),
         tag, role: nativeControl ? role : element.getAttribute("role")?.slice(0, 64),
         label: (accessibleName(element) || element.getAttribute("placeholder") || "").trim().slice(0, 240),
         ...(checked === undefined ? {} : { checked }),

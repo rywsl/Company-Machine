@@ -144,6 +144,12 @@ Operator 的原生工具只能对当前领取且已有权限的操作申请单�
 
 Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查询 `browser.session.capabilities`。网页 Machine 则用 `machineId` 查询 `machine.browser.capabilities`。按 `actions` 中的完整操作名和 `required` 调用。恢复暂停的 Machine 时请沿用原请求编号和输入。
 
+宿主启用控件经验后，读取页面可在 `page.elements[i].annotations` 中看到已核准的用途、适用条件和核验方法。记录限定在当前业务系统、项目、工位与站点。普通观察不会主动发消息，也不会替你点击。仍应核对实际业务回执。
+
+宿主可以选用 Rust 图标匹配。启用前须指定可信动态库，分别授权图标读取和经验采纳。只有能与页面正文分离、具备实际控件框且处于允许范围内的图标才适合提取原型。图标移位后仍可能匹配。出现相互矛盾的解释或视觉证据不足时，请重新查看当前画面。
+
+为陌生图标补充说明时，在原授权会话或暂停的 Machine 上调用 `observe` 并传 `forAnnotation: true`。使用返回的 `annotationVersion` 和从零开始的控件下标 `index` 调用同范围的 `annotate`。脚本可用 `browserPage(target).annotationBasis()` 和 `annotate(annotation, { annotationVersion, index })`。首次写入用 `revision: 0`，更正时沿用回执里的 ID 与修订号。只填写可复用的说明，切勿写入页面正文或私密资料。候选须经宿主审核，撤销时传 `{id, revision, revoke: true}`。详见[控件标注字段和授权范围](../../spec/system/browser-machines.md)。
+
 调研公开 HTTPS 页面时，Operator 可以省略 `accountId` 调用 `browser.research.open`，将返回的 `id` 用作 `sessionId`。通过 `browser.research.step` 执行顶层页面脚本时，从 `value` 读取当次结果，默认上限 512 KiB。请让脚本同时返回页面网址、稳定条目标识和可核对的链接。只有页面明确显示回复关系时才记录父项，避免按显示顺序猜测。页面跳转或重新加载时，先重新观察，核对上次操作是否生效。指定账号、指定页面框架或使用 CDP 时只返回快照。完成后调用 `browser.research.close`。
 
 ## 重试 Machine 调用

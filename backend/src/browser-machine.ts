@@ -10,6 +10,7 @@ import { browserBatchLimits, browserCapabilities, browserCapabilityOperations, p
 import type { BusinessUnit } from "./models";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import { trackUnitCall } from "./unit-recovery";
+import { UiExperienceStore, observeUiExperience, type UiExperienceHooks, type UiExperienceMatcher } from "./ui-experience";
 
 export const browserMachineSchema = `
   CREATE TABLE IF NOT EXISTS browser_machine_recipes (
@@ -36,7 +37,7 @@ type Browser = Pick<ManagedBrowser, "hasAccount" | "openTab" | "incarnation" | "
 type Context = {
   machine: BusinessUnit;
   vision?: AttemptBrowserVision;
-  caller: { unitId: string; unitRunId: string; runId: string; businessSystemId: string };
+  caller: { unitId: string; unitRunId: string; runId: string; businessSystemId: string; projectId?: string };
   requestId: string;
   active: () => Promise<boolean>;
 };
@@ -249,7 +250,49 @@ export class BrowserMachineRuntime {
   private readonly running = new Set<string>();
 
   constructor(private readonly db: StateDatabase | AsyncStateDatabase, private readonly browser: Browser,
-    private readonly clock: Clock = new SystemClock()) {}
+    private readonly clock: Clock = new SystemClock(), private readonly matcher?:UiExperienceMatcher,
+    private readonly uiHooks?:UiExperienceHooks) {}
+
+  private async observation(accountId:string,tabId:string,token:string,origin:string,caller:Context["caller"],
+    check:()=>Promise<void>,args:Record<string,unknown>,write:boolean){
+    const {businessSystemId,unitId,projectId}=caller;
+    await check();
+    if(!projectId || (!this.matcher && !write && args.forAnnotation!==true)){
+      if(write||args.forAnnotation===true)throw failed("UI_EXPERIENCE_SCOPE_REQUIRED","标注需要当前工位的项目授权");
+      const page=await this.browser.perform(accountId,tabId,token,{type:"snapshot"});
+      await check();
+      return {page};
+    }
+    const scope={businessSystemId,unitId,projectId,origin};
+    const store=new UiExperienceStore(this.db,scope,check,()=>this.clock.now().toISOString());
+    const binding=digest([caller.unitRunId,accountId,tabId,scope]);
+    let open=true;
+    const read=async()=>{
+      await check();
+      let document="";
+      const page=await this.browser.perform(accountId,tabId,token,{type:"snapshot",geometry:true},async frame=>{
+        if(new URL(frame.url).origin!==origin || !frame.loaderId)throw failed("UI_EXPERIENCE_PAGE_CHANGED","授权页面已更换");
+        document=frame.loaderId;
+      });
+      await check();
+      return {page,document};
+    };
+    const capture=this.browser.visualSource?async()=>{
+      if(!open)throw failed("UI_EXPERIENCE_PAGE_CHANGED","本次页面读取已结束");
+      const source=await this.browser.visualSource!(accountId,tabId,origin,async()=>{
+        await check();
+        return open;
+      });
+      const bytes=await source.capture();
+      await check();
+      return bytes;
+    }:undefined;
+    try {
+      const result=await observeUiExperience({store,scope,binding,read,capture,matcher:this.matcher,hooks:this.uiHooks,args,write});
+      await check();
+      return result;
+    } finally { open=false; }
+  }
 
   hasAccount(id: string) { return this.browser.hasAccount(id); }
 
@@ -547,12 +590,17 @@ export class BrowserMachineRuntime {
         await this.browser.release(accountId, tabId, lease.token);
       }
     }
-    const action: BrowserAction | undefined = op === "browser.session.observe" ? { type: "snapshot" } : sessionAction(args.action, origin);
+    const annotating=op==="browser.session.annotate";
+    const action: BrowserAction | undefined = observing || annotating ? { type: "snapshot" } : sessionAction(args.action, origin);
     if (!action) throw invalid();
     const lease = await this.browser.claim(accountId, tabId, { id: digest([caller.unitRunId, sessionId]), kind: "agent", origins: [origin] });
     try {
-      if(op==="browser.session.observe") await check();
-      else await trackInteractive();
+      if(observing || annotating) {
+        if(annotating && spec.projectId!==caller.projectId)throw unavailable();
+        return await this.observation(accountId,tabId,lease.token,origin,
+          spec.projectId===caller.projectId?caller:{...caller,projectId:undefined},check,args,annotating);
+      }
+      await trackInteractive();
       const page = await this.browser.perform(accountId, tabId, lease.token, action);
       await check();
       return { page };
@@ -801,9 +849,12 @@ export class BrowserMachineRuntime {
         }, perform, step);
         return { ...halted(state.reason ?? "page-change"), batch };
       }
-      if (op === "machine.browser.observe") {
-        const page = await perform({ type: "snapshot" });
-        return { ...halted(state.reason ?? "page-change"), page, ...(page.captcha ? { captcha: page.captcha } : {}) };
+      if (op === "machine.browser.observe" || op==="machine.browser.annotate") {
+        const result=await this.observation(accountId,state.tabId,lease.token,origin,caller,async()=>{
+          if(!await callAllowed())throw failed("BROWSER_MACHINE_BUSY","网页 Machine 检查点已变更");
+        },args,op==="machine.browser.annotate");
+        const captcha="page" in result ? result.page?.captcha : undefined;
+        return { ...halted(state.reason ?? "page-change"), ...result, ...(captcha ? {captcha} : {}) };
       }
       if (op === "machine.browser.step") {
         const next = parseStep(args.step, origin);

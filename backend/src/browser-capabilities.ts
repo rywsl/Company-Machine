@@ -80,12 +80,13 @@ function targetAction(op: string, args: Record<string, unknown>): BrowserAction 
 type BrowserScope = "browser" | "browser.session" | "machine.browser";
 export const browserBatchLimits = { maxActions: 16, maxResultBytes: 768 * 1024, dispatchWindowMs: 30_000 } as const;
 export const scopedBrowserActions = (scope: BrowserScope) =>
-  [...browserCapabilityOperations, ...(scope === "browser" ? [] : ["browser.batch"])].map(op => scope + op.slice("browser".length)).sort();
+  [...browserCapabilityOperations, ...(scope === "browser" ? [] : ["browser.batch","browser.annotate"])].map(op => scope + op.slice("browser".length)).sort();
 export const sessionBrowserActions = new Set(scopedBrowserActions("browser.session"));
 export const machineBrowserActions = new Set(scopedBrowserActions("machine.browser"));
 
 const requiredFields: Record<string, string[]> = {
   "browser.batch": ["actions"],
+  "browser.annotate": ["annotation"],
   "browser.cdp.send": ["method"], "browser.script.evaluate": ["expression"],
   "browser.target.activate": ["targetId"], "browser.target.close": ["targetId"],
   "browser.clipboard.write": ["text"], "browser.permission.get": ["name"],

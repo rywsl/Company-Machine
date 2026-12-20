@@ -54,6 +54,7 @@ import { dirname, join, resolve } from "node:path";
 import { RandomIds, canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
 import { AuthoredMachineRuntime, syncAuthoredMachineState, parseAuthoredMachinePublication, prepareAuthoredMachinePublication } from "./authored-machine";
 import { BrowserMachineRuntime, browserMachineDefinition, parseBrowserMachinePublication } from "./browser-machine";
+import { matchVerifiedStructure, type UiExperienceHooks, type UiExperienceMatcher } from "./ui-experience";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf, Warehouse } from "./legacy/warehouse";
 import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type BusinessSystem, type Event, type HarnessProfile, type OperatorSignalKind, type OperatorSignalSeverity, type ProjectUpdate, type TalkMessage } from "./models";
 import { isMachineProducerProof } from "./machine-provenance";
@@ -462,6 +463,7 @@ function runtimeDependency(health: RuntimeHealth, provider = "podman", checking 
 
 interface BackendAppOptions {
   browser?: { executable?: string; allowLoopback?: boolean };
+  uiExperience?: UiExperienceHooks & { matcher?: UiExperienceMatcher };
   dbPath?: string;
   legacyPath?: string;
   runtime?: RuntimeProbe | ContainerProvider;
@@ -812,7 +814,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const provider = runtime as Partial<ContainerProvider>;
       if (typeof provider.open !== "function") throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "当前运行时无法启动 Machine 容器");
       return runtime as ContainerProvider;
-    }, prepareSources: prepareMachineSources, reviewBlob: storage.blob, state: syncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser), postgres:machineWeb.callablePostgres }),
+    }, prepareSources: prepareMachineSources, reviewBlob: storage.blob, state: syncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser, undefined,
+      options.uiExperience ? options.uiExperience.matcher ?? matchVerifiedStructure : undefined, options.uiExperience), postgres:machineWeb.callablePostgres }),
     store, events, materialStage: (target) => target === "native" || supportsContainerMounts() ? createMaterialFileStage(uploads()) : undefined,
     chrome: { chromeRoot: join(storageRoot, "browser", "runtime"), chromeExecutable: options.browser?.executable },
     ...options.operator, onProgress: dispatchOperatorRun, ensureRuntime, readSecret: (ref) => storage.secret.get(ref),

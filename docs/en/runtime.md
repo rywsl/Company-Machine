@@ -49,6 +49,12 @@ The built-in browser has separate settings and always runs on the MAO host. The 
 
 MAO periodically checks open Operator tabs without refreshing pages or extending sign-in. In `browser.session.list`, `health` reports a fresh check and `lastCheck` shows the most recent background result. A reachable page can still require sign-in. When `recoverable=true`, call `browser.session.observe` with the existing `sessionId` to reopen the registered entry in the same dedicated account. Request a new authorization only when sign-in or renewed confirmation is required. Save progress and stop if the site restricts access.
 
+When the host enables UI experience, `page.elements[i].annotations` can include approved guidance for the current system, project, Operator unit and site. Verify the actual business result separately. Reading these hints sends no notification and performs no input.
+
+The host may enable Rust icon matching with a trusted native library. Approve pixel access separately from accepting the guidance. Only allow clearly bounded icons that can be isolated from private page content. A moved icon may still match. Inspect the current page when interpretations conflict or the available evidence is insufficient.
+
+To describe a control, use `browserPage(target).annotationBasis()` on the authorized session or paused Machine, then call `annotate(annotation, { annotationVersion, index })` with the returned version and zero-based element index. Start at revision zero and use the acknowledged revision for corrections. Include reusable guidance only. Keep page contents and credentials private. The host decides whether to approve each entry. To withdraw an entry, pass `{id, revision, revoke: true}` as the annotation. See the [browser Machine contract](../../spec/system/browser-machines.md).
+
 Ask the Foreman to look up `authorizationId` with `browser.authorization.list` using `projectId` and the binding `name`. To register a visible sign-in marker, call `browser.authorization.health` with the following fields, replacing the example values with the approved site and a stable marker visible only after sign-in.
 
 ```json

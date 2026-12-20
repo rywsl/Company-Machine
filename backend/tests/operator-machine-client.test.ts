@@ -258,3 +258,26 @@ test("browser SDK keeps the session or paused call fixed across compact operatio
   expect(seen[4].args.step).toEqual({ type: "click", selector: "#ok" });
   expect(output.result).toMatchObject({ a: "one", b: "two", batch: { durationsMs: [1, 2] } });
 });
+
+test("browser SDK binds annotation versions to the authorized session and original Machine request", { timeout: 15_000 }, async () => {
+  const seen: CtlRequest[] = [];
+  const output = await guest(`
+    const tab = browserPage({ sessionId: "authorized" });
+    const basis = await tab.annotationBasis();
+    const result = await tab.annotate({ id: "properties", revision: 0 }, {
+      annotationVersion: basis.annotationVersion, index: 2, sessionId: "unrelated"
+    });
+    const machine = browserPage({machineId:"machine",requestId:"r",input:{original:true}});
+    await machine.annotate({ id: "properties", revision: 1, revoke:true });
+    script.finish({status:"completed",result});
+  `, request => {
+    seen.push(request);
+    if(request.op==="browser.session.observe")return {page:{},annotationVersion:"v1"};
+    return {annotation:{id:"properties",revision:1,status:"candidate"}};
+  });
+  expect(seen.map(r=>r.op)).toEqual(["browser.session.observe","browser.session.annotate","machine.browser.annotate"]);
+  expect(seen[0].args).toEqual({sessionId:"authorized",forAnnotation:true});
+  expect(seen[1].args).toMatchObject({sessionId:"authorized",annotationVersion:"v1",index:2});
+  expect(seen[2].args).toMatchObject({machineId:"machine",requestId:"r",input:{original:true},annotation:{revoke:true}});
+  expect(output.result).toMatchObject({status:"candidate"});
+});

@@ -1,6 +1,7 @@
 import { machineFailure, privateMachineTrial, type MachineTrial } from "./machine-development-types";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import { browserMachineSchema } from "./browser-machine";
+import { uiExperienceSchema } from "./ui-experience";
 import { machinePostgresSchema } from "./machine-postgres";
 import { archiveInstallationSchema } from "./archive-installation-schema";
 import { trackUnitCall, unitRecoverySchema } from "./unit-recovery";
@@ -26,6 +27,7 @@ export const authoredMachineStateSchema = `
     id VARCHAR(71) PRIMARY KEY, digest VARCHAR(71) NOT NULL
   );
   ${browserMachineSchema}
+  ${uiExperienceSchema}
   ${archiveInstallationSchema}
   ${machinePostgresSchema}
 `;

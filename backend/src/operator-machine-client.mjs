@@ -224,6 +224,9 @@ export function browserPage(target) {
     capabilities: () => call("capabilities"),
     step,
     snapshot: async () => (await call("observe")).page,
+    annotationBasis: () => call("observe", { forAnnotation: true }),
+    annotate: async (annotation, { annotationVersion, index } = {}) =>
+      (await call("annotate", { annotation, annotationVersion, index })).annotation,
     screenshot: () => call("observe", { screenshot: true }),
     watch: handler => mountVisualWatcher(id, handler),
     waitFor: (selector, { timeoutMs } = {}) => step({ type: "waitFor", selector, timeoutMs }),

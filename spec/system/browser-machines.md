@@ -31,6 +31,13 @@
 - 实现：`backend/src/operator-machines.ts#operatorMachines`
 - 实现：`backend/src/operator-print.ts#operatorPrintChrome`
 - 实现：`backend/src/browser-machine.ts#BrowserMachineRuntime`
+- 实现：`backend/src/ui-experience.ts#UiExperienceStore`
+- 实现：`backend/src/ui-experience.ts#uiExperienceSchema`
+- 实现：`backend/src/ui-experience.ts#observeUiExperience`
+- 实现：`backend/src/ui-experience.ts#matchVerifiedStructure`
+- 实现：`backend/src/ui-experience-icons.ts#createUiIconExperience`
+- 实现：`backend/src/ui-experience-png.ts#decodeChromeViewport`
+- 实现：`backend/src/operator-machine-client.mjs#browserPage`
 - 实现：`backend/src/browser-machine.ts#parseBrowserMachinePublication`
 - 实现：`backend/src/browser-vision.ts#AttemptBrowserVision`
 - 实现：`backend/src/browser-card-actions.ts#BrowserCardActions`
@@ -143,11 +150,38 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 
 浏览器提交在外部操作登记时关联原工位运行，实际分配后关联执行任务与外部操作。成功回执和人工核对证据分别通过 `receipt` 和 `reviewed` 关系追溯到对应的 CAS 对象。
 
+### 5.5 读取时附带控件经验
+
+MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_experience` 表。每条经验以调用方的业务系统、项目、工位、站点来源和经验 ID 隔离，永久清除业务系统时一并清理。通过其他系统的 Machine 访问网页时仍按原调用工位分区。没有项目的调用方保留原有观察能力，不能创建项目标注。
+
+1. 在有效的 `browser.session.observe` 或待 Agent 处理的 `machine.browser.observe` 上指定 `forAnnotation: true`。返回的 `annotationVersion` 绑定当前调用、标签页、文档、可见控件和视口。截图和监听不发布经验。SDK 使用 `browserPage(target).annotationBasis()` 取得依据。
+2. 通过同一范围的 `browser.session.annotate` 或 `machine.browser.annotate` 提供 `annotationVersion`、从零开始的 `index` 和 `annotation`。标注含 `id`、`revision`、`kind`、`semanticKey`、`label`、`context`、`meaning`、`verify`。类别为 `tool` 或 `situation`。新建时修订为零，更正时传当前修订，条件写入只有一个竞争者成功。SDK 使用 `annotate(annotation, { annotationVersion, index })`。撤销传 `{id, revision, revoke: true}`，清空正文与原型，保留撤销版本。撤销后的 ID 不能再次使用。
+3. 新标注默认是候选。宿主通过应用选项 `uiExperience.approve` 显式复核后才是已验证经验。输入端不能传入验证状态、向量、选择器或任意控件坐标。仅存可复用的语义摘要、匹配摘要与可选的 160 字节原型。不得提交页面正文、账号资料或凭据。结构匹配以路径及唯一控件的选择器、标签和角色生成摘要，不保存原选择器与截图。
+4. 宿主可注入 `uiExperience.matcher` 和 `sampleIcons`。有精确且可见的控件框时，可从同一授权页面截取 PNG，由可信提取器按实际 CSS 框与视口生成固定长度原型。缺框时不猜坐标，不提取原型。只启用结构匹配时使用 `matchVerifiedStructure`。提取器和匹配器不接收输入句柄、账号或租约。
+5. 读取时只匹配本分区最近更新的 256 项已验证记录。返回前复查授权、文档和修订。命中项在原 `page.elements[index].annotations` 中保留语义字段、修订和 `status=verified`。无匹配器、无候选或未命中时保留原观察。读取不会训练模型、累积正例、主动发送通知或派发页面动作。经验只提供判断依据，业务成功仍须独立核验。
+
+### 5.6 可选的 Rust 图标匹配
+
+应用宿主可以把 `createUiIconExperience({engine, iconContext, approve, decode})` 的返回值作为 `uiExperience` 传给同步或异步服务。MAO 控制面只调用注入的 `engine.prototype` 与 `engine.match`，不加载原生模块。要使用 Rust，宿主可从独立仓库 `mao-computer-use-runtime` 的 `integration/mao-experience-native.ts` 调用 `openNativeIconEngine(library)`，传入受信任的本机动态库绝对路径，并在所有读取结束后调用 `engine.close()`。默认解码器仅支持 Chrome 的非交错 8 位 RGB 或 RGBA PNG，校验块长度、校验和、像素上限与输出长度。宿主可以注入自己的 `decode`。
+
+1. `iconContext` 根据当前范围、页面、下标和读取目的返回可复用的上下文标识。未授权时返回 `undefined`。页面文字和待保存的经验均不能自行授予像素权限。仅对无直接显示文字且通过多点可见性检查的小按钮取样，排除表单内容、视频、画布与嵌入页面。宿主仍须核实该图标确实可与私密内容分离。
+2. 在同一工作区内，写入依据包含已批准的图标描述。提取原型时只传入裁切后的连续 RGB 数据和尺寸。匹配时只传入原型和本次同一上下文内的数字含义编号。图标变化、原型缺乏信息或上下文不符时不发布视觉结论。带原型的条目不会在图形匹配失败后退到原选择器。结构读取复查图标、授权、文档及经验修订。候选修改不能覆盖已核验条目。
+3. 相同控件有多个不同工具解释时，保留独立的情境标注，暂不附加矛盾的工具解释。适配器只识别图标，不从文字自动推导业务事实。测试用环境变量仅供隔离验收，不能用来为服务加载动态库。
+
 ## 6. 错误
 
 `BROWSER_MACHINE_CALL_CONFLICT` 表示复用调用标识时输入或定义不符。`BROWSER_MACHINE_BUSY` 表示并发调用或检查点变化。`BROWSER_MACHINE_RECEIPT_REQUIRED` 表示前一动作仍需核验。授权失效报 `BROWSER_MACHINE_ACCESS_ENDED`。普通页面动作遇到验证可返回 `BROWSER_HUMAN_VERIFICATION_REQUIRED`。
 
+`UI_EXPERIENCE_INVALID` 表示字段、标注依据或原型无效。`UI_EXPERIENCE_NO_EVIDENCE` 表示没有可靠控件依据。`UI_EXPERIENCE_CONFLICT` 表示修订、归属或撤销状态不允许本次写入。`UI_EXPERIENCE_PAGE_CHANGED` 表示匹配期间页面已变化，应重新读取。原会话授权和 Machine 检查点失效仍沿用对应的浏览器错误。
+
 ## 7. 验收测试
+
+- 验收：`backend/tests/ui-experience.test.ts#Operator session and paused Machine share authorized observations but not write authority from tool arguments`
+- 验收：`backend/tests/ui-experience.test.ts#read checks revision again after model inference and rejects a different document`
+- 验收：`backend/tests/ui-experience.test.ts#missing geometry never triggers extraction and lost authorization prevents publication`
+- 验收：`backend/tests/ui-experience.test.ts#conflicting verified tool meanings stay hidden without suppressing independent situation hints`
+- 验收：`backend/tests/ui-experience.test.ts#Chrome PNG decoding verifies checksums, row filters and complete RGB or RGBA data`
+- 验收：`backend/tests/operator-machine-client.test.ts#browser SDK binds annotation versions to the authorized session and original Machine request`
 
 - 验收：`backend/tests/host-browser.test.ts#browser-login resolves only a local enrolled target, withdraws the profile and rotates owner consent`
 - 验收：`backend/tests/host-browser.test.ts#browser operator actions require exact owner and unit grants and never resend uncertain writes`

@@ -1,0 +1,343 @@
+import { createHash } from "node:crypto";
+import { FactoryError } from "./legacy/errors";
+import type { BrowserActionResult } from "./managed-browser";
+import { sanitizePortableText } from "./portable-sanitizer";
+import type { AsyncStateDatabase, StateDatabase } from "./state-database";
+
+export const uiExperienceSchema = `
+  CREATE TABLE IF NOT EXISTS ui_experience (
+    scope_digest VARCHAR(64) NOT NULL, experience_id VARCHAR(96) NOT NULL,
+    business_system_id VARCHAR(192) NOT NULL, project_id VARCHAR(192) NOT NULL, unit_id VARCHAR(192) NOT NULL,
+    revision INTEGER NOT NULL, status VARCHAR(16) NOT NULL, payload TEXT NOT NULL, updated_at VARCHAR(32) NOT NULL,
+    PRIMARY KEY(scope_digest,experience_id)
+  );`;
+
+type Db = StateDatabase | AsyncStateDatabase;
+export type UiExperienceScope = { businessSystemId: string; projectId: string; unitId: string; origin: string };
+export type UiAnnotation = {
+  id: string;
+  revision: number;
+  kind: "tool" | "situation";
+  semanticKey: string;
+  label: string;
+  context: string;
+  meaning: string;
+  verify: string;
+  status: "verified";
+};
+export type UiExperienceCandidate = UiAnnotation & { anchor?: string; prototype?: number[]; iconGroup?: string };
+export type UiIcon = { prototype: Uint8Array; iconGroup: string };
+export type UiIconSource = {
+  scope: Readonly<UiExperienceScope>;
+  page: BrowserActionResult;
+  capture?: () => Promise<Uint8Array>;
+};
+export type UiExperienceMatcher = (input: {
+  scope: Readonly<UiExperienceScope>;
+  page: BrowserActionResult;
+  origin: string;
+  candidates: readonly UiExperienceCandidate[];
+  capture?: () => Promise<Uint8Array>;
+}) => Promise<readonly { index: number; id: string; revision: number }[]>;
+export type UiExperienceHooks = {
+  approve?: (scope: Readonly<UiExperienceScope>, entry: Readonly<Omit<UiAnnotation, "status">>) => Promise<boolean>;
+  sampleIcons?: (source: UiIconSource) => Promise<ReadonlyMap<number, UiIcon>>;
+};
+type Data = Omit<UiExperienceCandidate, "id" | "revision" | "status">;
+type Row = { experience_id: string; revision: number; payload: string };
+type RecordInput = Omit<UiAnnotation, "status">;
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const reject = (code = "UI_EXPERIENCE_INVALID") => new FactoryError(code, "请核对页面授权、控件位置和标注版本");
+const invalid = () => {
+  throw reject();
+};
+const keyPattern = /^[a-z0-9][a-z0-9_.-]{0,95}$/;
+const text = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.trim().length > 0 &&
+  value.length <= 256 &&
+  !/[\x00-\x1f\x7f]|\[REDACTED\]|(?:https?|file):\/\/|\bbearer\s+|\bsk-[a-z0-9_-]{8,}/i.test(value) &&
+  sanitizePortableText(value) === value;
+const own = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const fields = ["id", "revision", "kind", "semanticKey", "label", "context", "meaning", "verify"];
+
+function parse(value: unknown): RecordInput | { id: string; revision: number; revoke: true } {
+  if (
+    !own(value) ||
+    !text(value.id) ||
+    !keyPattern.test(value.id) ||
+    typeof value.revision !== "number" ||
+    !Number.isSafeInteger(value.revision) ||
+    value.revision < 0 ||
+    value.revision >= 2147483647
+  )
+    throw reject();
+  const { id, revision } = value;
+  if (value.revoke === true && revision > 0 && Object.keys(value).length === 3) return { id, revision, revoke: true };
+  const { kind, semanticKey, label, context, meaning, verify } = value;
+  if (
+    Object.keys(value).some((k) => !fields.includes(k)) ||
+    (kind !== "tool" && kind !== "situation") ||
+    !text(semanticKey) ||
+    !keyPattern.test(semanticKey) ||
+    !text(label) ||
+    !text(context) ||
+    !text(meaning) ||
+    !text(verify)
+  )
+    throw reject();
+  return { id, revision, kind, semanticKey, label, context, meaning, verify };
+}
+
+// The caller supplies an already authorized page, never an account, selector or box from tool arguments.
+function anchor(page: BrowserActionResult, index: number) {
+  const el = page.elements?.[index];
+  if (
+    !el?.selector ||
+    !/(^#|\[data-testid=|\[name=)/.test(el.selector) ||
+    page.elements!.filter((e) => e.selector === el.selector).length !== 1
+  )
+    return;
+  return digest([new URL(page.url).pathname, el.tag, el.role ?? "", el.label, el.selector]);
+}
+export const matchVerifiedStructure: UiExperienceMatcher = async ({ page, candidates }) => {
+  const entries = (page.elements ?? []).map((_, index) => anchor(page, index));
+  return candidates.flatMap((c) => {
+    if (!c.anchor || c.prototype) return [];
+    const index = entries.indexOf(c.anchor);
+    return index < 0 ? [] : [{ index, id: c.id, revision: c.revision }];
+  });
+};
+
+const ownerSql = `FROM business_units AS unit
+  JOIN projects AS project ON project.id=unit.project_id AND project.business_system_id=unit.business_system_id
+  JOIN business_systems AS system_row ON system_row.id=unit.business_system_id
+  WHERE unit.business_system_id=? AND unit.project_id=? AND unit.id=? AND unit.kind='operator'
+    AND unit.status='ready' AND system_row.status='active'`;
+
+// One conditional DML statement works with the sync SQLite fence and async provider transactions.
+export class UiExperienceStore {
+  private readonly partition: string;
+  private readonly owner: string[];
+  constructor(
+    private readonly db: Db,
+    private readonly scope: UiExperienceScope,
+    private readonly check: () => Promise<void>,
+    private readonly now: () => string,
+  ) {
+    this.scope = Object.freeze({ ...scope });
+    this.owner = [scope.businessSystemId, scope.projectId, scope.unitId];
+    if (this.owner.some((v) => !v) || !scope.origin || new URL(scope.origin).origin !== scope.origin) throw reject();
+    this.partition = digest([...this.owner, scope.origin]);
+  }
+
+  async candidates(): Promise<UiExperienceCandidate[]> {
+    await this.check();
+    const rows = await this.db
+      .query<Row>(
+        `SELECT experience_id,revision,payload FROM ui_experience
+      WHERE scope_digest=? AND status='verified' AND EXISTS (SELECT 1 ${ownerSql})
+      ORDER BY updated_at DESC,experience_id LIMIT 256`,
+      )
+      .all(this.partition, ...this.owner);
+    await this.check();
+    return rows.map((row) => ({
+      ...(JSON.parse(row.payload) as Data),
+      id: row.experience_id,
+      revision: Number(row.revision),
+      status: "verified",
+    }));
+  }
+
+  async save(
+    value: unknown,
+    evidence: () => Promise<{ anchor?: string; prototype?: Uint8Array; iconGroup?: string }>,
+    approve?: UiExperienceHooks["approve"],
+  ) {
+    const item = parse(value);
+    await this.check();
+    const { id, revision } = item;
+    let status: "verified" | "candidate" | "revoked" = "revoked";
+    let payload = "{}";
+    if (!("revoke" in item)) {
+      const seen = await evidence();
+      if (seen.prototype !== undefined && (!(seen.prototype instanceof Uint8Array) || seen.prototype.length !== 160))
+        throw reject();
+      if (seen.anchor && !/^[0-9a-f]{64}$/.test(seen.anchor)) throw reject();
+      if (seen.iconGroup && (!seen.prototype || !/^[0-9a-f]{64}$/.test(seen.iconGroup))) throw reject();
+      if (!seen.anchor && !seen.prototype) throw reject("UI_EXPERIENCE_NO_EVIDENCE");
+      const { kind, semanticKey, label, context, meaning, verify } = item;
+      const data: Data = {
+        kind,
+        semanticKey,
+        label,
+        context,
+        meaning,
+        verify,
+        anchor: seen.anchor,
+        iconGroup: seen.iconGroup,
+        prototype: seen.prototype && Array.from(seen.prototype),
+      };
+      payload = JSON.stringify(data);
+      status =
+        (await approve?.(Object.freeze({ ...this.scope }), Object.freeze({ ...item }))) === true ? "verified" : "candidate";
+    }
+    await this.check();
+    const mysql = this.db.dialect === "mysql";
+    const result =
+      revision === 0
+        ? await this.db
+            .query(
+              `INSERT ${mysql ? "IGNORE" : ""} INTO ui_experience
+        (scope_digest,experience_id,business_system_id,project_id,unit_id,revision,status,payload,updated_at)
+        SELECT ?,?,unit.business_system_id,unit.project_id,unit.id,1,?,?,? ${ownerSql}
+        ${mysql ? "" : "ON CONFLICT(scope_digest,experience_id) DO NOTHING"}`,
+            )
+            .run(this.partition, id, status, payload, this.now(), ...this.owner)
+        : await this.db
+            .query(
+              `UPDATE ui_experience SET revision=revision+1,status=?,payload=?,updated_at=?
+          WHERE scope_digest=? AND experience_id=? AND revision=? AND status<>'revoked'
+            AND (status='candidate' OR ? IN ('verified','revoked'))
+            AND EXISTS(SELECT 1 ${ownerSql})`,
+            )
+            .run(status, payload, this.now(), this.partition, id, revision, status, ...this.owner);
+    if (result.changes !== 1) throw reject("UI_EXPERIENCE_CONFLICT");
+    await this.check();
+    return { id, revision: revision + 1, status };
+  }
+}
+
+type Observation = { page: BrowserActionResult; document: string };
+type Input = {
+  store: UiExperienceStore;
+  scope: UiExperienceScope;
+  binding: string;
+  read: () => Promise<Observation>;
+  capture?: () => Promise<Uint8Array>;
+  matcher?: UiExperienceMatcher;
+  hooks?: UiExperienceHooks;
+  args: Record<string, unknown>;
+  write: boolean;
+};
+export async function observeUiExperience({ store, scope, binding, read, capture, matcher, hooks, args, write }: Input) {
+  if (write) {
+    if ("prototype" in args || "status" in args) throw reject();
+    parse(args.annotation);
+  }
+  const observed = await read();
+  const { page, document } = observed;
+  const revoke = write && own(args.annotation) && args.annotation.revoke === true;
+  const samples = async ({ page, document }: Observation) => {
+    if (
+      !hooks?.sampleIcons ||
+      !page.elements?.some((el) => el.icon && el.box) ||
+      revoke ||
+      (!write && args.forAnnotation !== true) ||
+      !document ||
+      page.captcha?.found ||
+      new URL(page.url).origin !== scope.origin
+    )
+      return;
+    return hooks.sampleIcons({ page: structuredClone(page), scope: Object.freeze({ ...scope }), capture });
+  };
+  const icons = await samples(observed);
+  const version = ({ page, document }: Observation, samples?: ReadonlyMap<number, UiIcon>) =>
+    digest([
+      binding,
+      document,
+      page.url,
+      page.viewport,
+      page.elements,
+      page.captcha?.found,
+      samples && [...samples.entries()].sort(([a], [b]) => a - b),
+    ]);
+  const annotationVersion = version(observed, icons);
+  const view = () => {
+    // Geometry is host evidence. Keep the original public shape if nothing was attached.
+    const elements = page.elements?.map(({ box, icon, ...rest }) => rest);
+    return { page: { ...page, ...(elements && { elements }) }, ...(args.forAnnotation === true && { annotationVersion }) };
+  };
+  const permitted = !!document && !page.captcha?.found && new URL(page.url).origin === scope.origin;
+  if (!permitted) {
+    if (write || args.forAnnotation === true) throw reject("UI_EXPERIENCE_PAGE_UNAVAILABLE");
+    return view();
+  }
+  if (revoke) {
+    return { annotation: await store.save(args.annotation, async () => invalid()) };
+  }
+  const fresh = async () => {
+    const current = await read();
+    if (version(current, await samples(current)) !== annotationVersion) throw reject("UI_EXPERIENCE_PAGE_CHANGED");
+  };
+  if (write) {
+    const index = args.index;
+    if (
+      args.annotationVersion !== annotationVersion ||
+      typeof index !== "number" ||
+      !Number.isSafeInteger(index) ||
+      index < 0 ||
+      !page.elements?.[index]
+    )
+      throw reject();
+    const annotation = await store.save(
+      args.annotation,
+      async () => {
+        if (icons && own(args.annotation) && args.annotation.kind === "tool") {
+          const icon = icons.get(index);
+          if (!icon && page.elements?.[index]?.icon) throw reject("UI_EXPERIENCE_NO_EVIDENCE");
+          return { anchor: anchor(page, index), ...icon };
+        }
+        return { anchor: anchor(page, index) };
+      },
+      async (s, entry) => {
+        const approved = await hooks?.approve?.(s, entry);
+        await fresh();
+        return approved === true;
+      },
+    );
+    return { annotation };
+  }
+  if (!matcher || !page.elements?.length) return view();
+  const candidates = await store.candidates();
+  if (!candidates.length) return view();
+  let matches: Awaited<ReturnType<UiExperienceMatcher>>;
+  try {
+    matches = await matcher({
+      page: structuredClone(page),
+      scope: Object.freeze({ ...scope }),
+      origin: scope.origin,
+      candidates: structuredClone(candidates),
+      capture,
+    });
+  } catch {
+    return view();
+  }
+  if (!Array.isArray(matches) || !matches.length || matches.length > 512) return view();
+  await fresh();
+  const live = await store.candidates();
+  const result = view();
+  const seen = new Set<string>();
+  for (const match of matches) {
+    if (!own(match) || typeof match.index !== "number" || !Number.isSafeInteger(match.index) || match.index < 0) continue;
+    const { index, id, revision } = match;
+    const element = result.page.elements?.[index];
+    const item = live.find((c) => c.id === id && c.revision === revision);
+    if (!element || !item || !candidates.some((c) => c.id === id && c.revision === revision)) continue;
+    const token = index + "-" + item.id;
+    if (seen.has(token)) continue;
+    seen.add(token);
+    const { prototype, anchor, iconGroup, ...annotation } = item;
+    (element.annotations ??= []).push(annotation);
+  }
+  for (const element of result.page.elements ?? []) {
+    if (!element.annotations) continue;
+    const tools = element.annotations.filter((a) => a.kind === "tool");
+    if (new Set(tools.map((a) => digest([a.semanticKey, a.meaning, a.verify]))).size > 1) {
+      element.annotations = element.annotations.filter((a) => a.kind !== "tool");
+      if (!element.annotations.length) delete element.annotations;
+    }
+  }
+  return result;
+}

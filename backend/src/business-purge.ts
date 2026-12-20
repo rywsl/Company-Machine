@@ -155,6 +155,7 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
     ["business_graph_releases", system],
     ["business_conversions", system],
     ["business_resource_grants", unitOwned],
+    ["ui_experience", system],
     ["authored_machine_state", unitOwned],
     ["authored_machine_trial_state", unitOwned],
     ["browser_machine_heads", through("machine_id", units)],
