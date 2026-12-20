@@ -5,6 +5,8 @@ import { join } from "node:path";
 import type { Page } from "rebrowser-puppeteer-core";
 import type { BackendApp } from "../src/server";
 import { operatorCredentialKey } from "../src/operator-credential-delegation";
+import { businessResourceSignal } from "../src/business-resource-grants";
+import { loginSpec } from "../src/browser-authorization";
 import type { Bootstrap } from "../../frontend/src/types";
 import { chromeFramePoint, fitChromeFrame } from "../../frontend/src/components/chrome-projection";
 import { basicConstitutionText } from "../src/constitution-text";
@@ -280,12 +282,12 @@ test("Web status labels cover actions, runs, packages and deliveries while prese
 
 const chrome = process.env.MAO_ACCEPTANCE_CHROME ?? process.env.MAO_TEST_CHROME;
 if (chrome) {
-  const withPage = async (run: (page: Page, url: string, app: BackendApp) => Promise<void>) => {
+  const withPage = async (run: (page: Page, url: string, app: BackendApp) => Promise<void>, browser?: { executable: string; allowLoopback: true }) => {
     const { startServer } = await import("../src/server");
     const puppeteer = fromWeb("rebrowser-puppeteer-core").default;
     const root = mkdtempSync(join(tmpdir(), "mao-settings-ui-"));
     const dbPath = join(root, "factory.db");
-    const app = startServer({ storageRoot: root, dbPath, legacyPath: dbPath, port: 0, hostname: "127.0.0.1", dispatchWork: false });
+    const app = startServer({ storageRoot: root, dbPath, legacyPath: dbPath, port: 0, hostname: "127.0.0.1", dispatchWork: false, browser });
     try {
       const browser = await puppeteer.launch({ executablePath: chrome, headless: true, userDataDir: join(root, "chrome") });
       try {
@@ -414,6 +416,65 @@ if (chrome) {
       document.getElementById(dialog.getAttribute("aria-labelledby")!)?.textContent)).toBe(tr("ko-KR", "浏览器授权"));
     expect(await page.$eval(".browser-authorization-modal .passive-card-summary", item => item.textContent)).toBe("名称");
   }));
+
+  test("browser authorization opens settings and keeps workbench actions reachable at desktop and mobile widths", { timeout: 60_000 }, () => withPage(async (page, url, app) => {
+    const site = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () =>
+      new Response("<title>Local sign in</title>", { headers: { "content-type": "text/html" } }) });
+    try {
+      const { store } = app;
+      const system = store.createBusinessSystem({ name: "Local warehouse" });
+      const project = store.createIntake({ name: "Login", business_system_id: system.id, skip_default_units: true });
+      const unit = store.createBusinessUnit({ id: "login", businessSystemId: system.id, projectId: project.id,
+        kind: "operator", name: "Inventory", status: "ready", metadata: {} });
+      const run = store.createBusinessRun(system.id, "manual", {}, [], true)!;
+      const pending = store.listUnitRuns(run.id)[0];
+      const queued = store.enqueueOperatorSignal({ ...businessResourceSignal(unit, pending, new Map([["WAREHOUSE", "Login"]])), dedupeKey: "login-ui" });
+      store.db.query("UPDATE unit_runs SET status='waiting_resources',error='waiting-foreman-action',waiting_foreman_id=? WHERE id=?")
+        .run(queued.envelope.id, pending.id);
+      const account = await (await app.fetch(new Request(url + "api/v1/browser/accounts", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "Warehouse" }),
+      }))).json();
+      const origin = site.url.origin;
+      const ticket = await app.browserWorkbench.auth.start(loginSpec({ mode: "web", projectId: project.id, signalId: queued.signal.id,
+        accountId: account.id, name: "WAREHOUSE", entry: origin + "/login", match: { origin, pathPrefix: "/profile", selector: "#account" },
+      }, origin + "/callback", true));
+      await page.setViewport({ width: 1366, height: 800 });
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+      const modal = ".browser-authorization-modal ";
+      await page.waitForSelector(modal + '[data-stage="disabled"] .auth-open-site');
+      await page.click(modal + ".auth-open-site");
+      await page.waitForSelector('#browser-settings button[role="switch"]:enabled');
+      expect(await page.$(".browser-authorization-modal")).toBeNull();
+      expect(await page.evaluate(() => document.activeElement?.closest("#browser-settings") != null)).toBe(true);
+      await page.click('#browser-settings button[role="switch"]');
+      await page.waitForSelector('#browser-settings button[aria-checked="true"]');
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.waitForSelector(modal + '[data-stage="waiting"] .auth-confirm-login');
+      await page.click(modal + ".auth-open-site");
+      const actions = ".browser-auth-actions";
+      await page.waitForSelector(actions + " .browser-confirm-login");
+      const buttons = await page.$$eval(actions + " button", items => items.map(item => {
+        const rect = item.getBoundingClientRect();
+        return { y: rect.y, height: rect.height, x: rect.x, radius: parseFloat(getComputedStyle(item).borderRadius) };
+      }));
+      expect(buttons).toHaveLength(3);
+      expect(buttons.every(b => b.y === buttons[0].y && b.height >= 40 && b.radius >= 8 && b.x > 683)).toBe(true);
+      await page.focus(actions + " .browser-cancel");
+      await page.keyboard.press("Tab");
+      expect(await page.evaluate(() => document.activeElement?.matches(".browser-confirm-login:focus-visible"))).toBe(true);
+      await page.setViewport({ width: 375, height: 800 });
+      expect(await page.$eval(actions, group => Array.from(group.querySelectorAll("button")).every(button => {
+        const rect = button.getBoundingClientRect();
+        return rect.left >= 0 && rect.right <= innerWidth && rect.height >= 40
+          && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      }))).toBe(true);
+      await page.click(actions + " .browser-cancel");
+      await page.waitForSelector(actions, { hidden: true });
+      expect((await app.browserWorkbench.auth.find(ticket.id))?.status).toBe("cancelled");
+    } finally {
+      site.stop(true);
+    }
+  }, { executable: chrome, allowLoopback: true }));
 
   test("recovers failed bootstrap and keeps keyboard and mobile navigation reachable", { timeout: 45_000 }, () => withPage(async (page, url) => {
     await page.setViewport({ width: 1366, height: 768 });

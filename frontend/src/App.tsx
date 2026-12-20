@@ -5170,6 +5170,14 @@ export function App(): ReactElement {
   }, [layout, sidebarOpen, sidebarDock, maoTop, theme]);
 
   const scopeReady = eventStart?.scopeKey === scopeKey;
+  useEffect(() => {
+    if (page !== "settings" || !scopeReady || settingsSection !== "browser") return;
+    const panel = document.getElementById("browser-settings");
+    if (!panel) return;
+    panel.scrollIntoView({ block: "center" });
+    (panel.querySelector<HTMLButtonElement>('button[role="switch"]:enabled') ?? panel).focus({ preventScroll: true });
+    setSettingsSection(undefined);
+  }, [page, scopeReady, settingsSection]);
   // A workarea bootstrap contains only that unit's slice of the factory.
   const factoryGraph = scope === "factory" && !scopeReady ? null : bootstrap?.graph.factory ?? null;
   const activeGraph = scope === "factory" ? factoryGraph : workareaGraph?.id === workarea ? workareaGraph : null;
@@ -5457,11 +5465,15 @@ export function App(): ReactElement {
   };
 
   const openBrowser = (id?:string) => {
-    if (!id && !showBrowserWorkbench) { navigate("settings"); return; }
+    dismissActiveActionCard();
+    setForemanOpen(false);
+    if (!id && !showBrowserWorkbench) {
+      navigate("settings");
+      setSettingsSection("browser");
+      return;
+    }
     if (page !== "browser") priorPage.current = page;
-    setBrowserAuthorization(id); setPage("browser"); setForemanOpen(false);
-    if (activeActionCardId) dismissedActionCards.current.add(activeActionCardId);
-    setActiveActionCardId(null);
+    setBrowserAuthorization(id); setPage("browser");
   };
   return (
     <LocaleContext.Provider value={locale}>

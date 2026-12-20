@@ -444,7 +444,7 @@ export function SettingsPage({
           <SaveStatus message={saveMessages.patrol} />
         </div>
       </ScheduledTasks>
-      <section className="panel shared-settings-card"><BrowserSettings /></section>
+      <section id="browser-settings" tabIndex={-1} className="panel shared-settings-card"><BrowserSettings /></section>
       <section className="panel shared-settings-card">
         <div className="panel-head"><div><h2>{t(locale, "language")}</h2></div></div>
         <div className="config-grid">

@@ -1,7 +1,18 @@
 import { expect, test } from "bun:test";
-import { authorizationStageLabel } from "../src/components/BrowserAuthorizationCard";
+import { authorizationStageLabel, isAuthorizationStage } from "../src/components/BrowserAuthorizationCard";
 import { browserTabTitle, workbenchError } from "../src/components/workbench-connection";
 import { locales } from "../../shared/locales";
+
+test("authorization updates accept stages in every locale and reject locale keys and unknown values", () => {
+  for (const locale of locales) {
+    for (const stage of ["disabled", "preparing", "waiting", "wrong_account", "verifying", "applied", "cancelled", "expired", "failed"]) {
+      expect(isAuthorizationStage(stage, locale)).toBe(true);
+    }
+    for (const invalid of [locale, "unknown", "constructor", ["waiting"], null, undefined]) {
+      expect(isAuthorizationStage(invalid, locale)).toBe(false);
+    }
+  }
+});
 
 test("only platform authorization tabs and known browser errors follow the interface locale", () => {
   for (const locale of locales) {
@@ -20,6 +31,10 @@ test("only platform authorization tabs and known browser errors follow the inter
 
 test("web login prompts for the missing page without changing verification and provider states", () => {
   const waiting = { stage: "waiting", mode: "web", origin: "https://example.org" } as const;
+  for (const stage of ["disabled", "preparing"] as const) {
+    expect(authorizationStageLabel(stage, { ...waiting, stage, verification: { code: "no_verification_page" } }))
+      .toBe(authorizationStageLabel(stage));
+  }
   expect(authorizationStageLabel("waiting", { ...waiting, needsLoginPage: true })).toBe("请打开登录页，完成后回到这里确认");
   expect(authorizationStageLabel("waiting", { ...waiting, canConfirmLogin: true })).toBe("等待你确认登录");
   expect(authorizationStageLabel("waiting", { ...waiting, verification: { code: "account_marker_missing" } })).toBe("等待站点显示已登录内容");

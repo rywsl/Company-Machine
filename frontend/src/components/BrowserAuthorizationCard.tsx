@@ -2,7 +2,7 @@ import { tr, byLocale } from "../translations";
 import { documentLocale, useLocale } from "../locale";
 import { useContext, useEffect, useState } from "react";
 import { useAuthorizationSurface } from "./use-authorization-surface";
-import { BrowserCardAction, BrowserNavigation } from "./BrowserWorkbench";
+import { BrowserActionIcon, BrowserCardAction, BrowserNavigation } from "./BrowserWorkbench";
 import { verificationLabel } from "./workbench-connection";
 import "./browser-authorization-card.css";
 import type { BrowserAuthorizationStatus } from "../../../backend/src/browser-authorization-status";
@@ -21,7 +21,12 @@ const labels = byLocale((locale): Record<BrowserAuthorizationStatus["stage"], st
   failed: tr(locale, "授权未完成"),
 }));
 const terminal = new Set<BrowserAuthorizationStatus["stage"]>(["applied", "cancelled", "expired", "failed"]);
+export function isAuthorizationStage(stage: unknown, locale = documentLocale()): stage is BrowserAuthorizationStatus["stage"] {
+  return typeof stage === "string" && Object.hasOwn(labels[locale], stage);
+}
+
 export function authorizationStageLabel(stage: BrowserAuthorizationStatus["stage"] | undefined, active?: BrowserAuthorizationStatus, locale = documentLocale()) {
+  if (stage === "disabled" || stage === "preparing") return labels[locale][stage];
   if (active?.verification) return verificationLabel(active.verification, locale);
   if (active?.canConfirmLogin) return tr(locale, "等待你确认登录");
   if (stage === "waiting" && active?.mode === "web" && active.needsLoginPage) return tr(locale, "请打开登录页，完成后回到这里确认");
@@ -58,7 +63,7 @@ function subscribe(authorizationId: string, onStatus: (status: BrowserAuthorizat
         if (controller.signal.aborted || current !== socket || typeof event.data !== "string") return;
         try {
           const { type, status } = JSON.parse(event.data) as { type: string; status: BrowserAuthorizationStatus };
-          if (type !== "authorization_status" || !status || !Object.hasOwn(labels, status.stage)) return;
+          if (type !== "authorization_status" || !status || !isAuthorizationStage(status.stage)) return;
           retryDelay = 400;
           onError("");
           onStatus(status);
@@ -152,13 +157,23 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
         </button>)}
       </div>}
       <div className="auth-card-navigation">
-        {(stage === "disabled" || status.canFocus !== undefined) && <BrowserCardAction id={authorizationId} disabled={stage === "disabled"} secondary={!!controls?.length} />}
-        {status.nativeDesktop && <button type="button" className="auth-text-action" disabled={!!runningAction}
-          onClick={()=>void completeOrOpen("focus")}>{runningAction==="focus" ? tr(locale, "正在打开…") : desktopDeferred ? tr(locale, "重试打开桌面 Chrome") : tr(locale, "在桌面 Chrome 中打开")}</button>}
-        {status.canConfirmLogin && <button type="button" className="auth-confirm-login" disabled={!!runningAction}
-          onClick={()=>void completeOrOpen("confirm-login")}>{runningAction==="confirm-login" ? tr(locale, "正在确认…") : tr(locale, "我已登录，继续任务")}</button>}
-        {status.canOpenVerification && <button type="button" className="auth-text-action" title={status.verification?.verificationOriginPath} disabled={!!runningAction} onClick={()=>void completeOrOpen("open-verification")}>{tr(locale, "打开验证页")}</button>}
+        {(stage === "disabled" || status.canFocus !== undefined) && <BrowserCardAction id={authorizationId}
+          disabled={stage === "disabled"} busy={!!runningAction} secondary={!!controls?.length || !!status.canConfirmLogin} />}
+        {status.nativeDesktop && <button type="button" className="secondary-button auth-open-desktop" disabled={!!runningAction}
+          onClick={()=>void completeOrOpen("focus")}><BrowserActionIcon kind="open" />
+          {runningAction==="focus" ? tr(locale, "正在打开…") : desktopDeferred ? tr(locale, "重试打开桌面 Chrome") : tr(locale, "在桌面 Chrome 中打开")}
+        </button>}
+        {status.canOpenVerification && <button type="button" className="secondary-button" title={status.verification?.verificationOriginPath}
+          disabled={!!runningAction} onClick={()=>void completeOrOpen("open-verification")}><BrowserActionIcon kind="open" />
+          {runningAction==="open-verification" ? tr(locale, "正在打开…") : tr(locale, "打开验证页")}
+        </button>}
       </div>
+      {status.canConfirmLogin && <div className="auth-card-confirmation">
+        <button type="button" className="primary-button auth-confirm-login" disabled={!!runningAction}
+          onClick={()=>void completeOrOpen("confirm-login")}><BrowserActionIcon kind="confirm" />
+          {runningAction==="confirm-login" ? tr(locale, "正在确认…") : tr(locale, "我已登录，继续任务")}
+        </button>
+      </div>}
     </>}
   </section>;
 }

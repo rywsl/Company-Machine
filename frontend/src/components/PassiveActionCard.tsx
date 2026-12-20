@@ -600,7 +600,7 @@ export function PassiveActionCard({
           <button type="button" className="text-button" disabled={busyAction !== null} onClick={() => void handleEvidence()}>
             {busyAction === "evidence" ? tr(locale, "读取证据中…") : evidence ? tr(locale, "收起证据 ▴") : tr(locale, "查看证据 ▾")}
           </button>
-          <button type="button" className="text-button" disabled={busyAction !== null} onClick={() => void handleCancel()}>
+          <button type="button" className={browserAuthorization ? "browser-cancel" : "text-button"} disabled={busyAction !== null} onClick={() => void handleCancel()}>
             {busyAction === "cancel" ? t(locale, "scheduledPatrolCancelling") : tr(locale, "取消事项")}
           </button>
         </div>

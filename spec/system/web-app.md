@@ -108,6 +108,10 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 - 实现：`frontend/src/components/ForemanCopilotDock.tsx#ForemanCopilotDock`
 - 实现：`frontend/src/components/ActionCardModal.tsx#ActionCardModal`
 - 实现：`frontend/src/components/BrowserAuthorizationCard.tsx#authorizationStageLabel`
+- 实现：`frontend/src/components/BrowserAuthorizationCard.tsx#isAuthorizationStage`
+- 实现：`frontend/src/components/BrowserAuthorizationCard.tsx#BrowserAuthorizationCard`
+- 实现：`frontend/src/components/BrowserWorkbench.tsx#ChromeWorkbench`
+- 实现：`frontend/src/components/BrowserWorkbench.tsx#RemoteDialog`
 - 实现：`backend/src/browser-authorization.ts#BrowserAuthorizations`
 - 实现：`frontend/src/components/ProjectUploadPicker.tsx#ProjectUploadPicker`
 - 实现：`frontend/src/project-upload.ts#projectUploadFiles`
@@ -268,6 +272,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 1. 「运行环境」在模式选择下连续显示说明、适用的引擎和出网字段、Harness、厂长和 Operator 参数与凭据、Machine 应用网关。浏览器保持独立，存储与密钥单独展示。默认本机，可选择 Podman 或 Kiri 并保存。选择时预览对应说明和字段，标明尚未保存，状态、检测和 Harness 仍对应生效环境。只提交可见的引擎与出网编辑。本机模式提示系统账号权限，隐藏容器专用字段。厂长会话维护中的「下次使用新会话」清理续接标识并保留聊天记录。计划任务默认显示接下来的三个巡检场次，巡检间隔默认 24 小时。取消仅作用于选定场次。关闭巡检后收起巡检项，保留故障复查和已存间隔。刷新与取消结果在原处显示，保留其他设置的编辑值。
 2. 启用内置浏览器后优先使用合规的已安装 Chrome，缺少时再安装。普通页面无头运行，命名账号各用独立档案。关闭标签会关闭对应页面。授权卡默认继续原标签，桌面接管需用户明确请求并满足显示与档案条件。用户实际操作期间独占控制，空闲后释放。后台在关闭工作台后仍可核验授权。
+   - 授权卡按当前语言的阶段表识别状态更新，忽略未知阶段。内置浏览器未启用时优先显示启用提示。「打开浏览器设置」关闭事项弹窗并定位到内置浏览器开关。
+   - 工作台在授权栏右侧按当前状态提供验证、取消和确认登录操作。窄屏时操作可换行，请求中禁用同组按钮。网站输入对话框支持回车提交，非提示框支持 Esc 取消。输入法组字时保留输入法的按键处理。
    - 浏览器工作台与授权页按收到的图像宽高比等比缩放，居中显示完整画面。调整窗口和切换不同尺寸的帧时只改变画布的显示尺寸。订阅沿用外层显示区的宽、高和设备像素比，画布像素与原始图像一致。
    - 点击和滚轮按画面实际边界定位。留白区域不发起鼠标操作，在画面内开始的拖动移出画面后可在最近的边缘释放。
 3. 网页、PKCE 和设备码授权关联具体资源请求。网页授权校验预期页面及登录后标记，OAuth 使用 `/api/v1/browser/oauth/callback`。核验后记录回执，全部依赖满足后恢复原运行。取消和迟到的授权结果按当前状态处理，保留无关标签。
@@ -338,6 +344,8 @@ Web 回归 `frontend/tests/foreman-draft.test.ts` 的 `named drafts and late str
 
 - 验收：`backend/tests/web-runtime-settings.test.ts#workbench fits the full Chrome frame without stretching or resizing its backing pixels`
 - 验收：`backend/tests/web-runtime-settings.test.ts#workbench pointer coordinates follow the fitted frame and captured drags stop at its edges`
+- 验收：`backend/tests/web-runtime-settings.test.ts#browser authorization opens settings and keeps workbench actions reachable at desktop and mobile widths`
+- 验收：`backend/tests/web-runtime-settings.test.ts#browser authorization dialog localizes its accessible name and keeps the account label`
 - 验收：`backend/tests/web-runtime-settings.test.ts#Foreman traces localize tool and mailbox states without changing call identity or failures`
 - 验收：`backend/tests/web-runtime-settings.test.ts#Web status labels cover actions, runs, packages and deliveries while preserving identifiers`
 - 验收：`backend/tests/production-architecture.test.ts#Web and Foreman expose a wrapped topic and both manual modes deliver the declared object`
@@ -419,7 +427,7 @@ Web 回归 `frontend/tests/asset-preview.test.tsx` 验证正文按需读取、�
 - 验收：`backend/tests/browser-authorization.test.ts#OAuth callback cannot commit when cancellation wins the active exchange`
 - 验收：`backend/tests/browser-authorization.test.ts#an Operator login survives restart, confirms only the requested site and reuses its tab once`
 
-Web 回归 `frontend/tests/browser-authorization.test.ts` 核对普通登录页缺失、可确认、站点验证、设备码、OAuth 和终态文案，以及授权标签与真实网页标题的区别。设置 `MAO_TEST_CHROME` 后，`backend/tests/web-runtime-settings.test.ts` 还核对授权弹窗的读屏标题和账号名称。
+Web 回归 `frontend/tests/browser-authorization.test.ts` 的 `authorization updates accept stages in every locale and reject locale keys and unknown values` 检查九种语言下授权阶段的识别。同文件还核对普通登录页缺失、可确认、站点验证、设备码、OAuth 和终态文案，以及授权标签与真实网页标题的区别。
 - 验收：`backend/tests/archive-transfer.test.ts#archive tickets check the full digest before resuming, installing and replaying a receipt`
 - 验收：`backend/tests/async-business-recycle.test.ts#recycling preserves projected terminal ingress history and cancels only unfinished work`
 
