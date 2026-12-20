@@ -60,6 +60,12 @@
 
 | 文件 | 验证 |
 |---|---|
+| `backend/tests/a2a-client.test.ts` | 外部 Agent 客户端的收发、句柄归属、协议与网络限制 |
+| `backend/tests/a2a-delegation.test.ts` | 两种控制面的外部委托核验与运行入库 |
+| `backend/tests/a2a-directory.test.ts` | 两台离线工厂的双向连接、凭据指纹和角色授权 |
+| `backend/tests/a2a-http.test.ts` | 两种控制面的厂长发现、申请、授权、任务查询和撤销 |
+| `backend/tests/a2a-mailboxes.test.ts` | 两类受信邮箱、委托范围、逐轮核验和凭据保护 |
+| `backend/tests/a2a-turns.test.ts` | 外部轮次的会话隔离、事务去重与回复范围 |
 | `backend/tests/sqlite-event-log.test.ts` | 同步、异步 SQLite 的事件索引升级、稀疏历史、分类、作用域、当前归属与游标翻页 |
 | `backend/tests/api.test.ts` | 业务系统和项目接收、密钥保险箱与资源恢复、source-tool 资源就绪后的 UnitRun 恢复、资产限量与归档排序、对话入队及取消、SSE 分页回放与跨进程写入 |
 | `backend/tests/prompt-catalog.test.ts` | 界面和提示词语言独立设置、九语模板完整性、兼容输出、角色与项目条件、历史边界、用户文本不重复展开及按需技能入口 |

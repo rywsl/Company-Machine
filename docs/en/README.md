@@ -14,6 +14,7 @@ Start with [your first delivery](getting-started.md). If you already have a pack
 | Preview and evaluate Foreman and Operator instructions | [Prompt evaluation](prompt-evaluation.md) |
 | Freeze external resources or move PostgreSQL and Wikibase data | [Business data resources](business-data-resources.md) |
 | Publish an application through a port, path or reverse proxy | [Web Machine gateway](machine-web-gateway.md) |
+| Contact other agents, verify incoming requests and manage delegated runs | [A2A connections](a2a.md) |
 | Configure system services, browser and managed releases | [Deployment](../../deploy/README.md) |
 | Trace implementation, update specifications and run checks | [Architecture in Chinese](../architecture.md) · [Specifications](../../spec/README.md) · [Development](development.md) |
 

@@ -14,6 +14,7 @@
 | 预览和评测厂长与 Operator 指令 | [提示词评测](prompt-evaluation.md) |
 | 冻结外部资源、迁移 PostgreSQL 或 Wikibase | [业务数据资源](business-data-resources.md) |
 | 通过端口、路径或反向代理发布应用 | [Web Machine 网关](machine-web-gateway.md) |
+| 联系其他平台的 Agent、核验来访和管理委托授权 | [A2A 连接](a2a.md) |
 | 配置系统服务、浏览器及受控发布 | [部署说明](../../deploy/README.md) |
 | 追踪实现、修改规格、运行验收 | [架构与源码](../architecture.md) · [规格](../../spec/README.md) · [开发与验证](development.md) |
 

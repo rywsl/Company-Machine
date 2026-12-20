@@ -15,6 +15,7 @@
 - [구성 아카이브](business-archives.md)
 - [업무 데이터 리소스](business-data-resources.md)
 - [Web Machine 게이트웨이](machine-web-gateway.md)
+- [외부 에이전트와의 A2A 연결 및 권한 설정(영어)](../en/a2a.md)
 - [프롬프트 평가](prompt-evaluation.md)
 
 [프로젝트 홈](../../README_ko.md)

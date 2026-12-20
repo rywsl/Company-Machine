@@ -15,6 +15,7 @@ Transforme um projeto em um fluxo de trabalho repetível. Descreva o objetivo ao
 - [Arquivos de orquestração](business-archives.md)
 - [Recursos de dados](business-data-resources.md)
 - [Gateway de Web Machine](machine-web-gateway.md)
+- [Conexões A2A e permissões para agentes externos (em inglês)](../en/a2a.md)
 - [Avaliação de prompts](prompt-evaluation.md)
 
 [Página do projeto](../../README_pt-BR.md)

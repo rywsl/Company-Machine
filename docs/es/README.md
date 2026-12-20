@@ -15,6 +15,7 @@ Convierte un proyecto en un proceso repetible. Describe el objetivo a Foreman y 
 - [Archivos de orquestación](business-archives.md)
 - [Recursos de datos](business-data-resources.md)
 - [Puerta de enlace de Web Machine](machine-web-gateway.md)
+- [Conexiones A2A y permisos para agentes externos (en inglés)](../en/a2a.md)
 - [Evaluación de instrucciones](prompt-evaluation.md)
 
 [Inicio del proyecto](../../README_es.md)

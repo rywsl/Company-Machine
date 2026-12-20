@@ -8,6 +8,10 @@ Web App 让用户在一个工厂中接入项目、与厂长协作、编辑与运
 
 ## 2. 依赖
 
+- 实现：`frontend/src/components/A2AConnections.tsx#A2AProvider`
+- 实现：`frontend/src/components/A2AConnections.tsx#A2ASettings`
+- 实现：`frontend/src/components/A2AConnections.tsx#grantAction`
+
 - 实现：`frontend/src/components/ExecutionHosts.tsx#ExecutionHosts`
 - 实现：`frontend/src/components/HostBindings.tsx#HostBindings`
 - 实现：`frontend/src/components/HostBindings.tsx#approvedAccounts`
@@ -188,6 +192,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ## 5. 行为
 
+管理员在设置中开启[外部 Agent 连接](a2a.md)申请或主动添加连接。待核验申请弹窗显示首条消息、卡片自述与凭据指纹。选择稍后可从设置恢复处理，批准时默认仅交流。展开已连接条目可以检查授权、评价并撤销。
+
 主机授权区只在远程执行已启用时显示。浏览器、Git 与 Harness 的账号下拉列表只提供就绪主机在所选业务范围和动作下登记的资源。选定范围失效时立即清空选择，重新选择前禁止保存绑定和设为主业务空间。原范围恢复后仍需手动选择。保存和替换主机均绑定目标设备的当前登记版本。未登记或失效的登录不能通过手填资源编号启用。Machine 的 GPU 预留通过管理 API 设置。替换主机检查原绑定版本，仅允许已经撤销的普通授权。账号列表区分具名会话、工位执行和工位浏览器的具体动作，选定后同步显示授权动作。远程 Git 连接限定已授权主机、分支和读写动作。登记失效时阻止保存，不自动改用管理主机。Git 客户端令牌与出站登录分开操作，敏感输入不会进入持久化前端状态。裁决区读取两个不可变修订的目录，按文件展开文本差异。外部 Git 分支竞争只可保留、要求修改或升级人工，裁决不触发推送。业务发布和历史回滚同时校验业务图与资源摘要。管理入口的待核对事项区分 Git 远端核验、Webhook 收据、浏览器表单提交和工位恢复，默认不重新排队。
 
 界面语言和提示词语言可分别选择简体中文、英语、日语、韩语、法语、德语、西班牙语、巴西葡萄牙语和俄语。设置页用两组原名选项。语言标识、指南目录和删除确认模板由 `shared/locales.ts` 统一登记。浏览器内有效的明确选择优先于平台默认值，缺省使用简体中文。可管理平台设置的账号修改界面语言时同步更新平台默认值，未取得平台设置的受限账号只切换当前浏览器，不能借此修改提示词语言。
@@ -306,6 +312,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/a2a-http.test.ts#both servers restrict A2A administration and publish only the Foreman without callbacks`
+
 - 验收：`backend/tests/web-runtime-settings.test.ts#run details show the frozen release and verified multi-hop lineage in the existing drawer`
 - 验收：`backend/tests/production-releases.test.ts#both lineage APIs page directed paths, stop at shared hosts and bound cycles without inventing producers`
 
@@ -328,6 +336,8 @@ Bun 服务提供编译后的 Web 页面和 HTTP API。`factory web` 固定绑定
 前端用例 `frontend/tests/foreman-draft.test.ts` 中的 `withdrawn binding scopes require an explicit selection even when another business remains` 检查全厂登记撤回、业务移除、原范围恢复及过期主业务空间均不会代替用户选择其他授权范围。
 
 前端用例 `frontend/tests/foreman-draft.test.ts` 中的 `managed host, Git, evidence and revision controls preserve approval boundaries` 核对重新绑定条件、登录字段隔离、核对路径和文件差异。文件差异包括内容摘要变化及可执行位变化。普通文件显示 100644，可执行文件显示 100755，仅文件模式变化时不重复请求相同内容。
+
+Web 回归 `frontend/tests/a2a-connections.test.tsx` 的 `A2A settings require administrator visibility and incoming requests default to conversation only` 检查审批入口、初始权限和外部文本显示。
 
 Web 回归 `frontend/tests/foreman-draft.test.ts` 的 `restored Foreman turns require evidence and never offer automatic replay` 核对历史恢复后的厂长消息编号、证据输入与独立继续入口。
 

@@ -6,6 +6,9 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/a2a-directory.ts#externalGrant`
+- 实现：`backend/src/a2a-turns.ts#enqueueA2A`
+
 - 实现：`backend/src/foreman-sessions.ts#createForemanConversation`
 - 实现：`backend/src/foreman-sessions.ts#insertArbitrationSession`
 - 实现：`backend/src/foreman-sessions.ts#lockConversationTurn`
@@ -83,6 +86,8 @@
 
 ## 5. 行为
 
+厂长可以主动联系管理员授权的[外部 Agent](a2a.md)。入站委托使用独立会话，当前连接只能评价本对端，在本轮核验通过后按管理员指定的业务系统启动一次运行。其他内部操作须由管理员在本地另行确认。
+
 HA 下厂长与 Operator 的在途 Harness 轮次记录首次领取主机。原生登录需同时通过主机所有者声明与管理员授权，按角色、范围和版本核验并在领取事务内限制同账号并发。保存游标、邮箱写入及回执重放、提交回复和生产结果时重新核验。撤销或更换授权不能使旧轮次自动改用新账号。缺少归属的旧在途游标阻止恢复。外部结果不明时先核对。Operator 仅允许按已有 DeepSeek 封存交接协议跨主机接管。
 
 已配置共享保险箱的厂长具名会话可以在另一控制面处理新消息。当前主机不同或授权版本改变时，根据正式历史启动新的原生会话。读取指定密钥失败时不回退至进程环境密钥。独立执行节点仍由会话和工位各自的委托控制。
@@ -141,6 +146,9 @@ Bun 流式校验 ZIP，下载和展开大小默认各限 512 MiB，最多 10 万
 超出范围、审批未完成或领取失效时不得据此写入。邮箱拒绝和工具执行失败应分别诊断。未收到接收方回执时不能声称已通知或交付。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/a2a-mailboxes.test.ts#binds Foreman A2A calls to the claimed conversation and fences restricted turns`
+- 验收：`backend/tests/a2a-mailboxes.test.ts#requires a current positive peer review before one scoped external run and checks revocation before replay`
 
 - 验收：`backend/tests/foreman.test.ts#named Foreman sessions isolate history, cursors and parallel work under one profile`
 - 验收：`backend/tests/remote-harness.test.ts#node chat requires the exact local login grant and forwards only isolated plain text`

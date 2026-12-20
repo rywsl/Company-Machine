@@ -15,6 +15,7 @@
 - [編成アーカイブ](business-archives.md)
 - [業務データリソース](business-data-resources.md)
 - [Web Machine ゲートウェイ](machine-web-gateway.md)
+- [外部エージェントとの A2A 接続と権限の設定（英語）](../en/a2a.md)
 - [プロンプトの評価](prompt-evaluation.md)
 
 [プロジェクトに戻る](../../README_ja.md)

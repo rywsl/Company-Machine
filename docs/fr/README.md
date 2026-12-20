@@ -15,6 +15,7 @@ Transformez un projet en processus reproductible. Décrivez le résultat à Fore
 - [Archives d’orchestration](business-archives.md)
 - [Ressources de données métier](business-data-resources.md)
 - [Passerelle Web Machine](machine-web-gateway.md)
+- [Connexions A2A et autorisations des agents externes (en anglais)](../en/a2a.md)
 - [Évaluation des instructions](prompt-evaluation.md)
 
 [Accueil du projet](../../README_fr.md)

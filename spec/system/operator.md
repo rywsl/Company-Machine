@@ -6,6 +6,8 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/a2a-client.ts#createA2AClient`
+
 - 实现：`backend/src/execution-model.ts#ownerMatches`
 - 实现：`backend/src/remote-harness.ts#approvedHarness`
 - 实现：`backend/src/remote-operator.ts#runRemoteOperator`
@@ -85,6 +87,8 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 ## 5. 行为
 
+管理员可以为单个工位授权[外部 Agent](a2a.md)。当前领取者通过邮箱主动发起对话、查询自己发起的任务并评价。外部平台没有工位的对话入口。工位尝试变化后不能继续使用旧的出站句柄。
+
 远程工位的主机登录登记按 `harness:operator:<工位 ID>` 及 `harness.operator` 动作隔离，厂长的 `harness.chat` 不能代替工位授权。主机、业务范围、角色、资源和登记版本需同时匹配。运行前锁定正式发布、工位尝试、领取权、主机代次和登记版本。每轮只接受一个明确操作，支持工位任务、Machine 列表与调用、独立授权的浏览器动作、上报问题与结束请求。工具由管理端经现有工位接口逐次核验，沿用产物登记、质检和完成校验。独立请求编号绑定当前尝试，重复调用复用 Machine 回执。工位登录缺失、被撤销或连接代次变化时停止，不向本机登录回退。同步入口在已打开的业务数据库中检查是否存在工位绑定，无委托时不为本机对话另开管理连接。
 
 同步、异步协调器从同一份[角色清单](prompts.md)选择生产或开发契约，按本次邮箱、Machine、技能、试用版本、授权反馈、恢复状态和 `execution.nextAction` 追加指引。任务布局将冻结上下文序列化为数据，与任务说明和完成条件分开。内置方法以 `prompts/capabilities/capability.operator-skill.yaml` 为源，挂载的 `contract/skills.md` 使用本轮语言。工位在运行中保存的私有技能和程序继续按各自版本验证，不随内置方法生成而改写。
@@ -131,6 +135,8 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 数值不合格返回 `quality-number-failed`。缺少、拒绝或失效的独立回执分别对应 `independent-review-required`、`independent-review-rejected`、`independent-review-invalid`。创建运行时如质检配置失效，返回 `BUSINESS_RUN_CONTRACT_INVALID`，连线记录配置故障，不要求补充运行参数。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/a2a-mailboxes.test.ts#binds outgoing A2A calls to the active Operator attempt without exposing an inbound operation`
 
 - 验收：`backend/tests/server-recovery.test.ts#dispatches a business run queued by the separate factory CLI`
 - 验收：`backend/tests/remote-harness.test.ts#remote Operator dispatches scoped Machine tools through management and fences revoked steps on both stores`

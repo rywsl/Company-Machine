@@ -15,6 +15,7 @@
 - [Архивы оркестрации](business-archives.md)
 - [Ресурсы данных](business-data-resources.md)
 - [Шлюз Web Machine](machine-web-gateway.md)
+- [Подключения A2A и разрешения для внешних агентов (на английском)](../en/a2a.md)
 - [Оценка инструкций](prompt-evaluation.md)
 
 [На главную страницу проекта](../../README_ru.md)

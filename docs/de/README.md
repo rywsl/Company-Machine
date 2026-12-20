@@ -15,6 +15,7 @@ Machen Sie aus einem Projekt einen wiederholbaren Ablauf. Beschreiben Sie Forema
 - [Orchestrierungsarchive](business-archives.md)
 - [Geschäftsdaten](business-data-resources.md)
 - [Web-Machine-Gateway](machine-web-gateway.md)
+- [A2A-Verbindungen und Berechtigungen für externe Agenten (Englisch)](../en/a2a.md)
 - [Prompt-Auswertung](prompt-evaluation.md)
 
 [Projektstartseite](../../README_de.md)

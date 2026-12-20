@@ -6,6 +6,8 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/a2a-mailbox.ts#externalForemanPermission`
+
 - 实现：`backend/src/harness.ts#HarnessSessionRequest`
 - 实现：`backend/src/harness.ts#harnessPrompt`
 - 实现：`backend/src/acp.ts#AcpSession`
@@ -76,6 +78,8 @@ Base URL 只接受 HTTP(S)，禁止用户信息、片段及携带凭据的查询
 
 ## 5. 行为
 
+外部 A2A 厂长会话关闭原生工具直通和全权限自动批准。ACP 只对固定邮箱命令进行单次许可，实际操作仍由[外部委托](a2a.md)范围和本轮判断约束。
+
 设置页通过 `GET /api/web/harnesses/local-status` 查询本机程序和受管安装目录，检测不执行程序、不下载、不涉及模型凭据。管理员可用 `POST /api/v1/harnesses/:runtime/install-adapter` 按需安装并复检。检测与启动复用相同的工厂目录及安装解析逻辑。已有 CLI 时优先补齐 ACP，指定的程序路径无效时提示修正。安装不改变启用开关。
 
 新建或恢复会话之前，厂长、Operator 和连通性验证通过各 Harness 的原生配置传入明确的上游模型。Codex 合并 `CODEX_CONFIG.model` 和 `model_reasoning_effort`，保留其他配置。模型未进入内置目录时，Codex 可能省略思考选项，此时使用已提交的原生参数。Claude、DeepSeek、Pi、Qwen 使用适配器支持的模型变量，Kimi、ZCode 和 Antigravity 使用命令或私有配置。显式上游的模型 ID 不受静态推荐名单限制。ACP 未列出目标时，按原 ID 申请选择，接受配置响应或当前会话的选项更新，兼容旧版 `session/set_model`。明确拒绝、歧义或确认为其他模型时在提示发送前终止。禁止静默改用其他模型或重放业务提示。
@@ -121,6 +125,8 @@ ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺�
 Codex 在本轮提示发出后通过当前会话的 `session_info_update` 上报 `_meta.codex.threadStatus.type=systemError` 时，即使随后返回 `end_turn` 也判定为执行器故障，禁止接写及交付验收。诊断仅保留 `codex-acp-system-error`。只有同时收到完整的 `OPENAI_API_KEY` 环境变量缺失诊断才细分为 `codex-acp-missing-openai-api-key`。普通正文、其他会话和历史回放不能触发该判断。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/harness.test.ts#keeps external A2A Foreman launches out of autonomous CLI and ACP modes`
 
 - 验收：`backend/tests/harness.test.ts#preserves the official Harness prompt prefix and appends MAO context`
 - 验收：`backend/tests/harness.test.ts#inherits the current local ACP model without sending a literal default model`
