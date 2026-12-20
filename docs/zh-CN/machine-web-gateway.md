@@ -20,7 +20,7 @@
 
 Machine 自管凭据时，在管理站和共享路径的程序请求中使用 X-Machine-Authorization，例如值为 Bearer 加 Machine 自己签发的凭据。网关将此字段作为应用的 Authorization。专属浏览器来源支持应用的普通 Authorization 和 Cookie。
 
-选择平台专用凭据时，在设置页生成凭据交给访客。浏览器首次进入会显示凭据表单。程序客户端发送 Authorization: Bearer 或 X-Machine-Token。更换凭据立即结束旧会话并使旧凭据失效。
+选择平台专用凭据时，在设置页生成凭据交给访客。浏览器首次进入会显示凭据表单。表单跟随系统的深浅色设置，输入后按回车即可提交。凭据无效时，输入框下方会显示错误。程序客户端发送 Authorization: Bearer 或 X-Machine-Token。更换凭据立即结束旧会话并使旧凭据失效。
 
 ## 生产环境使用 Nginx
 

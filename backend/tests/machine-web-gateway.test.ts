@@ -304,13 +304,24 @@ test("Machine access pages negotiate all nine languages without translating appl
       expect(body).toContain('<html lang="' + locale + '">');
       expect(body).toContain("<button>" + buttons[locale] + "</button>");
       expect(body).toContain("Orders &amp; 账单");
+      expect(body).toContain('<label for="token">');
+      expect(body).toContain('<input id="token" name="token" type="password" autocomplete="current-password" required maxlength="128">');
+      expect(body).not.toContain('id="token-error"');
+      expect(body).toContain("prefers-color-scheme: dark");
+      expect(body).toContain("overflow-wrap: anywhere");
+      expect(body).toContain("input:focus-visible");
+      expect(body).toContain("button:focus-visible");
     }
     const failed = await fetch(url(admin.port, "/.mao-machine/access"), {
       method: "POST", headers: { host: isolatedHost, origin: "http://" + isolatedHost, "accept-language": "fr-CA" },
       body: new URLSearchParams({ token: "wrong", return: "/" }),
     });
     expect(failed.status).toBe(401);
-    expect(await failed.text()).toContain("Jeton d’accès invalide");
+    const errorPage = await failed.text();
+    expect(errorPage).toContain("Jeton d’accès invalide");
+    expect(errorPage).toContain('<label for="token">Saisissez le jeton d’accès à cette Machine</label>');
+    expect(errorPage).toContain('aria-invalid="true" aria-describedby="token-error"');
+    expect(errorPage).toContain('<span id="token-error" role="alert">Jeton d’accès invalide</span>');
     const rejected = await fetch(url(admin.port, "/orders"), { headers: { "accept-language": "pt" } });
     expect(rejected.headers.get("www-authenticate")).toBe("Bearer");
     expect(await rejected.text()).toContain("requer um token de acesso");

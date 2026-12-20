@@ -203,15 +203,50 @@ function localPath(value: unknown, origin: URL): string {
   return "/";
 }
 
+// The isolated origin cannot load the management UI's theme or stylesheets.
+const tokenPageStyle = `<style>
+  :root {
+    color-scheme: light dark;
+    --page: #f3f6f9; --card: #fff; --field: #fff; --line: #b9cddd;
+    --ink: #111c24; --muted: #485b6a; --error: #b42c3c;
+    --accent: #266bb5; --hover: #215794; --on-accent: #fff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #0a0f14; --card: #151e28; --field: #0e141b; --line: #384c60;
+      --ink: #ecf2f8; --muted: #9fb1c1; --error: #ff7a84;
+      --accent: #76b8ff; --hover: #9acbff; --on-accent: #091625;
+    }
+  }
+  body { margin: 18vh auto; padding: 0 1rem; max-width: 28rem; font: 1rem/1.5 system-ui, sans-serif;
+    color: var(--ink); background: var(--page); overflow-wrap: anywhere }
+  main { padding: clamp(1rem, 5vw, 1.5rem); background: var(--card); border: 1px solid var(--line);
+    border-radius: 14px; box-shadow: 0 4px 16px #09162514 }
+  h1 { margin: 0 0 1rem; font-size: 1.25rem }
+  form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; font-size: .875rem }
+  label { color: var(--muted) }
+  input, button { min-width: 0; min-height: 2.5rem; box-sizing: border-box; padding: .45rem .75rem;
+    border: 1px solid var(--line); border-radius: 9px; font: inherit }
+  input { font-size: 1rem; color: var(--ink); background: var(--field) }
+  input:hover, input:focus { border-color: var(--accent) }
+  input[aria-invalid] { border-color: var(--error) }
+  [role="alert"] { color: var(--error) }
+  button { margin-top: .5rem; font-weight: 600; cursor: pointer; border-color: transparent;
+    background: var(--accent); color: var(--on-accent) }
+  button:hover { background: var(--hover) }
+  button:active { filter: brightness(.92) }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+</style>`;
+
 function tokenPage(request: Request, route: ActiveRoute, origin: URL, returnPath: string, failed = false): Response {
   const locale = gatewayLocale(request);
   const messages = gatewayMessages[locale];
-  const text = failed ? messages.invalid : messages.prompt;
-  return html(request, route.name, '<style>body{font:16px system-ui;max-width:28rem;margin:18vh auto;padding:0 1rem}' +
-    'form{display:grid;gap:.8rem}input,button{font:inherit;padding:.6rem}</style><h1>' + escapeHtml(route.name) + "</h1>" +
-    '<form method="post" action="' + accessPath + '"><label for="token">' + escapeHtml(text) + "</label>" +
-    '<input id="token" name="token" type="password" autocomplete="current-password" required maxlength="128">' +
-    '<input name="return" type="hidden" value="' + escapeHtml(returnPath) + '"><button>' + escapeHtml(messages.submit) + '</button></form>',
+  const invalid = failed ? ' aria-invalid="true" aria-describedby="token-error"' : "";
+  const error = failed ? '<span id="token-error" role="alert">' + escapeHtml(messages.invalid) + "</span>" : "";
+  return html(request, route.name, tokenPageStyle + '<main><h1>' + escapeHtml(route.name) + "</h1>" +
+    '<form method="post" action="' + accessPath + '"><label for="token">' + escapeHtml(messages.prompt) + "</label>" +
+    '<input id="token" name="token" type="password" autocomplete="current-password" required maxlength="128"' + invalid + ">" + error +
+    '<input name="return" type="hidden" value="' + escapeHtml(returnPath) + '"><button>' + escapeHtml(messages.submit) + '</button></form></main>',
   "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; form-action " + origin.origin, 401, locale);
 }
 
