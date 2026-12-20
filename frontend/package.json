@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "bun --bun run vite",
-    "build": "bun --bun run tsc -p tsconfig.app.json --noEmit && bun --bun run vite build",
+    "build": "bun --bun run tsc -p tsconfig.app.json --noEmit && bun --bun run vite build && bun ../tools/web-licenses.ts",
     "check": "bun --bun run tsc -p tsconfig.app.json --noEmit --pretty false"
   },
   "dependencies": {

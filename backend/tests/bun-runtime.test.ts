@@ -6,6 +6,7 @@ import { listFiles } from "../mrl/factory/paths";
 import { ensureBrowserDriver } from "../src/browser-driver";
 import { checkBunReleaseArtifacts, stageArtifacts } from "../src/factory-release-builder";
 import { officialHarnesses } from "../src/harness";
+import { copyWebLicenses } from "../../tools/web-licenses";
 
 const root = resolve(import.meta.dir, "../..");
 const read = (path: string) => readFileSync(resolve(root, path), "utf8");
@@ -70,6 +71,24 @@ test("Bun runtime shares browser driver installation, retries a broken package a
     write("bun.lock", "installation would fail");
     await ensureBrowserDriver(dir);
     expect(readFileSync(join(dir, "bun.lock"), "utf8")).toBe("installation would fail");
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
+test("Web releases carry the project license and third-party notices", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mao-licenses-"));
+  try {
+    copyWebLicenses(dir);
+    for (const [name, path] of [
+      ["AGPL-3.0-only.txt", "LICENSE"],
+      ["third-party-notices.txt", "docs/legal/third-party-notices.txt"],
+    ]) {
+      expect(readFileSync(join(dir, "licenses", name), "utf8")).toBe(read(path));
+      expect(read("frontend/dist/licenses/" + name)).toBe(read(path));
+    }
+    for (const name of ["MAO.txt", "Explora-OFL.txt"]) {
+      expect(read("frontend/dist/licenses/" + name)).toBe(read("frontend/public/licenses/" + name));
+    }
+    expect(read("frontend/dist/licenses/MAO.txt")).toContain("AGPL-3.0-only");
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 

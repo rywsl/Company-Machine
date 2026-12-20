@@ -4,6 +4,8 @@
 
 Read the [contribution instructions](../../AGENTS.md), [architecture map](../architecture.md) and [specification index](../../spec/README.md). Run `bun install` at the repository root. Update behavior, specifications, acceptance cases and affected user guides together. Check commands and configuration against the [project scripts](../../package.json) and corresponding entry points.
 
+Running `bun run build:web` includes the project license, notices, frontend dependency terms and font license in `frontend/dist/licenses`. Review the [notices](../legal/NOTICE.md) after dependency changes, rebuild and retain that directory. Prepare the [Corresponding Source](../legal/README.md) when releasing.
+
 ## Routine checks
 
 Choose targeted checks for the change. The example uses Foreman plan regression tests. Preserve unrelated work, test each stage and commit locally. Run the last command after all changes and push together after it passes. Rerun full verification if the deliverable changes.

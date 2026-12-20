@@ -6,6 +6,8 @@
 
 ## 2. 依赖
 
+- 实现：`tools/web-licenses.ts#copyWebLicenses`
+
 - 实现：`backend/src/web-static.ts#webStaticResponse`
 - 实现：`backend/src/machine-web-messages.ts#gatewayLocale`
 - 实现：`backend/src/machine-web-gateway.ts#tokenPage`
@@ -31,11 +33,15 @@
 4. Machine 网关生成的外层页面、访问凭据表单及访问错误按请求的 `Accept-Language` 选择支持的最高正权重语言，同权时采用最先出现的语言。无匹配项时使用平台界面语言。响应通过 `Content-Language` 和 `Vary` 标记所选语言与协商依据。网关不翻译业务名称、应用正文或上游响应，访问校验与授权范围保持不变。
    独立来源的凭据表单跟随系统明暗主题，输入框和提交按钮提供键盘焦点提示。提交失败时保留字段标签并将错误信息关联到输入框。页面无需加载外部资源。
 
+5. Web 构建在 `frontend/dist/licenses` 中保留项目声明、完整 AGPLv3、前端依赖声明和字体许可。项目许可证或依赖声明缺失时，复制失败会中止构建。
+
 ## 6. 错误
 
 身份不成立或受保护写请求缺少必要凭据时拒绝请求。没有资源权限时可返回 403、隐藏记录或只返回范围内的列表。管理 UI 必须展示服务错误，不得把拒绝当成写入成功。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/bun-runtime.test.ts#Web releases carry the project license and third-party notices`
 
 - 验收：`backend/tests/machine-web-gateway.test.ts#Machine access pages negotiate all nine languages without translating application data`
 

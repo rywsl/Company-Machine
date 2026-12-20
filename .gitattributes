@@ -13,3 +13,5 @@ tests/fixtures/** text eol=lf
 LICENSE text eol=lf
 docs/inventions/*.sha256 text eol=lf
 docs/legal/third-party-notices.txt text eol=lf
+frontend/dist/licenses/*.txt text eol=lf
+frontend/public/licenses/*.txt text eol=lf
