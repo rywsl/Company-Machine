@@ -28,7 +28,12 @@ export type UiAnnotation = {
   verify: string;
   status: "verified";
 };
-export type UiExperienceCandidate = UiAnnotation & { anchor?: string; prototype?: number[]; iconGroup?: string };
+export type UiExperienceCandidate = UiAnnotation & {
+  anchor?: string;
+  prototype?: number[];
+  iconGroup?: string;
+  surround?: number[];
+};
 export type UiIcon = { prototype: Uint8Array; iconGroup: string };
 export type UiIconSource = {
   scope: Readonly<UiExperienceScope>;
@@ -44,6 +49,7 @@ export type UiExperienceMatcher = (input: {
 }) => Promise<readonly { index: number; id: string; revision: number }[]>;
 type Approve<S> = (scope: Readonly<S>, entry: Readonly<Omit<UiAnnotation, "status">>) => Promise<boolean>;
 type Evidence = { anchor?: string; prototype?: Uint8Array; iconGroup?: string };
+type DesktopEvidence = Evidence & { surround?: Uint8Array };
 export type UiExperienceHooks = {
   approve?: Approve<UiExperienceScope>;
   sampleIcons?: (source: UiIconSource) => Promise<ReadonlyMap<number, UiIcon>>;
@@ -158,7 +164,7 @@ class ScopedExperienceStore<S extends Owner> {
 
   protected async persist(
     value: unknown,
-    evidence: () => Promise<Evidence>,
+    evidence: () => Promise<DesktopEvidence>,
     approve?: Approve<S>,
     stillCurrent?: () => boolean,
   ) {
@@ -171,6 +177,9 @@ class ScopedExperienceStore<S extends Owner> {
       const seen = await evidence();
       if (seen.prototype !== undefined && (!(seen.prototype instanceof Uint8Array) || seen.prototype.length !== 160))
         throw reject();
+      if (seen.surround !== undefined &&
+        (!("surfaceId" in this.scope) || "origin" in this.scope ||
+          !(seen.surround instanceof Uint8Array) || seen.surround.length !== 144)) throw reject();
       if (seen.anchor && !/^[0-9a-f]{64}$/.test(seen.anchor)) throw reject();
       if (seen.iconGroup && (!seen.prototype || !/^[0-9a-f]{64}$/.test(seen.iconGroup))) throw reject();
       if (!seen.anchor && !seen.prototype) throw reject("UI_EXPERIENCE_NO_EVIDENCE");
@@ -185,6 +194,7 @@ class ScopedExperienceStore<S extends Owner> {
         anchor: seen.anchor,
         iconGroup: seen.iconGroup,
         prototype: seen.prototype && Array.from(seen.prototype),
+        surround: seen.surround && Array.from(seen.surround),
       };
       payload = JSON.stringify(data);
       status =
@@ -246,13 +256,13 @@ export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperie
     });
   }
 
-  save(value: unknown, evidence: () => Promise<Evidence>, approve?: Approve<DesktopExperienceScope>) {
+  save(value: unknown, evidence: () => Promise<DesktopEvidence>, approve?: Approve<DesktopExperienceScope>) {
     return this.saveObserved(value, evidence, approve, () => true);
   }
 
   async saveObserved(
     value: unknown,
-    evidence: () => Promise<Evidence>,
+    evidence: () => Promise<DesktopEvidence>,
     approve: Approve<DesktopExperienceScope> | undefined,
     stillCurrent: () => boolean,
   ) {
@@ -265,7 +275,7 @@ export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperie
         const { prototype, iconGroup } = seen;
         if (prototype === undefined || iconGroup === undefined) throw reject("UI_EXPERIENCE_NO_EVIDENCE");
         if (typeof iconGroup !== "string" || !iconGroup) throw reject();
-        return { prototype, iconGroup };
+        return { prototype, iconGroup, surround: seen.surround };
       },
       approve,
       stillCurrent,

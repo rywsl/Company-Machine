@@ -93,10 +93,17 @@ async function exercise(mode: "sync" | "async") {
         { iconGroup: icon.iconGroup },
         { ...icon, anchor: "b".repeat(64) },
         { ...icon, prototype: new Uint8Array(159) },
+        { ...icon, surround: new Uint8Array(143) },
+        { ...icon, surround: new Uint8Array(145) },
         { ...icon, iconGroup: "" },
         { ...icon, iconGroup: "not-a-digest" },
       ])
         await expect(desktop.save(note, async () => invalid, approve)).rejects.toThrow();
+      const surround = new Uint8Array(144).fill(37);
+      const withContext = async () => ({ ...icon, surround });
+      await expect(browser.save(note, withContext, approve)).rejects.toThrow();
+      await expect(desktop.save({ ...note, surround }, evidence)).rejects.toThrow();
+      await expect(desktop.save(note, async () => ({ ...icon, surround: Array(144) }) as any, approve)).rejects.toThrow();
       await expect(desktop.save({ ...note, status: "verified" }, evidence)).rejects.toThrow();
       await expect(desktop.save({ ...note, prototype: icon.prototype }, evidence)).rejects.toThrow();
       await expect(
@@ -112,7 +119,8 @@ async function exercise(mode: "sync" | "async") {
       expect(await desktop.candidates()).toEqual([]);
       const review = { ...note, revision: 1 };
       expect(
-        await desktop.save(review, evidence, async (binding, entry) => {
+        await desktop.save(review, withContext, async (binding, entry) => {
+          surround.fill(0);
           expect(binding).toEqual(scope);
           expect(Object.isFrozen(binding)).toBe(true);
           expect(entry).toEqual(review);
@@ -144,6 +152,7 @@ async function exercise(mode: "sync" | "async") {
           status: "verified",
           revision: 2,
           prototype: Array.from(icon.prototype),
+          surround: Array(144).fill(37),
           iconGroup: icon.iconGroup,
         },
       ]);
