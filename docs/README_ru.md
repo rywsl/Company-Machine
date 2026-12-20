@@ -1,4 +1,4 @@
-[English](README.md) · [简体中文](README_zh-CN.md) · [日本語](README_ja.md) · [한국어](README_ko.md) · [Français](README_fr.md) · [Deutsch](README_de.md) · [Español](README_es.md) · [Português (BR)](README_pt-BR.md) · **Русский**
+[English](../README.md) · [简体中文](README_zh-CN.md) · [日本語](README_ja.md) · [한국어](README_ko.md) · [Français](README_fr.md) · [Deutsch](README_de.md) · [Español](README_es.md) · [Português (BR)](README_pt-BR.md) · **Русский**
 
 # Machine Agent Org
 
@@ -20,6 +20,6 @@ bun start
 
 Настройте Harness и модель для Foreman. MAO использует уже установленный Codex CLI или Claude Code и при необходимости скачивает адаптер ACP. Войдите в выбранный CLI под той же учётной записью ОС, что и при запуске MAO. Обращения к модели могут быть платными.
 
-[Первый запуск](docs/ru/getting-started.md) · [Руководство по фабрике](docs/ru/README.md) · [Эксплуатация и восстановление](docs/ru/runtime.md)
+[Первый запуск](ru/getting-started.md) · [Руководство по фабрике](ru/README.md) · [Эксплуатация и восстановление](ru/runtime.md)
 
-[AGPL-3.0-only](LICENSE) · [Лицензия и патенты](docs/legal/README.md) · [Технические публикации](docs/inventions/README.md) · [Участие в проекте](docs/CONTRIBUTING.md)
+[AGPL-3.0-only](../LICENSE) · [Лицензия и патенты](legal/README.md) · [Технические публикации](inventions/README.md) · [Участие в проекте](CONTRIBUTING.md)

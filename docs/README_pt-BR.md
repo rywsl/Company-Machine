@@ -1,4 +1,4 @@
-[English](README.md) · [简体中文](README_zh-CN.md) · [日本語](README_ja.md) · [한국어](README_ko.md) · [Français](README_fr.md) · [Deutsch](README_de.md) · [Español](README_es.md) · **Português (BR)** · [Русский](README_ru.md)
+[English](../README.md) · [简体中文](README_zh-CN.md) · [日本語](README_ja.md) · [한국어](README_ko.md) · [Français](README_fr.md) · [Deutsch](README_de.md) · [Español](README_es.md) · **Português (BR)** · [Русский](README_ru.md)
 
 # Machine Agent Org
 
@@ -20,6 +20,6 @@ Por padrão, instalações novas executam as tarefas localmente, sem contêinere
 
 Configure o Harness e o modelo do Foreman. O MAO reutiliza o Codex CLI ou o Claude Code já instalado e baixa o adaptador ACP quando necessário. Faça login na CLI com a mesma conta do sistema. O uso do modelo pode gerar cobranças.
 
-[Primeira execução](docs/pt-BR/getting-started.md) · [Guia da fábrica](docs/pt-BR/README.md) · [Operação e recuperação](docs/pt-BR/runtime.md)
+[Primeira execução](pt-BR/getting-started.md) · [Guia da fábrica](pt-BR/README.md) · [Operação e recuperação](pt-BR/runtime.md)
 
-[AGPL-3.0-only](LICENSE) · [Licença e patentes](docs/legal/README.md) · [Publicações técnicas](docs/inventions/README.md) · [Como contribuir](docs/CONTRIBUTING.md)
+[AGPL-3.0-only](../LICENSE) · [Licença e patentes](legal/README.md) · [Publicações técnicas](inventions/README.md) · [Como contribuir](CONTRIBUTING.md)

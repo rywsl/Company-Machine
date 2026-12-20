@@ -11,4 +11,4 @@ bun run verify:bun
 
 [English](../en/development.md) · [简体中文](../zh-CN/development.md)
 
-[Guia da fábrica](README.md) · [Página do projeto](../../README_pt-BR.md)
+[Guia da fábrica](README.md) · [Página do projeto](../README_pt-BR.md)

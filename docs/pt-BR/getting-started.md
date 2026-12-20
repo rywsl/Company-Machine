@@ -25,4 +25,4 @@ Por padrão, instalações novas executam as tarefas localmente, sem contêinere
 
 [English](../en/getting-started.md) · [简体中文](../zh-CN/getting-started.md)
 
-[Guia da fábrica](README.md) · [Página do projeto](../../README_pt-BR.md)
+[Guia da fábrica](README.md) · [Página do projeto](../README_pt-BR.md)

@@ -18,4 +18,4 @@ Transformez un projet en processus reproductible. Décrivez le résultat à Fore
 - [Connexions A2A et autorisations des agents externes (en anglais)](../en/a2a.md)
 - [Évaluation des instructions](prompt-evaluation.md)
 
-[Accueil du projet](../../README_fr.md)
+[Accueil du projet](../README_fr.md)

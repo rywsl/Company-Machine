@@ -27,7 +27,7 @@ async function request(app: BackendApp, path: string, method = "GET", body?: unk
 
 test("every README language requires its exact recycle confirmation with the original unit name", async () => {
   const homepage: string = readFileSync("README.md", "utf8").split("\n")[0];
-  const guides = ["en", ...Array.from(homepage.matchAll(/\(README_([\w-]+)\.md\)/g), match => match[1])];
+  const guides = ["en", ...Array.from(homepage.matchAll(/\(docs\/README_([\w-]+)\.md\)/g), match => match[1])];
   expect(locales.map(id => guideLocales[id]).sort()).toEqual(guides.sort());
   expect(isLocale("ja")).toBe(false);
   expect(resolveLocale("de_AT.UTF-8")).toBe("de-DE");

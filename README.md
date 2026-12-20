@@ -1,4 +1,4 @@
-**English** · [简体中文](README_zh-CN.md) · [日本語](README_ja.md) · [한국어](README_ko.md) · [Français](README_fr.md) · [Deutsch](README_de.md) · [Español](README_es.md) · [Português (BR)](README_pt-BR.md) · [Русский](README_ru.md)
+**English** · [Simplified Chinese](docs/README_zh-CN.md) · [Japanese](docs/README_ja.md) · [Korean](docs/README_ko.md) · [French](docs/README_fr.md) · [German](docs/README_de.md) · [Spanish](docs/README_es.md) · [Brazilian Portuguese](docs/README_pt-BR.md) · [Russian](docs/README_ru.md)
 
 # Machine Agent Org
 
@@ -14,7 +14,7 @@ bun start
 
 Leave the server running and open [the Web App](http://127.0.0.1:3000/). The default factory lives in `.factory`. New factories run locally. Startup initializes local storage. MAO installs the browser driver on demand when you first launch the built-in browser. Use trusted projects because tasks run with your OS account permissions. Choose a Harness and sign in or supply an API key. To use containers, choose Podman or Kiri under Settings. Provider usage may incur charges.
 
-If MAO opens in Simplified Chinese, select **MAO → 设置 → 界面语言 → English**. To use English for future Foreman and Operator turns, also select **Prompt language → English**.
+To use the app in English, open **MAO → Settings** and set **Interface language** to **English**. To use English for future Foreman and Operator turns, also set **Prompt language** to **English**.
 
 1. [Complete a first run](docs/en/getting-started.md) from an empty factory, or [import an orchestration archive](docs/en/business-archives.md).
 2. [Review the workflow](docs/en/concepts.md) and [operate the runtime](docs/en/runtime.md), including credentials, networking and recovery.

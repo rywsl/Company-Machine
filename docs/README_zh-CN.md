@@ -1,4 +1,4 @@
-[English](README.md) · **简体中文** · [日本語](README_ja.md) · [한국어](README_ko.md) · [Français](README_fr.md) · [Deutsch](README_de.md) · [Español](README_es.md) · [Português (BR)](README_pt-BR.md) · [Русский](README_ru.md)
+[English](../README.md) · **简体中文** · [日本語](README_ja.md) · [한국어](README_ko.md) · [Français](README_fr.md) · [Deutsch](README_de.md) · [Español](README_es.md) · [Português (BR)](README_pt-BR.md) · [Русский](README_ru.md)
 
 # Machine Agent Org
 
@@ -6,7 +6,7 @@
 
 ## 打开本地工厂
 
-在仓库根目录操作。[项目清单](package.json)指定 Bun 1.5.0。
+在仓库根目录操作。[项目清单](../package.json)指定 Bun 1.5.0。
 
 ```bash
 bun start
@@ -16,10 +16,10 @@ bun start
 
 点击 **MAO → 设置 → 界面语言**，可在九种语言间切换。例如，选择 **English** 后，界面会立即切换为英文。若要让厂长和 Operator 的后续轮次也使用英文，再选 **Prompt language → English**。
 
-1. 按[首次运行](docs/zh-CN/getting-started.md)从空工厂开始，也可[导入编排归档](docs/zh-CN/business-archives.md)。
-2. 了解[业务流程](docs/zh-CN/concepts.md)，按[运行与维护](docs/zh-CN/runtime.md)配置凭据、网络和恢复方式。
-3. 查阅[命令行](docs/zh-CN/cli.md)并[验证改动](docs/zh-CN/development.md)。
+1. 按[首次运行](zh-CN/getting-started.md)从空工厂开始，也可[导入编排归档](zh-CN/business-archives.md)。
+2. 了解[业务流程](zh-CN/concepts.md)，按[运行与维护](zh-CN/runtime.md)配置凭据、网络和恢复方式。
+3. 查阅[命令行](zh-CN/cli.md)并[验证改动](zh-CN/development.md)。
 
-[全部指南](docs/zh-CN/README.md) · [架构](docs/architecture.md) · [部署](deploy/README.md) · [规格](spec/README.md)
+[全部指南](zh-CN/README.md) · [架构](architecture.md) · [部署](../deploy/README.md) · [规格](../spec/README.md)
 
-[AGPL-3.0-only](LICENSE) · [授权与专利](docs/legal/README.md) · [公开技术记录](docs/inventions/README.md) · [参与贡献](docs/CONTRIBUTING.md)
+[AGPL-3.0-only](../LICENSE) · [授权与专利](legal/README.md) · [公开技术记录](inventions/README.md) · [参与贡献](CONTRIBUTING.md)

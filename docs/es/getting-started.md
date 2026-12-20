@@ -25,4 +25,4 @@ Las instalaciones nuevas se ejecutan en local, sin contenedores. Usa solo proyec
 
 [English](../en/getting-started.md) · [简体中文](../zh-CN/getting-started.md)
 
-[Guía de la fábrica](README.md) · [Inicio del proyecto](../../README_es.md)
+[Guía de la fábrica](README.md) · [Inicio del proyecto](../README_es.md)

@@ -6,4 +6,4 @@ Le graphe relie les unités de production. `BusinessRun` décrit une exécution 
 
 [English](../en/concepts.md) · [简体中文](../zh-CN/concepts.md)
 
-[Guide de l’usine](README.md) · [Accueil du projet](../../README_fr.md)
+[Guide de l’usine](README.md) · [Accueil du projet](../README_fr.md)

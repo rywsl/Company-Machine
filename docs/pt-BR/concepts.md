@@ -6,4 +6,4 @@ O grafo conecta unidades de produção. `BusinessRun` registra a execução comp
 
 [English](../en/concepts.md) · [简体中文](../zh-CN/concepts.md)
 
-[Guia da fábrica](README.md) · [Página do projeto](../../README_pt-BR.md)
+[Guia da fábrica](README.md) · [Página do projeto](../README_pt-BR.md)

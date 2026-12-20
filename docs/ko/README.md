@@ -18,4 +18,4 @@
 - [외부 에이전트와의 A2A 연결 및 권한 설정(영어)](../en/a2a.md)
 - [프롬프트 평가](prompt-evaluation.md)
 
-[프로젝트 홈](../../README_ko.md)
+[프로젝트 홈](../README_ko.md)

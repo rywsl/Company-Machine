@@ -25,4 +25,4 @@ Neue Installationen starten lokal ohne Container. Führen Sie nur vertrauenswür
 
 [English](../en/getting-started.md) · [简体中文](../zh-CN/getting-started.md)
 
-[Fabrikhandbuch](README.md) · [Projektstartseite](../../README_de.md)
+[Fabrikhandbuch](README.md) · [Projektstartseite](../README_de.md)

@@ -6,4 +6,4 @@ Der Fabrikgraph verbindet Produktionseinheiten. `BusinessRun` steht für den ges
 
 [English](../en/concepts.md) · [简体中文](../zh-CN/concepts.md)
 
-[Fabrikhandbuch](README.md) · [Projektstartseite](../../README_de.md)
+[Fabrikhandbuch](README.md) · [Projektstartseite](../README_de.md)

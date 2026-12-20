@@ -12,4 +12,4 @@ Ao iniciar o navegador integrado pela primeira vez, o MAO reutiliza a versão de
 
 [English](../en/runtime.md) · [简体中文](../zh-CN/runtime.md)
 
-[Guia da fábrica](README.md) · [Página do projeto](../../README_pt-BR.md)
+[Guia da fábrica](README.md) · [Página do projeto](../README_pt-BR.md)

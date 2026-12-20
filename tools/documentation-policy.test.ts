@@ -128,6 +128,21 @@ test("checks navigable Markdown and HTML targets without treating fenced example
   for (const issue of ["missing.png", "gone.md", "从首页无法到达", "目录缺少 demo.md"]) expect(result).toContain(issue);
 });
 
+test("keeps a single root README and checks the Bun version on translated homepages", () => {
+  const { root, write } = fixture();
+  const translated = "docs/README_zh-CN.md";
+  const files = ["README.md", translated];
+  const check = () => inspectPages(root, files, [], scripts, "bun@1.2.3");
+  write("README.md", "[Simplified Chinese](docs/README_zh-CN.md)");
+  write(translated, "[English](../README.md) Bun 1.2.3");
+  expect(check()).toEqual([]);
+  write(translated, "[English](../README.md) Bun 1.2.0");
+  expect(check().join()).toContain(translated + ": Bun 版本与 package.json 不符");
+  files.push("README_zh-CN.md");
+  write("README_zh-CN.md", "[English](README.md)");
+  expect(check().join()).toContain("README_zh-CN.md: 根目录只保留 README.md");
+});
+
 test("checks CLI tables, obsolete toolchains and shell examples against active command groups", () => {
   const { root, write } = fixture();
   const files = ["README.md", "docs/en/cli.md"];

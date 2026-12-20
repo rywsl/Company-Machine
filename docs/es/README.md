@@ -18,4 +18,4 @@ Convierte un proyecto en un proceso repetible. Describe el objetivo a Foreman y 
 - [Conexiones A2A y permisos para agentes externos (en inglés)](../en/a2a.md)
 - [Evaluación de instrucciones](prompt-evaluation.md)
 
-[Inicio del proyecto](../../README_es.md)
+[Inicio del proyecto](../README_es.md)

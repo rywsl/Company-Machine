@@ -18,4 +18,4 @@
 - [外部エージェントとの A2A 接続と権限の設定（英語）](../en/a2a.md)
 - [プロンプトの評価](prompt-evaluation.md)
 
-[プロジェクトに戻る](../../README_ja.md)
+[プロジェクトに戻る](../README_ja.md)

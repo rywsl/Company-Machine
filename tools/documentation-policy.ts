@@ -10,6 +10,7 @@ import { guideLocales } from "../shared/locales";
 const read = (root: string, path: string) => readFileSync(join(root, path), "utf8");
 const local = (root: string, path: string) => relative(root, path).replaceAll("\\", "/");
 const locales = Object.values(guideLocales);
+const homepages = locales.map(lang => lang === "en" ? "README.md" : "docs/README_" + lang + ".md");
 const pages = ["README", "getting-started", "runtime", "development", "concepts", "cli",
   "business-archives", "business-data-resources", "machine-web-gateway", "prompt-evaluation"];
 export const chapters = [
@@ -156,13 +157,16 @@ export function inspectPages(root: string, documents: string[], components: stri
     const { prose, examples, unclosed } = markdown(source);
     const links = new Set<string>();
     references.set(path, links);
+    if (/^README[^/]*\.md$/i.test(path) && path !== "README.md") {
+      problems.push(path + ": 根目录只保留 README.md，其他语言的首页放在 docs/ 下");
+    }
     if (unclosed) problems.push(path + ": 代码块未关闭");
     const retired = source.match(/(?:\buv\s+(?:sync|run)\b|\bpytest\b|\b(?:tests\/acceptance|src\/mao|src\/mrl)\/|[\w/-]+\.py\b)/);
     if (retired) problems.push(path + ": 失效入口 " + retired[0]);
     for (const [, file] of prose.matchAll(/`((?:backend|frontend|tests|tools|spec|deploy|docs|skills)\/[\w/.\-]+\.(?:tsx?|mrl|md|yaml|json|sh|mjs))`/g)) {
       if (!existsSync(join(root, file))) problems.push(path + ": 引用文件不存在 " + file);
     }
-    if (packageManager && /^(?:README.*|deploy\/README|docs\/[^/]+\/getting-started)\.md$/.test(path)) {
+    if (packageManager && (homepages.includes(path) || /^(?:deploy\/README|docs\/[^/]+\/getting-started)\.md$/.test(path))) {
       for (const [, version] of prose.matchAll(/\bBun (\d+\.\d+\.\d+)\b/g)) {
         if ("bun@" + version !== packageManager) problems.push(path + ": Bun 版本与 package.json 不符 " + version);
       }
@@ -200,10 +204,9 @@ export function inspectPages(root: string, documents: string[], components: stri
 }
 
 export function documentationProblems(root: string, components: string[]) {
-  const expected = locales.flatMap(lang => [lang === "en" ? "README.md" : "README_" + lang + ".md",
-    ...pages.map(page => "docs/" + lang + "/" + page + ".md")]);
+  const expected = [...homepages, ...locales.flatMap(lang => pages.map(page => "docs/" + lang + "/" + page + ".md"))];
   const documents = [
-    ...readdirSync(root).filter(file => /^README.*\.md$/.test(file)),
+    ...readdirSync(root).filter(file => /^README.*\.md$/i.test(file)),
     ...["docs", "spec", "skills", "tests/fixtures"].flatMap(dir => listFiles(join(root, dir)).filter(file => file.endsWith(".md")).map(file => local(root, file))),
     "backend/README.md", "deploy/README.md", "AGENTS.md",
   ];

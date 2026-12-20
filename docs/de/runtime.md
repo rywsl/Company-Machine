@@ -12,4 +12,4 @@ Beim ersten Start des integrierten Browsers verwendet MAO die festgelegte Versio
 
 [English](../en/runtime.md) · [简体中文](../zh-CN/runtime.md)
 
-[Fabrikhandbuch](README.md) · [Projektstartseite](../../README_de.md)
+[Fabrikhandbuch](README.md) · [Projektstartseite](../README_de.md)

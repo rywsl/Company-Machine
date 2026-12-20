@@ -25,4 +25,4 @@ Une nouvelle installation fonctionne en local, sans conteneur. Les processus dis
 
 [English](../en/getting-started.md) · [简体中文](../zh-CN/getting-started.md)
 
-[Guide de l’usine](README.md) · [Accueil du projet](../../README_fr.md)
+[Guide de l’usine](README.md) · [Accueil du projet](../README_fr.md)

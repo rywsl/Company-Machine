@@ -12,4 +12,4 @@
 
 [English](../en/runtime.md) · [简体中文](../zh-CN/runtime.md)
 
-[工場ガイド](README.md) · [プロジェクトに戻る](../../README_ja.md)
+[工場ガイド](README.md) · [プロジェクトに戻る](../README_ja.md)

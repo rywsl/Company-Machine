@@ -6,4 +6,4 @@
 
 [English](../en/concepts.md) · [简体中文](../zh-CN/concepts.md)
 
-[工場ガイド](README.md) · [プロジェクトに戻る](../../README_ja.md)
+[工場ガイド](README.md) · [プロジェクトに戻る](../README_ja.md)

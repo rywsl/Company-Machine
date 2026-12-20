@@ -1,4 +1,4 @@
-[English](README.md) · [简体中文](README_zh-CN.md) · **日本語** · [한국어](README_ko.md) · [Français](README_fr.md) · [Deutsch](README_de.md) · [Español](README_es.md) · [Português (BR)](README_pt-BR.md) · [Русский](README_ru.md)
+[English](../README.md) · [简体中文](README_zh-CN.md) · **日本語** · [한국어](README_ko.md) · [Français](README_fr.md) · [Deutsch](README_de.md) · [Español](README_es.md) · [Português (BR)](README_pt-BR.md) · [Русский](README_ru.md)
 
 # Machine Agent Org
 
@@ -20,6 +20,6 @@ bun start
 
 Foreman の Harness とモデルを設定します。インストール済みの Codex CLI または Claude Code を再利用し、不足している ACP アダプターを必要に応じて取得します。MAO と同じ OS ユーザーで各 CLI にログインしてください。モデルの利用には料金が発生する場合があります。
 
-[初回の実行](docs/ja/getting-started.md) · [工場ガイド](docs/ja/README.md) · [運用と復旧](docs/ja/runtime.md)
+[初回の実行](ja/getting-started.md) · [工場ガイド](ja/README.md) · [運用と復旧](ja/runtime.md)
 
-[AGPL-3.0-only](LICENSE) · [ライセンスと特許](docs/legal/README.md) · [技術開示資料](docs/inventions/README.md) · [貢献方法](docs/CONTRIBUTING.md)
+[AGPL-3.0-only](../LICENSE) · [ライセンスと特許](legal/README.md) · [技術開示資料](inventions/README.md) · [貢献方法](CONTRIBUTING.md)

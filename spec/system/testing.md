@@ -13,6 +13,8 @@
 - 实现：`tools/spec-consistency.ts#acceptanceProblems`
 - 实现：`tools/module-policy.ts#modulePolicyProblems`
 - 实现：`tools/documentation-policy.ts#inspectComponents`
+- 实现：`tools/documentation-policy.ts#documentationProblems`
+- 实现：`tools/documentation-policy.ts#inspectPages`
 - 实现：`tools/prompt-audit.ts#auditPrompts`
 - 实现：`tools/prompt-index.ts#syncPromptFiles`
 - 实现：`tools/mrl-conformance.ts#runMrlConformance`
@@ -31,7 +33,7 @@
 
 文档、模块策略、提示词与界面文案检查使用前端工作区的 TypeScript 7 原生编译器。检查通过异步接口读取语法树和符号，等待全部诊断完成后释放编译器。安装依赖时须保留当前平台的 TypeScript 二进制包。
 
-1. 检查组件、手册、MRL 诊断与标准库、Factory Profile 输入关系、测试清单。按目录收集验收文件，不从文档中拼接待执行命令。
+1. 检查组件、手册、MRL 诊断与标准库、Factory Profile 输入关系、测试清单。根目录只保留英文首页 `README.md`，各翻译版位于 `docs/README_<语言代码>.md`。所有首页都检查本地链接和 Bun 版本。按目录收集验收文件，不从文档中拼接待执行命令。
 2. 分片运行验收，合并 JUnit，检查绑定用例真实通过。启动分片前为无头浏览器用例定位 `MAO_TEST_CHROME`、系统浏览器或已核验的本机缓存，未找到则提前报错。仅显式传入 `MAO_TEST_CHROME` 时同时启用额外的有界面桌面授权用例。这项要求仅用于仓库验收。验收分片中每个用例默认限时 15 秒，以容纳并行归档与恢复的磁盘开销。用例显式指定的时限优先。`tests/fakes` 提供转录、校验器与上游替身。Machine 产物验收覆盖直接写入被拒、授权、来源证明、重试及私有修订。
 3. 完整校验还执行 `bun test ./tools/`、MRL 一致性数据与内核规则触发检查、后端类型检查、Web 回归、前端类型和发布构建。工具目录含文档与代码策略回归、SQLite 兼容性和缺失 PostgreSQL 配置时的拒绝测试。新增标准函数、诊断或规则必须同步更新语言资料与覆盖证据。
 4. 异步业务迁移检查引用重映射、文件授权、失败回滚、凭据重新配置与历史运行隔离。真实 SQL 环境另见[兼容性验收](sql-compatibility.md)。
@@ -45,6 +47,8 @@
 失败、跳过、空报告、漏跑已登记文件或绑定用例、未知验收文件以及 `.only` 均会阻止通过。部分外部验证按条件注册。未启用时，不能据此声称已验证对应环境。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/business-recycle.test.ts#every README language requires its exact recycle confirmation with the original unit name`
 
 - 验收：`backend/tests/prompt-catalog.test.ts#keeps history boundaries and interpolated messages opaque in the localized catalog`
 

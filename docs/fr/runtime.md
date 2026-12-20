@@ -12,4 +12,4 @@ Au premier lancement du navigateur intégré, MAO réutilise la version de `rebr
 
 [English](../en/runtime.md) · [简体中文](../zh-CN/runtime.md)
 
-[Guide de l’usine](README.md) · [Accueil du projet](../../README_fr.md)
+[Guide de l’usine](README.md) · [Accueil du projet](../README_fr.md)

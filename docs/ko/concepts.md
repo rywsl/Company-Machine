@@ -6,4 +6,4 @@
 
 [English](../en/concepts.md) · [简体中文](../zh-CN/concepts.md)
 
-[공장 안내서](README.md) · [프로젝트 홈](../../README_ko.md)
+[공장 안내서](README.md) · [프로젝트 홈](../README_ko.md)

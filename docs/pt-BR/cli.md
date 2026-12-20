@@ -19,4 +19,4 @@ bun run factory storage --help
 
 [English](../en/cli.md) · [简体中文](../zh-CN/cli.md)
 
-[Guia da fábrica](README.md) · [Página do projeto](../../README_pt-BR.md)
+[Guia da fábrica](README.md) · [Página do projeto](../README_pt-BR.md)

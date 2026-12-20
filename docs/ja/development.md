@@ -11,4 +11,4 @@ bun run verify:bun
 
 [English](../en/development.md) · [简体中文](../zh-CN/development.md)
 
-[工場ガイド](README.md) · [プロジェクトに戻る](../../README_ja.md)
+[工場ガイド](README.md) · [プロジェクトに戻る](../README_ja.md)

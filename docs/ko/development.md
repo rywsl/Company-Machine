@@ -11,4 +11,4 @@ bun run verify:bun
 
 [English](../en/development.md) · [简体中文](../zh-CN/development.md)
 
-[공장 안내서](README.md) · [프로젝트 홈](../../README_ko.md)
+[공장 안내서](README.md) · [프로젝트 홈](../README_ko.md)

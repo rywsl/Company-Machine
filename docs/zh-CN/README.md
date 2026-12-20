@@ -18,4 +18,4 @@
 | 配置系统服务、浏览器及受控发布 | [部署说明](../../deploy/README.md) |
 | 追踪实现、修改规格、运行验收 | [架构与源码](../architecture.md) · [规格](../../spec/README.md) · [开发与验证](development.md) |
 
-[返回项目首页](../../README_zh-CN.md)
+[返回项目首页](../README_zh-CN.md)

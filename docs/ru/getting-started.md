@@ -25,4 +25,4 @@ bun start
 
 [English](../en/getting-started.md) · [简体中文](../zh-CN/getting-started.md)
 
-[Руководство по фабрике](README.md) · [На главную страницу проекта](../../README_ru.md)
+[Руководство по фабрике](README.md) · [На главную страницу проекта](../README_ru.md)
