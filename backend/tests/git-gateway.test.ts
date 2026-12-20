@@ -1,6 +1,6 @@
 import { test,expect } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { resolveGitExecutable } from "../runtime/git";
@@ -472,7 +472,8 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     await writeFile(join(dir,"binary.dat"),binary);
     await rm(join(dir,"bin"));
     await mkdir(join(dir,"bin"));
-    await writeFile(join(dir,"bin","launch"),"echo example\n");
+    // Keep the POSIX worktree in sync with the executable bit staged below for all platforms.
+    await writeFile(join(dir,"bin","launch"),"echo example\n",{mode:0o755});
     await rm(join(dir,"config"),{recursive:true});
     await writeFile(join(dir,"config"),"new file");
     await git(dir,"add","-A");
@@ -604,9 +605,11 @@ test("real Git Smart HTTP round trips refs, merges, bundles and protected revisi
     await git(dir,"rm","feature.txt");
     await writeFile(join(dir,"main.ts"),"changed\n");
     await git(dir,"add","main.ts");
+    if(process.platform!=="win32")await chmod(join(dir,"bin","launch"),0o644);
     await git(dir,"update-index","--chmod=-x","bin/launch");
     await git(dir,"commit","-m","Small follow-up");
     const changed=await git(dir,"rev-parse","HEAD");
+    expect(await git(dir,"ls-tree",changed,"bin/launch")).toStartWith("100644 blob ");
     await git(dir,"push","origin","follow-up");
     await git(dir,"checkout","main");
     const followUp=(await send("import",{branch:"follow-up",expectedOid:changed,resourceId:"machine:"+machineId})).result;
