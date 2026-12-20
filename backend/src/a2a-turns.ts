@@ -16,7 +16,7 @@ const missing = (): never => { throw new Error("A2A_NOT_FOUND"); };
 const ownerKey = (peer: string, grant?: string) => fingerprint(grant === undefined ? peer : [peer, grant]);
 
 // The peer owns this private context. Its ID is never accepted as an ordinary administrator chat.
-async function contextFor(db: AsyncStateDatabase, owner: string, contextId?: string) {
+async function contextFor(db: AsyncStateDatabase, owner: string, at: number, contextId?: string) {
   if (contextId !== undefined) {
     const session = await db.query<{ id: string; name: string }>(
       "SELECT id,name FROM foreman_conversations WHERE id=? AND kind='a2a' AND status='active'" + lockSuffix(db)
@@ -26,7 +26,7 @@ async function contextFor(db: AsyncStateDatabase, owner: string, contextId?: str
   }
   const id = "a2a-" + randomUuid();
   await db.query(`INSERT INTO foreman_conversations(id,kind,name,scope_key,status,plan_mode,created_at)
-    VALUES (?,'a2a',?,?,'active',0,?)`).run(id, owner, conversationKey(id), new Date().toISOString());
+    VALUES (?,'a2a',?,?,'active',0,?)`).run(id, owner, conversationKey(id), new Date(at).toISOString());
   return id;
 }
 
@@ -50,14 +50,14 @@ export async function enqueueA2A(ledger: CommandLedger, peer: string, input: A2A
   const { result, replay } = await ledger.run<Task>({
     actor: owner, scope: owner, operation: "a2a.send", requestId: fingerprint(input.messageId),
     input: { text: input.text, taskId: input.taskId ?? null, contextId: input.contextId ?? null },
-  }, async ({ db }) => {
+  }, async ({ db, now }) => {
     // Each message gets a new claim and review. Never append new instructions to a reviewed task.
     if (input.taskId !== undefined) {
       const turn = await ownedTurn(db, peer, input.taskId, grant);
       if (input.contextId !== undefined && input.contextId !== turn.conversation_id) return missing();
       throw new Error(["done", "failed", "cancelled"].includes(turn.status) ? "A2A_TERMINAL" : "A2A_ACTIVE");
     }
-    const contextId = await contextFor(db, binding, input.contextId);
+    const contextId = await contextFor(db, binding, now, input.contextId);
     const metadata = { source: "a2a", a2a_peer: peer, foreman_session_id: contextId,
       ...(grant !== undefined && { a2a_grant: grant }) };
     const body = renderPrompt("foreman.a2a-inbound", getActivePlatformSettings().promptLocale, {

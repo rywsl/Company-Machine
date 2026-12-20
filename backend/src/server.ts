@@ -748,7 +748,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   const foremanMailboxRequests = new WeakSet<Request>();
   const foremanResearch = createForemanResearchGateway({ browser: researchBrowser });
-  const a2a = new A2ARegistry(async () => (await management.start()).ledger, storage.secret, id => dispatchForemanIfConfigured(id));
+  const a2a = new A2ARegistry(async () => (await management.start()).ledger, storage.secret, id => dispatchForemanIfConfigured(id), undefined, store.clock);
   const foreman = new ForemanCoordinator({
     a2a: a2a.client,
     machineDevelopment:machineWeb.development,

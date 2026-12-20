@@ -3,7 +3,7 @@ import { AsyncBusinessStore } from "./async-db";
 import { agentCard, foremanCard, https, object, reject, type Fields } from "./a2a-card";
 import { createA2AClient, type A2AClient } from "./a2a-client";
 import { enqueueA2A, readA2ATask, type A2ATurn } from "./a2a-turns";
-import { digestBytes, randomUuid } from "./legacy/foundation";
+import { digestBytes, randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { fingerprint, lockResources, writeTransaction, type CommandLedger } from "./management-command";
 import type { SecretProvider } from "./providers";
 import { safeHarnessText } from "./remote-harness";
@@ -20,7 +20,6 @@ type Link = A2AConnection & {
 type Directory = {enabled: boolean; publicUrl: string; items: Link[]};
 type Actor = Parameters<A2AClient["call"]>[0];
 const key = "a2a.connections.v1";
-const now = () => new Date().toISOString();
 const digest = (value: string) => digestBytes(Buffer.from(value));
 const ticket = (link: Link) => "approval-" + link.peer;
 const bearer = /^[a-zA-Z0-9._~+\/-]+=*$/;
@@ -65,8 +64,8 @@ async function grants(db: DB, input: Fields): Promise<A2AGrants> {
   return {foreman:input.foreman, operatorIds:[...new Set<string>(input.operatorIds)], systemId:input.systemId as string|undefined};
 }
 
-function emptyLink(card: A2AConnection["card"], fingerprint?: string): Link {
-  return {peer:randomUuid(), generation:randomUuid(), card, fingerprint, inbound: !!fingerprint, status:"pending", createdAt:now(),
+function emptyLink(createdAt: string, card: A2AConnection["card"], fingerprint?: string): Link {
+  return {peer:randomUuid(), generation:randomUuid(), card, fingerprint, inbound: !!fingerprint, status:"pending", createdAt,
     foreman:false, operatorIds:[], hasSendToken:false, sent:0, received:0, reviews:[]};
 }
 
@@ -78,7 +77,8 @@ function contact(actor: Actor) {
 export class A2ARegistry {
   readonly client: A2AClient;
   constructor(readonly ledger: ()=>Promise<CommandLedger>, private secrets: SecretProvider,
-    private dispatch: (id:string)=>void, transport?: Parameters<typeof createA2AClient>[2]) {
+    private dispatch: (id:string)=>void, transport?: Parameters<typeof createA2AClient>[2],
+    private clock: Clock = new SystemClock()) {
     const client = createA2AClient(async () => {
       const directory = await load((await ledger()).db);
       return directory.items.filter(item => item.status === "connected").map(item => ({
@@ -96,7 +96,7 @@ export class A2ARegistry {
           const item = directory.items.find(link => link.peer === args.peer && link.status === "connected");
           if (!item) reject("A2A_PEER_DENIED");
           item.sent++;
-          item.lastContactAt = now();
+          item.lastContactAt = this.clock.now().toISOString();
           item.contacted = [...new Set([contact(actor), ...(item.contacted ?? [])])].slice(0,128);
         });
       }
@@ -133,7 +133,7 @@ export class A2ARegistry {
       || args.reason.length > 1000 || !["positive","caution","negative"].includes(String(args.verdict))
       || typeof args.verdict !== "string" || !await active()) reject("A2A_ARGUMENTS_INVALID");
     const review: A2AReview = {role:actor.role, actor:actor.role === "operator" ? actor.unitId : actor.profileId,
-      reason:args.reason.trim(), verdict:args.verdict as A2AReview["verdict"], at:now()};
+      reason:args.reason.trim(), verdict:args.verdict as A2AReview["verdict"], at:this.clock.now().toISOString()};
     return this.change(async (directory,db) => {
       const item = directory.items.find(link => link.peer === args.peer && link.status === "connected");
       if (!item || !await active()) reject("A2A_PEER_DENIED");
@@ -162,7 +162,7 @@ export class A2ARegistry {
           return;
         }
         const list = directory.items;
-        const item = input.action === "add" ? emptyLink(agentCard(input.card,true),
+        const item = input.action === "add" ? emptyLink(this.clock.now().toISOString(),agentCard(input.card,true),
           input.receiveToken === undefined ? undefined : receiveFingerprint(input.receiveToken)) : list.find(link => link.peer === input.peer);
         if (!item || (input.action === "reject" || input.action === "approve") && item.status !== "pending"
           || (input.action === "update" || input.action === "revoke") && item.status !== "connected") reject("A2A_CONNECTION_CHANGED");
@@ -204,7 +204,7 @@ export class A2ARegistry {
           const queued = await enqueueA2A(ledger,item.peer,item.first,async()=>{},db,item.generation);
           wake = item.firstTask = queued.id;
           item.received++;
-          item.lastContactAt = now();
+          item.lastContactAt = this.clock.now().toISOString();
           item.first = undefined;
         }
       });
@@ -224,8 +224,8 @@ export class A2ARegistry {
         if (!directory.enabled || !card || turn.contextId || turn.taskId || directory.items.some(link => link.sendFingerprint === identity))
           reject("A2A_UNAUTHORIZED");
         const pending = directory.items.filter(link => link.status === "pending");
-        if (pending.length >= 32 || pending.filter(link => Date.parse(link.createdAt) > Date.now() - 60000).length >= 8) reject("A2A_LIMIT");
-        const application = emptyLink(agentCard(card),identity);
+        if (pending.length >= 32 || pending.filter(link => Date.parse(link.createdAt) > this.clock.now().getTime() - 60000).length >= 8) reject("A2A_LIMIT");
+        const application = emptyLink(this.clock.now().toISOString(),agentCard(card),identity);
         application.first = turn;
         directory.items.unshift(application);
         return {peer:application.peer, id:ticket(application)};
@@ -239,7 +239,7 @@ export class A2ARegistry {
       const input = turn.taskId === ticket(item) && item.firstTask ? {...turn, taskId:item.firstTask} : turn;
       const queued = await enqueueA2A(ledger,item.peer,input,async()=>{},db,item.generation);
       if (!queued.replay) {
-        item.lastContactAt = now();
+        item.lastContactAt = this.clock.now().toISOString();
         item.received++;
       }
       return {peer:item.peer,id:queued.id === item.firstTask ? ticket(item) : queued.id, wake:queued.replay ? undefined : queued.id};

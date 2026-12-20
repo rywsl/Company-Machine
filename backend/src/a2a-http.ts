@@ -114,8 +114,8 @@ export async function a2aPublic(request:Request, registry:A2ARegistry) {
     const taskId = await registry.send(identity, {messageId:message.messageId, text,
       contextId:message.contextId as string|undefined, taskId:message.taskId as string|undefined}, object(metadata) && metadata.agentCard);
     let task = await registry.get(identity,taskId);
-    const until = Date.now() + 30000;
-    while (!(object(configuration) && configuration.returnImmediately) && !request.signal.aborted && Date.now() < until
+    const deadline = AbortSignal.timeout(30_000);
+    while (!(object(configuration) && configuration.returnImmediately) && !request.signal.aborted && !deadline.aborted
       && ["TASK_STATE_SUBMITTED","TASK_STATE_WORKING"].includes(task.status.state)) {
       await new Promise(resolve => setTimeout(resolve,300));
       task = await registry.get(identity,taskId);
