@@ -7,6 +7,6 @@ version 3 only. It comes without warranty to the extent permitted by law.
 See AGPL-3.0-only.txt for the terms, third-party-notices.txt for the
 frontend dependencies and Explora-OFL.txt for the font license.
 
-Upstream source: https://github.com/rywsl/Company-Machine
+Upstream source: https://github.com/rywsl/machine-agent-org
 Distributors and operators of modified versions must provide the
 Corresponding Source of their versions as required by the license.

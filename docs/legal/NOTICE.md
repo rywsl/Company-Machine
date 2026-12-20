@@ -1,6 +1,6 @@
 # Machine Agent Org · 版权与第三方声明 / Notices
 
-Copyright © 2026 Machine Agent Org contributors. See the [repository history](https://github.com/rywsl/Company-Machine/commits/main/) for authorship. [AGPL-3.0-only](../../LICENSE) applies to the original project materials as described in [Licensing](README.md).
+Copyright © 2026 Machine Agent Org contributors. See the [repository history](https://github.com/rywsl/machine-agent-org/commits/main/) for authorship. [AGPL-3.0-only](../../LICENSE) applies to the original project materials as described in [Licensing](README.md).
 
 各贡献者保留各自权利。下列第三方材料保留原许可。本清单说明核对范围，发布独立构建和镜像时还需核对实际纳入的版本及其声明。
 

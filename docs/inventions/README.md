@@ -1,6 +1,6 @@
 # MAO 公开技术记录 / MAO technical disclosures
 
-[架构 / Architecture](../architecture.md) · [公开版本 / Source snapshot](https://github.com/rywsl/Company-Machine/tree/36239c0e88094429408ab9b99697e027b677468d) · [SHA-256](36239c0e.sha256)
+[架构 / Architecture](../architecture.md) · [公开版本 / Source snapshot](https://github.com/rywsl/machine-agent-org/tree/36239c0e88094429408ab9b99697e027b677468d) · [SHA-256](36239c0e.sha256)
 
 这些记录把七项已公开实现与测试放在一起，方便检索、复现和比对。每篇都列出发生故障时的处理方式，并链接到固定版本的代码行。
 
