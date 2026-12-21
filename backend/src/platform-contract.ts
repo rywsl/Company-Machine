@@ -154,7 +154,7 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
         "a2a.list", "a2a.send", "a2a.get", "a2a.review",
         "operator.script.start", "operator.script.status", "operator.script.logs", "operator.script.result", "operator.script.resume", "operator.script.pause",
         "operator.script.stop", "operator.script.progress", "operator.script.checkpoint", "operator.script.put", "operator.script.get",
-        "machine.browser.watch", "machine.browser.captcha", "browser.operator", "browser.session.list", "browser.session.observe", "browser.session.step","browser.session.watch", "browser.session.captcha",
+        "desktop.observe", "machine.browser.watch", "machine.browser.captcha", "browser.operator", "browser.session.list", "browser.session.observe", "browser.session.step","browser.session.watch", "browser.session.captcha",
         "browser.research.open", "browser.research.observe", "browser.research.step", "browser.research.screenshot", "browser.research.close",
         "browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op)
         || browserCapabilityOperations.has(op) || sessionBrowserActions.has(op) || machineBrowserActions.has(op))) {

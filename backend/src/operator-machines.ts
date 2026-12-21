@@ -243,7 +243,10 @@ export function operatorMachines(
   const caller = { unitId: unit.id, unitRunId: attempt.id, runId: attempt.runId, businessSystemId: unit.businessSystemId, projectId: unit.projectId };
   const eventScope = { ...caller, attempt: attempt.attempt };
   return async (op: string, args: Record<string, unknown>, envelopeId: string, vision?:AttemptBrowserVision) => {
-    if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+    if (!await active()) {
+      if (op === "desktop.observe") vision?.desktop.close();
+      throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+    }
     if (op === "a2a.list" || op === "a2a.send" || op === "a2a.get" || op === "a2a.review") {
       if (!a2a || unit.kind !== "operator") throw new FactoryError("A2A_UNAVAILABLE", "当前工位未启用 A2A");
       const actor = { role: "operator" as const, unitId: unit.id, unitRunId: attempt.id, attempt: attempt.attempt };
@@ -253,6 +256,13 @@ export function operatorMachines(
       if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
       if (op === "a2a.send") await log("operator.a2a.send.finished", eventScope);
       return result;
+    }
+    if (op === "desktop.observe") {
+      const host = runtime?.desktopPerception;
+      if (!host || !vision || unit.kind !== "operator" || !caller.projectId) {
+        throw new FactoryError("DESKTOP_PERCEPTION_DENIED", "当前工位未获桌面观察授权");
+      }
+      return vision.desktop.observe(host, { ...caller, projectId: caller.projectId }, args, active);
     }
     if(op==="browser.operator") {
       if(!runtime?.executionPlane)throw new FactoryError("HOST_SERVICE_UNAVAILABLE","当前工位没有远程浏览器执行权限");

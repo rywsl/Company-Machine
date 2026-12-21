@@ -1,6 +1,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { BrowserPerceptionPool } from "./browser-perception";
+import { BrowserPerceptionPool, type PerceptionAttachment } from "./browser-perception";
+import { DesktopPerceptionPool } from "./desktop-perception";
 import { randomUuid } from "./legacy/foundation";
 import { FactoryError } from "./legacy/errors";
 import type { FrameConsumer } from "./browser-projection";
@@ -40,9 +41,11 @@ export class AttemptBrowserVision {
   private readonly directory:string;
   private closed=false;
   private readonly watches=new Map<string,Watch>();
-  readonly perception = new BrowserPerceptionPool((image,width,height)=>({
+  private readonly attach: PerceptionAttachment = (image,width,height)=>({
     path:this.publish(randomUuid()+".png",image),mediaType:"image/png",width,height,
-  }));
+  });
+  readonly perception = new BrowserPerceptionPool(this.attach);
+  readonly desktop = new DesktopPerceptionPool(this.attach);
   constructor(mailbox:string) {
     this.directory=join(mailbox,"responses","visual");
     mkdirSync(this.directory,{mode:0o755,recursive:true});
@@ -158,6 +161,7 @@ export class AttemptBrowserVision {
   close() {
     this.closed=true;
     this.perception.close();
+    this.desktop.close();
     for (const id of this.watches.keys()) this.unmount(id);
   }
 }

@@ -86,7 +86,7 @@ type Session = {
   issued: Map<number, number>;
 };
 type Query = { source: Source; viewId?: string; frame?: number; details: boolean; region?: number[] };
-type Attach = (image: Uint8Array, width: number, height: number) => BrowserScreenshot;
+export type PerceptionAttachment = (image: Uint8Array, width: number, height: number) => BrowserScreenshot;
 // Avoid retaining the capture or the per-request lease through listener closures.
 function listen(visual: VisualSource, host: BrowserPerceptionHost, scope: BrowserPerceptionScope, drop: () => void) {
   return visual.onAccessChange(() => {
@@ -118,8 +118,8 @@ function validBox(box: unknown, w: number, h: number): box is number[] {
     box[3] <= h
   );
 }
-export function perceptionQuery(value: unknown): Query {
-  if (value === undefined) return { source: "fused", details: false };
+export function perceptionQuery(value: unknown, defaultSource: Source = "fused"): Query {
+  if (value === undefined) return { source: defaultSource, details: false };
   if (
     !value ||
     typeof value !== "object" ||
@@ -127,7 +127,7 @@ export function perceptionQuery(value: unknown): Query {
     !Object.keys(value).every((k) => ["source", "frame", "viewId", "details", "region"].includes(k))
   )
     throw invalid();
-  const { source = "fused", frame, viewId, details = false, region } = value as Record<string, unknown>;
+  const { source = defaultSource, frame, viewId, details = false, region } = value as Record<string, unknown>;
   if (
     (source !== "browser" && source !== "vision" && source !== "fused") ||
     typeof details !== "boolean" ||
@@ -208,8 +208,14 @@ function encode(rgb: Uint8Array, width: number, height: number) {
 const shape = ({ page, document, layout }: Observation) =>
   JSON.stringify([document, page.url, page.viewport, layout, page.elements, page.captcha?.found]);
 const validRef = (v: string) => typeof v === "string" && /^[brg][0-9_]{1,60}$/.test(v);
-function present(session: Session, frame: number, q: Query, current: BrowserActionResult | undefined) {
-  const view = session.workspace.inspect(frame, q.source, q.details);
+export function presentPerception(
+  viewId: string,
+  frame: number,
+  q: Query,
+  view: ReturnType<BrowserPerceptionSession["inspect"]>,
+  elementCount = 0,
+  current?: BrowserActionResult,
+) {
   const { width, height, quality, epoch } = view;
   check(
     view.frame === frame &&
@@ -246,7 +252,7 @@ function present(session: Session, frame: number, q: Query, current: BrowserActi
     check(
       row.source === "vision"
         ? index === undefined
-        : index !== undefined && Number.isSafeInteger(index) && index >= 0 && index < session.issued.get(frame)!,
+        : index !== undefined && Number.isSafeInteger(index) && index >= 0 && index < elementCount,
     );
     const element = index === undefined ? undefined : current?.elements?.[index];
     return {
@@ -271,7 +277,7 @@ function present(session: Session, frame: number, q: Query, current: BrowserActi
   });
   check(!q.details || (Array.isArray(view.details) && view.details.length <= 12));
   return {
-    viewId: session.id,
+    viewId,
     frame,
     source: q.source,
     width,
@@ -287,6 +293,38 @@ function present(session: Session, frame: number, q: Query, current: BrowserActi
   };
 }
 
+// Both sources publish only the region they actually verified, and neither
+// can exchange an expired pixel tile for a later observation.
+export async function publishPerception(
+  result: ReturnType<typeof presentPerception>,
+  region: number[] | undefined,
+  workspace: {
+    inspect(frame: number, source: "vision", details: false): { quality: string };
+    read(frame: number, region: number[]): Uint8Array;
+  },
+  guard: () => Promise<void>,
+  valid: () => boolean,
+  attach: PerceptionAttachment,
+) {
+  if (!valid()) throw expired();
+  if (!region) return result;
+  if (!validBox(region, result.width, result.height)) throw invalid();
+  const { frame } = result;
+  const [l, t, r, b] = region;
+  const first = workspace.read(frame, region);
+  check(first instanceof Uint8Array && first.length === (r - l) * (b - t) * 3);
+  // A native reader may reuse its own scratch buffer on the next call.
+  const rgb = Buffer.from(first);
+  const image = encode(rgb, r - l, b - t);
+  await guard();
+  if (!valid()) throw expired();
+  if (workspace.inspect(frame, "vision", false).quality !== "exact") throw Error("MCU_EXACT_UNAVAILABLE");
+  // A video tile may already have expired while its frame is still exact.
+  const retained = workspace.read(frame, region);
+  if (retained.length !== rgb.length || !rgb.equals(retained) || !valid()) throw expired();
+  return { ...result, region, attachment: attach(image, r - l, b - t) };
+}
+
 // One pool per attempt mailbox. No credential or browser action is retained.
 // Reading old evidence never refreshes either the native TTL or this idle timer.
 export class BrowserPerceptionPool {
@@ -294,7 +332,7 @@ export class BrowserPerceptionPool {
   private readonly pending = new Map<string, { scope: BrowserPerceptionScope; cancelled: boolean }>();
   private closed = false;
   constructor(
-    private readonly attach: Attach,
+    private readonly attach: PerceptionAttachment,
     private readonly maxSessions = 4,
     private readonly idleMs = 60000,
     private readonly clock: Clock = new SystemClock(),
@@ -465,27 +503,9 @@ export class BrowserPerceptionPool {
       processing = false;
       await guard(true);
       processing = true;
-      const result = present(s, frame, q, bytes ? page : undefined);
-      if (!valid()) throw expired();
-      if (!q.region) return result;
-      if (!validBox(q.region, result.width, result.height)) throw invalid();
-      const [l, t, r, b] = q.region;
-      const rgb = s.workspace.read(frame, q.region);
-      const image = encode(rgb, r - l, b - t);
-      // A large PNG can outlive the grant or the original frame. Recheck
-      // both, and never publish a file for a reclaimed or detached workspace.
-      await guard(true);
-      if (!valid()) throw expired();
-      if (s.workspace.inspect(frame, "vision", false).quality !== "exact") throw Error("MCU_EXACT_UNAVAILABLE");
-      // A video tile may already have expired while its frame is still exact.
-      const retained = s.workspace.read(frame, q.region);
-      if (
-        retained.length !== rgb.length ||
-        !Buffer.from(rgb.buffer, rgb.byteOffset, rgb.byteLength).equals(retained) ||
-        !valid()
-      )
-        throw expired();
-      return { ...result, region: q.region, attachment: this.attach(image, r - l, b - t) };
+      const view = s.workspace.inspect(frame, q.source, q.details);
+      const result = presentPerception(s.id, frame, q, view, s.issued.get(frame), bytes ? page : undefined);
+      return await publishPerception(result, q.region, s.workspace, () => guard(true), valid, this.attach);
     } catch (error) {
       const code = error instanceof Error ? error.message : "";
       if (error instanceof FactoryError && error.code === "BROWSER_PERCEPTION_INVALID") throw error;

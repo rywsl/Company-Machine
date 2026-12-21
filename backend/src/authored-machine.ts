@@ -266,10 +266,12 @@ export class AuthoredMachineRuntime {
     reviewBlob?: Pick<BlobProvider, "get">;
     execution?: () => Promise<ExecutionPlane>;
     browser?: BrowserMachineRuntime;
+    desktopPerception?: import("./desktop-perception").DesktopPerceptionHost;
     postgres?: PostgresCapability;
   }) {}
 
   get browser() { return this.options.browser; }
+  get desktopPerception() { return this.options.desktopPerception; }
   get executionPlane() { return this.options.execution; }
 
   invoke(request: AuthoredMachineInvocation): Promise<unknown> {
