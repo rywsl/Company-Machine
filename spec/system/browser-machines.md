@@ -219,7 +219,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 1. 同步和异步仓储共用 `ui_experience`。桌面分区的摘要输入为 `[businessSystemId, projectId, unitId, "desktop", surfaceId]`，网页继续使用原来的四项输入，末项为 `origin`。两者均要求系统处于活动状态、项目归属匹配且调用工位是 Operator。直接调用桌面或网页仓储时省略第五个参数，均要求工位为 `ready`。Operator 的桌面邮箱路径传入第五个参数 `{runId, unitRunId}`，要求工位、所属业务运行和该工位在该运行中的指定 UnitRun 均为 `running`，并用 `active()` 核验当前领取权。运行标识只用于授权校验，不改变经验分区。宿主注入的 `check()` 在授权无效时必须抛错。读写前后均检查权限，写入前在取证和复核后再次检查。永久清理业务系统时同时清除两种分区。
 2. `save(value, evidence, approve?)` 使用 5.5 的标注、条件修订和撤销格式。宿主从当前授权区域提取证据，`evidence()` 必须同时提供 160 字节的 `Uint8Array` 原型 `prototype` 和由 64 个小写十六进制字符组成的上下文摘要 `iconGroup`。经授权的桌面宿主可同时提供 144 字节的 `Uint8Array` 外围描述符 `surround`，用于区分周边布局不同的同形图案。只允许宿主取证，网页和 Agent 参数不能提供。描述符随修订一并替换并在撤销时清空。使用这项依据的记录须复核当前外围，视野不足或缺少比较能力时不传播。桌面不接受网页结构锚点 `anchor`。工具和情境都需要视觉证据，纯文字情境不适用。撤销时跳过取证并清空载荷，保留修订号。
 3. 绑定观测版本的宿主使用 `saveObserved(value, evidence, approve, stillCurrent)`。完成异步审批和最后一次授权检查后，在提交条件写入之前同步复查原始帧、代次、租约和证据。回调必须明确返回布尔值 true。版本已切换、缺少证据或返回 Promise 时不提交。这个检查只覆盖提交 SQL 前的版本，宿主仍需串行管理采集和写入。
-4. 新建默认保存为候选，只有宿主的 `approve(scope, entry)` 明确返回 `true` 才可成为已验证记录。候选不能覆盖已验证记录，撤销后不能复活。`candidates()` 仅向宿主返回该分区最近更新的 256 条已验证记录。宿主负责核对当前上下文、图标匹配结果和修订，仅向调用者提供命中的语义说明，不传递原型或赋予操作权限。
+4. 新建默认保存为候选，只有宿主的 `approve(scope, entry)` 明确返回 `true` 才可成为已验证记录。候选不能覆盖已验证记录，撤销后不能复活。`candidates()` 仅向宿主返回该分区最近更新的 256 条已验证记录范围内的候选。桌面查询多探测一条记录。当已验证记录恰有 256 条时仍可核对全部记录。从 257 条起，窗口之外可能有相反证据，只返回前 256 条中的正向记录，不扩大窗口或隐藏对象。匹配后复核同样受此约束。宿主负责核对当前上下文、图标匹配结果和修订，仅向调用者提供命中的语义说明，不传递原型或赋予操作权限。
 
 ### 5.8 当前页面与有界视觉历史
 
@@ -293,6 +293,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 - 验收：`backend/tests/desktop-perception-experience.test.ts#desktop hallucinations require explicit host capability and leave raw evidence intact`
 - 验收：`backend/tests/desktop-perception-experience.test.ts#desktop negative matches preserve ambiguous targets, annotated containers and current revisions`
 - 验收：`backend/tests/desktop-perception-experience.test.ts#desktop negative matchers receive empty authorized reads after revocation without publishing stale hits`
+- 验收：`backend/tests/desktop-perception-experience.test.ts#desktop suppresses at 256 verified records and preserves positives without suppression on overflow`
 - 验收：`backend/tests/desktop-perception-experience.test.ts#desktop experience joins verified revisions without exporting host evidence`
 - 验收：`backend/tests/desktop-experience-operator.test.ts#Operator desktop experience survives attempts and isolates owners and surfaces on SQLite`
 - 验收：`backend/tests/desktop-experience-operator.test.ts#Operator desktop experience survives attempts and isolates owners and surfaces on async SQLite`

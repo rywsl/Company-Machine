@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { SqliteStore } from "../src/db";
+import { desktopStore } from "../src/desktop-experience";
 import { DesktopPerceptionPool, type DesktopPerceptionHost } from "../src/desktop-perception";
 import { FakeClock } from "../src/legacy/foundation";
 import { createUnitRunOwner } from "../src/unit-run-owner";
@@ -126,6 +127,16 @@ function fixture() {
     state,
     clock,
     host,
+    async seedPositive(id: string) {
+      const records = desktopStore(store.db, { ...caller, surfaceId }, async () => {
+        if (!active()) throw Error("claim ended");
+      }, () => clock.now().toISOString());
+      await records.save(
+        { ...tool, id },
+        async () => ({ prototype: state.bytes, iconGroup: "f".repeat(64), surround: state.surround }),
+        async () => true,
+      );
+    },
     async revokeElsewhere(id = detail.id) {
       const other = new DesktopPerceptionPool(() => {
         throw Error("no image");
@@ -302,6 +313,44 @@ test("desktop negative matchers receive empty authorized reads after revocation 
     state.experience = undefined;
     await read(first);
     expect(state.matchCalls).toBe(3);
+  } finally {
+    close();
+  }
+});
+
+test("desktop suppresses at 256 verified records and preserves positives without suppression on overflow", async () => {
+  const { read, write, here, state, seedPositive, close } = fixture();
+  try {
+    state.supportsNegative = true;
+    const key = { ...here(await read()), details: true };
+    await write({ ...here(key), target: "r1", annotation: negative });
+    // The fake clock pins timestamps. ID ordering puts the negative in
+    // position 256 and a conflicting positive just outside the window.
+    for (let n = 0; n < 255; n++) await seedPositive("p" + n);
+    state.hits = [
+      { id: negative.id, revision: 1, target: "r1" },
+      { id: "p0", revision: 1, target: "g1_1" },
+      { id: "zz-conflict", revision: 1, target: "r1" },
+    ];
+    const full = await read(key);
+    expect(state.matchedIds).toHaveLength(256);
+    expect(state.matchedIds.at(-1)).toBe(negative.id);
+    expect(full.suppressed_count).toBe(1);
+    expect(full.objects).toEqual([]);
+    state.beforeReturn = () => seedPositive("zz-conflict");
+    const changed = await read(key);
+    expect(changed.suppressed_count).toBe(0);
+    expect(changed.objects).toHaveLength(1);
+    state.beforeReturn = async () => {};
+    const overflow = await read(key);
+    expect(overflow).toMatchObject({ suppressed_count: 0, annotation_count: 1, annotated_count: 1 });
+    expect(overflow.objects).toHaveLength(1);
+    expect(overflow.details[0].annotations[0].id).toBe("p0");
+    expect(state.matchedIds).toHaveLength(255);
+    expect(state.matchedIds).not.toContain(negative.id);
+    expect(state.matchedIds).not.toContain("zz-conflict");
+    await write({ annotation: { id: "zz-conflict", revision: 1, revoke: true } });
+    expect((await read(key)).suppressed_count).toBe(1);
   } finally {
     close();
   }

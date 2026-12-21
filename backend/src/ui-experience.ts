@@ -186,16 +186,21 @@ class ScopedExperienceStore<S extends Owner> {
       .query<Row>(
         `SELECT experience_id,revision,payload FROM ui_experience
       WHERE scope_digest=? AND status='verified' AND EXISTS (SELECT 1 ${this.ownerSql})
-      ORDER BY updated_at DESC,experience_id LIMIT 256`,
+      ORDER BY updated_at DESC,experience_id LIMIT ${this.desktop ? 257 : 256}`,
       )
       .all(this.partition, ...this.owner);
     await this.check();
-    return rows.map((row): UiExperienceCandidate => ({
-      ...(JSON.parse(row.payload) as Data),
-      id: row.experience_id,
-      revision: Number(row.revision),
-      status: "verified",
-    })).filter((entry) => entry.kind !== "hallucination" || (this.desktop && negativeEvidence(entry)));
+    // A positive counterexample beyond the window could invalidate any
+    // suppression. The extra row only detects overflow and never leaves MAO.
+    const completeDesktop = this.desktop && rows.length <= 256;
+    return rows.slice(0, 256)
+      .map((row): UiExperienceCandidate => ({
+        ...(JSON.parse(row.payload) as Data),
+        id: row.experience_id,
+        revision: Number(row.revision),
+        status: "verified",
+      }))
+      .filter((entry) => entry.kind !== "hallucination" || (completeDesktop && negativeEvidence(entry)));
   }
 
   protected async persist(
