@@ -99,7 +99,7 @@
 | `backend/tests/operator-experience-review.test.ts` | 厂长巡检开关与恢复、逐次取消、空闲跳过、业务变更唤醒与打印产物回执 |
 | `backend/tests/operator-machine-client.test.ts` | 已安装 SDK 的单次交付、回执和退避、分片校验、浏览器会话和批处理调用。通过真实文件邮箱核对原会话与暂停 Machine 的完整观察、历史复读、快照兼容及完成后拒绝 |
 | `backend/tests/desktop-mailbox.test.ts` | Operator 真实文件邮箱和模拟桌面源，覆盖授权范围、精确附件、脚本交接、任务失效与邮箱销毁 |
-| `backend/tests/desktop-perception.test.ts` | 模拟 RGB 源和原生会话，核对帧序、来源、回收、尺寸变化、降质拒绝、撤权、并发、像素及诊断隔离 |
+| `backend/tests/desktop-perception.test.ts` | 模拟 RGB 源和原生会话，核对帧序、来源、回收、尺寸变化、降质拒绝、撤权、并发、像素及诊断隔离，验证连续新观察的像素比较独立于控件数量和历史复读 |
 | `backend/tests/desktop-experience.test.ts` | 同步和异步 SQLite 关闭重开后的桌面经验、图标与上下文证据校验、宿主授权和复核、网页及应用分区隔离、并发修订、撤销和永久清理 |
 | `backend/tests/ui-experience.test.ts` | UI 经验的宿主审核、权限隔离、并发改标、撤销与同步及异步业务清理。通过真实授权表与模拟页面验证感知融合、标注回填、高分屏裁图、历史隔离、滚动和撤权。设置 `MAO_TEST_UI_CHROME` 后使用隔离 Chrome 实测同页截图、控件框与重开后的读取。再将 `MAO_TEST_UI_NATIVE_HOST` 设为独立仓库 `integration/mao-experience-native.ts` 的绝对路径，并将 `MAO_TEST_UI_LIBRARY` 指向受信任的 MCU 库，在独立测试进程用临时副本验证 Rust 图标移位匹配、上下文隔离、空白拒绝与冲突处理 |
 | `backend/tests/operator-program.test.ts` | 托管脚本接管、自动化声明、断点、限流、失联恢复、连续故障升级与领取权 |

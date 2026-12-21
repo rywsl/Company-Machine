@@ -18,9 +18,12 @@ export type DesktopPerceptionScope = Readonly<{
 }>;
 type Image = { width: number; height: number; rgb: Uint8Array };
 type Grant = Readonly<{ generation: string; pixels: boolean }>;
+type PixelStatus = "unchanged" | "changed" | "unknown";
 export type DesktopPerceptionSession = {
   observe(image: Image): number;
   inspect(frame: number, source: "vision", details: boolean): ReturnType<BrowserPerceptionSession["inspect"]>;
+  // Compare complete exact frames in place. Missing tiles must yield "unknown".
+  comparePixels?(previous: number, current: number): PixelStatus;
   read(frame: number, region: number[]): Uint8Array;
   close(): void;
 };
@@ -42,6 +45,7 @@ type Entry = {
   width: number;
   height: number;
   latest: number;
+  publishedExact?: number;
   sequence: number;
   issued: Set<number>;
   until: number;
@@ -83,6 +87,20 @@ function translate(error: unknown) {
   if (error instanceof Error && ["MCU_EXPIRED", "MCU_MEDIA_SKIPPED", "MCU_EXACT_UNAVAILABLE"].includes(error.message))
     return new DesktopError("EXPIRED");
   return new DesktopError("UNAVAILABLE");
+}
+
+function comparePublished(entry: Entry, current: number) {
+  const { session, publishedExact: previousFrame } = entry;
+  if (previousFrame === undefined || !entry.issued.has(previousFrame)) return;
+  let status: PixelStatus = "unknown";
+  try {
+    if (!session.comparePixels) return;
+    const value = session.comparePixels(previousFrame, current);
+    if (value === "unchanged" || value === "changed") status = value;
+  } catch {
+    // Eviction or comparison failure must not invalidate the current observation.
+  }
+  return { previousFrame, status };
 }
 
 // One pool is owned by one attempt. Replays never renew a source, inspect a
@@ -279,11 +297,18 @@ export class DesktopPerceptionPool {
       )
         throw new DesktopError("UNAVAILABLE");
       const result = presentPerception(entry.id, frame, q, view);
-      // Computing detail candidates may take longer than the grant lifetime.
+      const perception = q.region
+        ? await publishPerception(result, q.region, entry.session, guard, valid, this.attach)
+        : result;
+      // Detail inference can outlive the grant. Keep comparison synchronous
+      // after this check. Crop publication checks its own grant.
       if (!q.region) await guard();
-      const perception = await publishPerception(result, q.region, entry.session, guard, valid, this.attach);
       if (!valid()) throw new DesktopError("EXPIRED");
-      return { perception };
+      const freshExact = !perception.retained && perception.quality === "exact";
+      const pixelChange = freshExact ? comparePublished(entry, frame) : undefined;
+      if (!valid()) throw new DesktopError("EXPIRED");
+      if (!perception.retained) entry.publishedExact = freshExact ? frame : undefined;
+      return { perception: { ...perception, ...(pixelChange && { pixelChange }) } };
     } catch (error) {
       const failure = translate(error);
       const retired =

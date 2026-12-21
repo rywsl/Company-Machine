@@ -154,6 +154,7 @@ test("desktop replays pinned vision frames and exact pixel crops without recaptu
   exercise(async ({ read, state, images }) => {
     const first = await read();
     const second = await read({ source: "vision" });
+    expect(second).not.toHaveProperty("pixelChange");
     expect(second).toMatchObject({
       viewId: first.viewId,
       frame: 2,
@@ -187,6 +188,110 @@ test("desktop replays pinned vision frames and exact pixel crops without recaptu
     expect(state).toMatchObject({ captures: 2, observations: 2, reads: 4, opens: 1 });
   }));
 
+test("desktop compares fresh exact pixels independently of changing object counts and replay", () =>
+  exercise(async ({ read, host, state, images }) => {
+    const open = host.open;
+    const pairs: number[][] = [];
+    host.open = () => {
+      const session = open();
+      return {
+        ...session,
+        inspect(...args) {
+          const view = session.inspect(...args);
+          const objects = Array.from({ length: view.frame === 1 ? 39 : 44 }, (_, i) => ({
+            ...view.objects[0],
+            ref: "r" + (i + 1),
+          }));
+          return { ...view, objects, pixelChange: { status: privateValue } };
+        },
+        comparePixels(previous, current) {
+          pairs.push([previous, current]);
+          return current === 2 ? "unchanged" : "changed";
+        },
+      };
+    };
+    state.pixels = false;
+    state.image = { rgb: new Uint8Array(18) };
+    const first = await read();
+    expect(first.objects).toHaveLength(39);
+    expect(first).not.toHaveProperty("pixelChange");
+    const second = await read();
+    expect(second.objects).toHaveLength(44);
+    expect(second.pixelChange).toEqual({ previousFrame: 1, status: "unchanged" });
+    expect(await read(replay(first))).not.toHaveProperty("pixelChange");
+    expect(await read(replay(second, { details: true }))).not.toHaveProperty("pixelChange");
+    state.image = {};
+    expect((await read()).pixelChange).toEqual({ previousFrame: 2, status: "changed" });
+    expect(await read(undefined, "other")).not.toHaveProperty("pixelChange");
+    state.width = 4;
+    expect(await read()).not.toHaveProperty("pixelChange");
+    state.generation = "grant-2";
+    expect(await read()).not.toHaveProperty("pixelChange");
+    expect(pairs).toEqual([
+      [1, 2],
+      [2, 3],
+    ]);
+    expect(state.reads).toBe(0);
+    expect(images).toHaveLength(0);
+  }));
+
+test("desktop limits pixel status to trusted values and keeps only published exact baselines", () =>
+  exercise(async ({ read, host, state }) => {
+    const open = host.open;
+    const pairs: number[][] = [];
+    host.open = () => ({
+      ...open(),
+      comparePixels(previous, current) {
+        pairs.push([previous, current]);
+        if (current === 3) throw Error("MCU_MEDIA_SKIPPED");
+        if (current === 4) return { status: "changed", privateValue } as unknown as "changed";
+        return "unknown";
+      },
+    });
+    await read();
+    state.quality = "reduced";
+    await rejects(read({ details: true }), "EXPIRED");
+    state.quality = "exact";
+    for (const previousFrame of [1, 3, 4])
+      expect((await read()).pixelChange).toEqual({ previousFrame, status: "unknown" });
+    state.quality = "coarse";
+    expect(await read()).not.toHaveProperty("pixelChange");
+    state.quality = "exact";
+    expect(await read()).not.toHaveProperty("pixelChange");
+    expect(pairs).toEqual([
+      [1, 3],
+      [3, 4],
+      [4, 5],
+    ]);
+  }));
+
+test("desktop compares pixels after the final grant check and rejects revocation during comparison", async () => {
+  for (const invalidateDuringCompare of [false, true])
+    await exercise(async ({ read, host, state, listeners }) => {
+      const open = host.open;
+      let comparisons = 0;
+      host.open = () => {
+        const session = open();
+        return {
+          ...session,
+          inspect(...args) {
+            if (args[0] === 2 && !invalidateDuringCompare) state.granted = false;
+            return session.inspect(...args);
+          },
+          comparePixels() {
+            comparisons++;
+            for (const invalidate of listeners) invalidate();
+            return "changed";
+          },
+        };
+      };
+      await read();
+      await rejects(read(), invalidateDuringCompare ? "EXPIRED" : "DENIED");
+      expect(comparisons).toBe(invalidateDuringCompare ? 1 : 0);
+      expect(state.closes).toBe(1);
+    });
+});
+
 test("desktop rejects invalid requests before authorization and redacts host diagnostics", () =>
   exercise(async ({ call, read, state }) => {
     for (const args of [
@@ -208,6 +313,7 @@ test("desktop rejects invalid requests before authorization and redacts host dia
       { frame: 1, viewId: "a".repeat(36), region: [0, 0, 1.5, 1] },
       { generation: "other" },
       { library: "other" },
+      { pixelChange: { previousFrame: 1, status: "unchanged" } },
     ])
       await rejects(read(perception), "INVALID");
     expect(state).toMatchObject({ grants: 0, captures: 0, opens: 0 });

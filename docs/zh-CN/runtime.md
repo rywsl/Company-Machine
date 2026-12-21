@@ -162,6 +162,8 @@ Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查�
 
 脚本从 `machine.mjs` 导入 `desktopSurface`。用 `const desk = desktopSurface(surfaceId)` 绑定目标，先调用 `await desk.observe()`，从返回的 `perception` 取得 `viewId` 和 `frame`。用 `await desk.observe({viewId, frame, details: true})` 复读细节，不重新截图。加上 `region` 读取裁图需独立像素授权，坐标和附件路径与网页感知一致。
 
+宿主支持整帧像素比较时，连续两次成功的新观察均为精确帧，且视图和尺寸相同，第二次结果可带 `perception.pixelChange`。`previousFrame` 指向上次成功的新观察。`status` 为 `unchanged` 时，即使模型识别出的控件数量变了，两次画面的 RGB 仍完全相同。`changed` 只表示画面有变化，判断操作是否成功还需核对预期结果。历史复读不参与比较。字段缺失或状态为 `unknown` 时，无法据此判断画面是否变化。
+
 历史仅在同一尝试、桌面标识、连接和授权代次内可用。脚本接手后先重新观察。遇到 `DESKTOP_PERCEPTION_EXPIRED` 时获取新帧，`DESKTOP_PERCEPTION_DENIED` 时停止读取，`DESKTOP_PERCEPTION_BUSY` 时等待上次读取结束。遇到 `DESKTOP_PERCEPTION_INVALID` 时检查参数，`DESKTOP_PERCEPTION_UNAVAILABLE` 时核对宿主服务状态。
 
 桌面宿主可通过 `DesktopExperienceStore` 跨会话保存图标用途和有视觉依据的情境说明。按画面教入时使用 `saveObserved` 在写入前复核画面版本。授权区域覆盖图标周围时，宿主还可保存外围描述符 `surround`。再次读取这类记录时须同时匹配外围布局，只有图标相同时不带出说明。由宿主分配稳定的应用标识 `surfaceId`，在应用切换时重新核验授权。只有图标原型和上下文摘要齐备且经过复核的记录才会出现在匹配候选中。不同应用及网页的记录分别保存。该接口只提供存储，桌面采集、匹配和输入仍需宿主单独接入。详见[桌面经验分区](../../spec/system/browser-machines.md#57-桌面宿主的经验分区)。

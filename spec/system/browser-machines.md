@@ -222,6 +222,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 3. 宿主返回非空代次 `generation` 与独立的 `pixels` 许可。重新连接、授权重发或来源改绑必须轮换代次。可用 `onRevoke` 立即通知销毁。每次请求都复查授权，采集前后、推理后和裁图交付前也要复核。宿主提供同代次递增的 `sequence` 和 RGB 画面，每边最多 8192 像素，面积最多 16,777,216 像素。模型只接收三个字段 `rgb`、`width`、`height`。尺寸切换会新建视图。序号重复或回退不推进模型。
 4. 每个尝试邮箱另有最多 4 个桌面工作区，单一范围串行读取，空闲 60 秒到期。每个工作区最多索引 128 个版本，原生历史可更早淘汰。指定原 `viewId` 与 `frame` 的读取不截图、不续期。只读详情和 PNG 要求精确证据，裁片还要求像素授权。编码后从原区域再取像素，与编码前的独立副本核对，避免原生缓冲复用或单独淘汰视频图块造成误发。
 5. 撤权、关闭邮箱或交接脚本时旧视图不能继续读取。新脚本沿用原任务的宿主授权检查，必须重新观察。PNG 附件位于原尝试的 `responses/visual` 目录，随邮箱清理，交接时不复制到新邮箱。宿主负责停止自己管理的连接。业务经验的持久化边界见 5.7。
+6. 可信桌面会话可提供同步的 `comparePixels(previous, current)`。仅当同一工作区、同一授权代次和尺寸下连续两次成功的新观察均为 `exact`，MAO 才在最后一次授权复查后调用它，并在当前结果中附带 `perception.pixelChange`。其中 `previousFrame` 由 MAO 指向上次成功的新观察，`status` 仅接受 `unchanged`、`changed` 或 `unknown`。宿主必须核验两帧完整的精确 RGB，任一图块已淘汰时返回 `unknown`。异常或其他返回值也按 `unknown` 处理。比较中撤权或过期时拒绝交付。首次观察、成功交付降质帧后的首次观察和未实现该能力的宿主均省略此字段。复读不触发比较、不返回此字段，也不更新比较基准。比较不传出像素，不改变裁片权限，不能据此判定动作成功。
 
 ## 6. 错误
 
@@ -244,6 +245,9 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 ## 7. 验收测试
 
 - 验收：`backend/tests/desktop-perception.test.ts#desktop replays pinned vision frames and exact pixel crops without recapture`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop compares fresh exact pixels independently of changing object counts and replay`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop limits pixel status to trusted values and keeps only published exact baselines`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop compares pixels after the final grant check and rejects revocation during comparison`
 - 验收：`backend/tests/desktop-perception.test.ts#desktop rejects invalid requests before authorization and redacts host diagnostics`
 - 验收：`backend/tests/desktop-perception.test.ts#desktop rejects malformed captures and browser rows from the visual host`
 - 验收：`backend/tests/desktop-perception.test.ts#desktop scopes frames to the attempt, surface, host and grant generation`
