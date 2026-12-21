@@ -1,3 +1,13 @@
+import { isDeepStrictEqual } from "node:util";
+import {
+  desktopStore,
+  desktopTargets,
+  matchDesktopExperience,
+  saveDesktopExperience,
+  type DesktopExperienceDb,
+  type DesktopExperienceSession,
+} from "./desktop-experience";
+import { parseUiAnnotation, type UiAnnotation } from "./ui-experience";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import {
@@ -17,9 +27,9 @@ export type DesktopPerceptionScope = Readonly<{
   surfaceId: string;
 }>;
 type Image = { width: number; height: number; rgb: Uint8Array };
-type Grant = Readonly<{ generation: string; pixels: boolean }>;
+type Grant = Readonly<{ generation: string; pixels: boolean; experience?: "read" | "write" }>;
 type PixelStatus = "unchanged" | "changed" | "unknown";
-export type DesktopPerceptionSession = {
+export type DesktopPerceptionSession = DesktopExperienceSession & {
   observe(image: Image): number;
   inspect(frame: number, source: "vision", details: boolean): ReturnType<BrowserPerceptionSession["inspect"]>;
   // Compare complete exact frames in place. Missing tiles must yield "unknown".
@@ -32,6 +42,11 @@ export type DesktopPerceptionSession = {
 // reconnect, regrant or reassignment. A guest never supplies an address or lease.
 export type DesktopPerceptionHost = {
   authorize(scope: DesktopPerceptionScope): Promise<Grant | undefined>;
+  approveExperience?(
+    scope: DesktopPerceptionScope,
+    generation: string,
+    annotation: Readonly<Omit<UiAnnotation, "status">>,
+  ): Promise<boolean>;
   capture(scope: DesktopPerceptionScope, generation: string): Promise<Image & { sequence: number }>;
   onRevoke?(scope: DesktopPerceptionScope, generation: string, invalidate: () => void): () => void;
   open(): DesktopPerceptionSession;
@@ -48,6 +63,7 @@ type Entry = {
   publishedExact?: number;
   sequence: number;
   issued: Set<number>;
+  targets: Map<string, string>;
   until: number;
   timer?: ReturnType<typeof setTimeout>;
   unsubscribe?: () => void;
@@ -168,6 +184,7 @@ export class DesktopPerceptionPool {
       sequence: 0,
       latest: 0,
       issued: new Set(),
+      targets: new Map(),
       session: host.open(),
       until: 0,
     };
@@ -185,11 +202,120 @@ export class DesktopPerceptionPool {
       throw error;
     }
   }
+  private async authorize(
+    host: DesktopPerceptionHost,
+    scope: DesktopPerceptionScope,
+    active: () => boolean | Promise<boolean>,
+    valid: () => boolean,
+  ) {
+    if (!(await active())) throw new DesktopError("DENIED");
+    let grant: Grant | undefined;
+    try {
+      grant = await host.authorize(scope);
+    } catch {
+      throw new DesktopError("DENIED");
+    }
+    if (
+      !grant ||
+      typeof grant.generation !== "string" ||
+      !grant.generation.trim() ||
+      grant.generation.length > 256 ||
+      typeof grant.pixels !== "boolean" ||
+      (grant.experience !== undefined && grant.experience !== "read" && grant.experience !== "write") ||
+      !(await active())
+    )
+      throw new DesktopError("DENIED");
+    if (!valid()) throw new DesktopError("EXPIRED");
+    return { generation: grant.generation, pixels: grant.pixels, experience: grant.experience };
+  }
+
+  async annotate(
+    host: DesktopPerceptionHost,
+    caller: Omit<DesktopPerceptionScope, "surfaceId">,
+    args: Record<string, unknown>,
+    active: () => boolean | Promise<boolean>,
+    db: DesktopExperienceDb,
+  ) {
+    const { surfaceId } = parse({ surfaceId: args.surfaceId });
+    const note = parseUiAnnotation(args.annotation);
+    const revoke = "revoke" in note;
+    const { viewId, frame, target } = args;
+    if (
+      !Object.keys(args).every(
+        (k) => k === "surfaceId" || k === "annotation" || (!revoke && ["viewId", "frame", "target"].includes(k)),
+      ) ||
+      (!revoke &&
+        (typeof target !== "string" ||
+          !/^[rg][0-9_]{1,60}$/.test(target) ||
+          typeof frame !== "number" ||
+          !Number.isSafeInteger(frame) ||
+          frame <= 0 ||
+          typeof viewId !== "string"))
+    )
+      throw new DesktopError("INVALID");
+    const scope = Object.freeze({ ...caller, surfaceId });
+    const key = JSON.stringify(scope);
+    if (this.closed) throw new DesktopError("EXPIRED");
+    if (this.busy.has(key) || this.busy.size >= this.limit) throw new DesktopError("BUSY");
+    this.busy.add(key);
+    const entry = this.entries.get(key);
+    const valid = () =>
+      !this.closed && (revoke || (!!entry && this.entries.get(key) === entry && this.clock.monotonic() < entry.until));
+    try {
+      const check = async () => {
+        const grant = await this.authorize(host, scope, active, valid);
+        if (grant.experience !== "write") throw new DesktopError("DENIED");
+        return grant.generation;
+      };
+      const generation = await check();
+      const guard = async () => {
+        if ((await check()) !== generation) throw new DesktopError("EXPIRED");
+      };
+      const store = desktopStore(db, scope, guard, () => this.clock.now().toISOString());
+      if (revoke) return await saveDesktopExperience(store, note);
+      if (
+        !entry ||
+        entry.host !== host ||
+        entry.generation !== generation ||
+        entry.id !== viewId ||
+        entry.latest !== frame ||
+        typeof target !== "string" ||
+        !entry.targets.has(target)
+      )
+        throw new DesktopError("EXPIRED");
+      const details = target.startsWith("g");
+      const current = () => {
+        if (!valid()) return false;
+        const raw = entry.session.inspect(frame, "vision", details);
+        if (raw.quality !== "exact") return false;
+        const view = presentPerception(entry.id, frame, { source: "vision", details }, raw);
+        return desktopTargets(view).get(target) === entry.targets.get(target) && valid();
+      };
+      if (!current()) throw new DesktopError("EXPIRED");
+      return await saveDesktopExperience(store, note, {
+        host,
+        session: entry.session,
+        request: { scope, generation, frame },
+        target,
+        valid: current,
+      });
+    } catch (error) {
+      if (
+        error instanceof FactoryError &&
+        ["UI_EXPERIENCE_INVALID", "UI_EXPERIENCE_NO_EVIDENCE", "UI_EXPERIENCE_CONFLICT"].includes(error.code)
+      )
+        throw new FactoryError(error.code, "请重新核对当前控件和标注版本");
+      throw translate(error);
+    } finally {
+      this.busy.delete(key);
+    }
+  }
   async observe(
     host: DesktopPerceptionHost,
     caller: Omit<DesktopPerceptionScope, "surfaceId">,
     args: Record<string, unknown>,
     active: () => boolean | Promise<boolean>,
+    db?: DesktopExperienceDb,
   ) {
     let parsed: ReturnType<typeof parse>;
     try {
@@ -206,33 +332,14 @@ export class DesktopPerceptionPool {
     let entry = this.entries.get(key);
     const valid = () =>
       !this.closed && (!entry || (this.entries.get(key) === entry && this.clock.monotonic() < entry.until));
-    const authorize = async () => {
-      if (!(await active())) throw new DesktopError("DENIED");
-      let grant: Grant | undefined;
-      try {
-        grant = await host.authorize(scope);
-      } catch {
-        throw new DesktopError("DENIED");
-      }
-      if (
-        !grant ||
-        typeof grant.generation !== "string" ||
-        !grant.generation.trim() ||
-        grant.generation.length > 256 ||
-        typeof grant.pixels !== "boolean" ||
-        !(await active())
-      )
-        throw new DesktopError("DENIED");
-      if (!valid()) throw new DesktopError("EXPIRED");
-      return { generation: grant.generation, pixels: grant.pixels };
-    };
+    const authorize = () => this.authorize(host, scope, active, valid);
     let keep = false;
     try {
       if (entry && (entry.host !== host || !valid())) {
         this.drop(key, entry);
         entry = undefined;
       }
-      const { generation, pixels } = await authorize();
+      const { generation, pixels, experience } = await authorize();
       if (entry && entry.generation !== generation) {
         this.drop(key, entry);
         entry = undefined;
@@ -241,6 +348,7 @@ export class DesktopPerceptionPool {
         const current = await authorize();
         if (current.generation !== generation) throw new DesktopError("EXPIRED");
         if (q.region && !current.pixels) throw new DesktopError("DENIED");
+        if (experience && !current.experience) throw new DesktopError("DENIED");
       };
       if (q.region && !pixels) {
         keep = true;
@@ -275,6 +383,7 @@ export class DesktopPerceptionPool {
         entry ??= this.create(key, scope, host, generation, width, height);
         frame = entry.session.observe({ width, height, rgb });
         if (!Number.isSafeInteger(frame) || frame <= entry.latest) throw new DesktopError("UNAVAILABLE");
+        entry.targets.clear();
         entry.latest = frame;
         entry.sequence = sequence;
         entry.issued.add(frame);
@@ -297,6 +406,17 @@ export class DesktopPerceptionPool {
       )
         throw new DesktopError("UNAVAILABLE");
       const result = presentPerception(entry.id, frame, q, view);
+      const latest = !q.region && frame === entry.latest && view.quality === "exact";
+      const original = latest && db && experience ? structuredClone(result) : undefined;
+      const notes =
+        original && db && entry.session.matchExperience
+          ? await matchDesktopExperience(
+              desktopStore(db, scope, guard, () => this.clock.now().toISOString()),
+              entry.session,
+              { scope, generation, frame },
+              result,
+            )
+          : undefined;
       const perception = q.region
         ? await publishPerception(result, q.region, entry.session, guard, valid, this.attach)
         : result;
@@ -304,11 +424,25 @@ export class DesktopPerceptionPool {
       // after this check. Crop publication checks its own grant.
       if (!q.region) await guard();
       if (!valid()) throw new DesktopError("EXPIRED");
+      if (original) {
+        const current = entry.session.inspect(frame, "vision", q.details);
+        if (
+          !isDeepStrictEqual(presentPerception(entry.id, frame, q, current), original) ||
+          !valid() ||
+          current.quality !== "exact"
+        )
+          throw new DesktopError("EXPIRED");
+        if (experience === "write" && entry.session.experienceEvidence) {
+          const targets = desktopTargets(result);
+          for (const ref of entry.targets.keys()) if (q.details || !ref.startsWith("g")) entry.targets.delete(ref);
+          for (const [ref, geometry] of targets) entry.targets.set(ref, geometry);
+        }
+      }
       const freshExact = !perception.retained && perception.quality === "exact";
       const pixelChange = freshExact ? comparePublished(entry, frame) : undefined;
       if (!valid()) throw new DesktopError("EXPIRED");
       if (!perception.retained) entry.publishedExact = freshExact ? frame : undefined;
-      return { perception: { ...perception, ...(pixelChange && { pixelChange }) } };
+      return { perception: { ...perception, ...notes, ...(pixelChange && { pixelChange }) } };
     } catch (error) {
       const failure = translate(error);
       const retired =

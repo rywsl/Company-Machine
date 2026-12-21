@@ -73,7 +73,7 @@ const own = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const fields = ["id", "revision", "kind", "semanticKey", "label", "context", "meaning", "verify"];
 
-function parse(value: unknown): RecordInput | { id: string; revision: number; revoke: true } {
+export function parseUiAnnotation(value: unknown): RecordInput | { id: string; revision: number; revoke: true } {
   if (
     !own(value) ||
     !text(value.id) ||
@@ -125,23 +125,37 @@ const ownerSql = `FROM business_units AS unit
   JOIN projects AS project ON project.id=unit.project_id AND project.business_system_id=unit.business_system_id
   JOIN business_systems AS system_row ON system_row.id=unit.business_system_id
   WHERE unit.business_system_id=? AND unit.project_id=? AND unit.id=? AND unit.kind='operator'
-    AND unit.status='ready' AND system_row.status='active'`;
+    AND system_row.status='active'`;
+type Execution = { runId: string; unitRunId: string };
+// Bind the SQL check to the same running attempt as the mailbox. Its transient
+// identifiers deliberately do not enter the durable experience partition.
+const runningOwner = ` AND unit.status='running' AND EXISTS (
+  SELECT 1 FROM unit_runs AS attempt JOIN business_runs AS execution ON execution.id=attempt.run_id
+  WHERE attempt.unit_id=unit.id AND execution.business_system_id=unit.business_system_id
+    AND execution.id=? AND attempt.id=? AND execution.status='running' AND attempt.status='running')`;
 
 // One conditional DML statement works with the sync SQLite fence and async provider transactions.
 class ScopedExperienceStore<S extends Owner> {
   private readonly partition: string;
   private readonly owner: string[];
+  private readonly ownerSql: string;
   constructor(
     private readonly db: Db,
     private readonly scope: S,
     private readonly check: () => Promise<void>,
     private readonly now: () => string,
     namespace: (scope: Readonly<S>) => string[],
+    execution?: Execution,
   ) {
     this.scope = Object.freeze({ ...scope });
     this.owner = [this.scope.businessSystemId, this.scope.projectId, this.scope.unitId];
     if (this.owner.some((v) => !v)) throw reject();
     this.partition = digest([...this.owner, ...namespace(this.scope)]);
+    this.ownerSql = ownerSql + (execution ? runningOwner : " AND unit.status='ready'");
+    if (execution) {
+      if (!execution.runId || !execution.unitRunId) throw reject();
+      this.owner.push(execution.runId, execution.unitRunId);
+    }
   }
 
   async candidates(): Promise<UiExperienceCandidate[]> {
@@ -149,7 +163,7 @@ class ScopedExperienceStore<S extends Owner> {
     const rows = await this.db
       .query<Row>(
         `SELECT experience_id,revision,payload FROM ui_experience
-      WHERE scope_digest=? AND status='verified' AND EXISTS (SELECT 1 ${ownerSql})
+      WHERE scope_digest=? AND status='verified' AND EXISTS (SELECT 1 ${this.ownerSql})
       ORDER BY updated_at DESC,experience_id LIMIT 256`,
       )
       .all(this.partition, ...this.owner);
@@ -168,7 +182,7 @@ class ScopedExperienceStore<S extends Owner> {
     approve?: Approve<S>,
     stillCurrent?: () => boolean,
   ) {
-    const item = parse(value);
+    const item = parseUiAnnotation(value);
     await this.check();
     const { id, revision } = item;
     let status: "verified" | "candidate" | "revoked" = "revoked";
@@ -210,7 +224,7 @@ class ScopedExperienceStore<S extends Owner> {
             .query(
               `INSERT ${mysql ? "IGNORE" : ""} INTO ui_experience
         (scope_digest,experience_id,business_system_id,project_id,unit_id,revision,status,payload,updated_at)
-        SELECT ?,?,unit.business_system_id,unit.project_id,unit.id,1,?,?,? ${ownerSql}
+        SELECT ?,?,unit.business_system_id,unit.project_id,unit.id,1,?,?,? ${this.ownerSql}
         ${mysql ? "" : "ON CONFLICT(scope_digest,experience_id) DO NOTHING"}`,
             )
             .run(this.partition, id, status, payload, this.now(), ...this.owner)
@@ -219,7 +233,7 @@ class ScopedExperienceStore<S extends Owner> {
               `UPDATE ui_experience SET revision=revision+1,status=?,payload=?,updated_at=?
           WHERE scope_digest=? AND experience_id=? AND revision=? AND status<>'revoked'
             AND (status='candidate' OR ? IN ('verified','revoked'))
-            AND EXISTS(SELECT 1 ${ownerSql})`,
+            AND EXISTS(SELECT 1 ${this.ownerSql})`,
             )
             .run(status, payload, this.now(), this.partition, id, revision, status, ...this.owner);
     if (result.changes !== 1) throw reject("UI_EXPERIENCE_CONFLICT");
@@ -242,7 +256,7 @@ export class UiExperienceStore extends ScopedExperienceStore<UiExperienceScope> 
 }
 
 export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperienceScope> {
-  constructor(db: Db, scope: DesktopExperienceScope, check: () => Promise<void>, now: () => string) {
+  constructor(db: Db, scope: DesktopExperienceScope, check: () => Promise<void>, now: () => string, execution?: Execution) {
     super(db, scope, check, now, (binding) => {
       const { surfaceId } = binding;
       if (
@@ -253,7 +267,7 @@ export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperie
       )
         throw reject();
       return ["desktop", surfaceId];
-    });
+    }, execution);
   }
 
   save(value: unknown, evidence: () => Promise<DesktopEvidence>, approve?: Approve<DesktopExperienceScope>) {
@@ -298,7 +312,7 @@ type Input = {
 export async function observeUiExperience({ store, scope, binding, read, capture, matcher, hooks, args, write }: Input) {
   if (write) {
     if ("prototype" in args || "status" in args) throw reject();
-    parse(args.annotation);
+    parseUiAnnotation(args.annotation);
   }
   const observed = await read();
   const { page, document } = observed;

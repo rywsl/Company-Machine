@@ -105,7 +105,7 @@ const unavailable = () => new FactoryError("BROWSER_PERCEPTION_UNAVAILABLE", "å½
 function check(value: unknown): asserts value {
   if (!value) throw unavailable();
 }
-function validBox(box: unknown, w: number, h: number): box is number[] {
+export function validBox(box: unknown, w: number, h: number): box is number[] {
   return (
     Array.isArray(box) &&
     box.length === 4 &&
