@@ -206,15 +206,28 @@ export function createBrowseReview({ scope, limit, checkpoint } = {}) {
 
 // Only the host resolves this opaque ID and checks the attempt's current grant.
 export function desktopSurface(surfaceId) {
-  const invalid = () => Object.assign(new TypeError("Invalid desktop observation"), { code: "DESKTOP_PERCEPTION_INVALID" });
+  const invalid = () => Object.assign(new TypeError("Invalid desktop request"), { code: "DESKTOP_PERCEPTION_INVALID" });
+  const record = value => value && typeof value === "object" && !Array.isArray(value);
   if (typeof surfaceId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(surfaceId)) throw invalid();
   return Object.freeze({
     async observe(perception) {
       if (perception === undefined) return request("desktop.observe", { surfaceId });
-      if (!perception || typeof perception !== "object" || Array.isArray(perception)
+      if (!record(perception)
         || Object.keys(perception).some(key => !["source", "viewId", "frame", "details", "region"].includes(key))
         || (perception.source !== undefined && perception.source !== "vision")) throw invalid();
       return request("desktop.observe", { surfaceId, perception });
+    },
+    async annotate(annotation, basis) {
+      if (!record(annotation)) throw invalid();
+      if (annotation.revoke === true) {
+        if (basis !== undefined || Object.keys(annotation).some(key => !["id", "revision", "revoke"].includes(key))) throw invalid();
+        return request("desktop.annotate", { surfaceId, annotation });
+      }
+      if (!record(basis) || Object.keys(basis).some(key => !["viewId", "frame", "target"].includes(key))) throw invalid();
+      const { viewId, frame, target } = basis;
+      if (typeof viewId !== "string" || !viewId || !Number.isSafeInteger(frame) || frame <= 0
+        || typeof target !== "string" || !target) throw invalid();
+      return request("desktop.annotate", { surfaceId, viewId, frame, target, annotation });
     },
   });
 }

@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CtlServer, type CtlRequest } from "../src/legacy/factoryctl";
+import { CtlServer, request, type CtlRequest } from "../src/legacy/factoryctl";
 import { FactoryError } from "../src/legacy/errors";
 import { digestBytes } from "../src/legacy/foundation";
-import { writePlatformContract } from "../src/platform-contract";
+import { openOperatorMailbox, platformPromptFiles, writePlatformContract } from "../src/platform-contract";
+import { locales } from "../../shared/locales";
 
 // Execute the exact portable module shipped to scripts, over a real file mailbox.
 async function guest(source: string, handle: (request: CtlRequest) => unknown) {
@@ -339,7 +340,7 @@ test("desktop SDK binds read-only observations and retained crops to one host su
     }
     assert.doesNotThrow(() => desktopSurface("1" + "x".repeat(95)));
     const surface = desktopSurface("Desk_1.lab-A");
-    assert.deepEqual(Object.keys(surface), ["observe"]);
+    assert.deepEqual(Object.keys(surface), ["observe", "annotate"]);
     assert.ok(Object.isFrozen(surface));
     for (const query of [null, [], { surfaceId: "other" }, { address: "localhost" },
       { action: { type: "click" } }, { source: "browser" }, { source: "fused" }]) {
@@ -376,4 +377,97 @@ test("desktop SDK binds read-only observations and retained crops to one host su
     { surfaceId, perception: previous },
   ]);
   expect(output.result).toEqual({ frame: 17 });
+});
+
+test("desktop SDK binds annotation edits to displayed references and revokes by revision", { timeout: 15_000 }, async () => {
+  const seen: CtlRequest[] = [];
+  const surfaceId = "cad";
+  const frame = 12, viewId = "11111111-1111-4111-8111-111111111111";
+  const note = { id: "properties", revision: 0, kind: "tool", semanticKey: "panel.properties",
+    label: "Properties", context: "Toolbar", meaning: "Show properties", verify: "Check panel title" };
+  const output = await guest(`
+    import { strict as assert } from "node:assert";
+    import { desktopSurface } from "./machine.mjs";
+    const desk = desktopSurface("cad");
+    const note = ${JSON.stringify(note)};
+    const { perception } = await desk.observe({ details: true });
+    const { viewId, frame, objects, details } = perception;
+    assert.deepEqual(objects[0].annotations, [{ ...note, revision: 1, status: "verified" }]);
+    const basis = { viewId, frame, target: objects[0].ref };
+    const invalid = { code: "DESKTOP_PERCEPTION_INVALID" };
+    for (const bad of [null, undefined, [], {}, { ...basis, target: "" }, { ...basis, target: [1,2,3,4] },
+      { ...basis, frame: 0 }, { ...basis, viewId: null }, { ...basis, surfaceId: "other" },
+      { ...basis, address: "localhost" }, { ...basis, action: "click" }, { ...basis, experience: "write" }]) {
+      await assert.rejects(desk.annotate(note, bad), invalid);
+    }
+    const receipt = await desk.annotate({ ...note, revision: objects[0].annotations[0].revision }, basis);
+    assert.deepEqual(receipt, { id: note.id, revision: 2, status: "verified" });
+    const detail = { ...basis, target: details[0].ref };
+    assert.deepEqual(await desk.annotate({ ...note, id: "detail" }, detail),
+      { id: "detail", revision: 1, status: "candidate" });
+    await assert.rejects(desk.annotate(note, basis), { code: "DESKTOP_PERCEPTION_EXPIRED" });
+    const revoke = { id: receipt.id, revision: receipt.revision, revoke: true };
+    await assert.rejects(desk.annotate(revoke, basis), invalid);
+    await assert.rejects(desk.annotate({ ...revoke, target: "r5" }), invalid);
+    await assert.rejects(desk.annotate(revoke), { code: "DESKTOP_PERCEPTION_DENIED" });
+    script.finish({ status: "completed", result: await desk.annotate(revoke) });
+  `, request => {
+    seen.push(request);
+    if (seen.length === 1) return { perception: { viewId, frame, quality: "exact",
+      objects: [{ ref: "r5", annotations: [{ ...note, revision: 1, status: "verified" }] }], details: [{ ref: "g12_1" }] } };
+    if (seen.length === 2) return { id: note.id, revision: 2, status: "verified" };
+    if (seen.length === 3) return { id: "detail", revision: 1, status: "candidate" };
+    if (seen.length === 4) return new FactoryError("DESKTOP_PERCEPTION_EXPIRED", "Expired");
+    if (seen.length === 5) return new FactoryError("DESKTOP_PERCEPTION_DENIED", "Denied");
+    return { id: note.id, revision: 3, status: "revoked" };
+  });
+  const revoke = { surfaceId, annotation: { id: note.id, revision: 2, revoke: true } };
+  expect(seen.map(({ op }) => op)).toEqual(["desktop.observe", ...Array(5).fill("desktop.annotate")]);
+  expect(seen.map(({ args }) => args)).toEqual([
+    { surfaceId, perception: { details: true } },
+    { surfaceId, viewId, frame, target: "r5", annotation: { ...note, revision: 1 } },
+    { surfaceId, viewId, frame, target: "g12_1", annotation: { ...note, id: "detail" } },
+    { surfaceId, viewId, frame, target: "r5", annotation: note },
+    revoke, revoke,
+  ]);
+  expect(output.result).toEqual({ id: note.id, revision: 3, status: "revoked" });
+});
+
+test("desktop contracts describe separate experience grants for Operators and scripts in every locale", () => {
+  for (const role of ["operator", "script"] as const) {
+    for (const locale of locales) {
+      const text = platformPromptFiles(role, locale)["contract/machines.md"];
+      for (const token of ["desktop.observe", "desktop.annotate", "experience=read", "experience=write",
+        "annotate(annotation,{viewId,frame,target})", "revoke:true"]) expect(text).toContain(token);
+    }
+  }
+});
+
+test("desktop mailbox routes annotation checks through each attempt without enabling input", async () => {
+  const attempts: unknown[] = [];
+  const args = { surfaceId: "studio", annotation: { id: "panel", revision: 2, revoke: true } };
+  const mailbox = openOperatorMailbox(undefined, async (op, params, _id, vision) => {
+    expect(op).toBe("desktop.annotate");
+    expect(params).toEqual(args);
+    expect(vision).toBeDefined();
+    attempts.push(vision);
+    throw new FactoryError("DESKTOP_PERCEPTION_DENIED", "Read access only");
+  });
+  try {
+    const verify = async (ctl: string) => {
+      expect(await request("desktop.annotate", args, { ctl })).toMatchObject({
+        ok: false, error: { code: "DESKTOP_PERCEPTION_DENIED" },
+      });
+      expect(await request("desktop.click", { surfaceId: "studio" }, { ctl })).toMatchObject({
+        ok: false, error: { code: "OPERATOR_MAILBOX_INVALID" },
+      });
+    };
+    await verify(mailbox.root);
+    await verify(await mailbox.handoff());
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).not.toBe(attempts[1]);
+  } finally {
+    await mailbox.stop();
+    mailbox.remove();
+  }
 });

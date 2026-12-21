@@ -34,6 +34,8 @@
 - 实现：`backend/src/ui-experience.ts#UiExperienceStore`
 - 实现：`backend/src/ui-experience.ts#DesktopExperienceStore`
 - 实现：`backend/src/ui-experience.ts#DesktopExperienceScope`
+- 实现：`backend/src/ui-experience.ts#UiAnnotation`
+- 实现：`backend/src/ui-experience.ts#parseUiAnnotation`
 - 实现：`backend/src/ui-experience.ts#uiExperienceSchema`
 - 实现：`backend/src/ui-experience.ts#observeUiExperience`
 - 实现：`backend/src/ui-experience.ts#matchVerifiedStructure`
@@ -49,11 +51,19 @@
 - 实现：`backend/src/browser-perception.ts#perceptionQuery`
 - 实现：`backend/src/browser-perception.ts#BrowserPerceptionPool`
 - 实现：`backend/src/browser-perception.ts#presentPerception`
+- 实现：`backend/src/browser-perception.ts#validBox`
 - 实现：`backend/src/browser-perception.ts#publishPerception`
 - 实现：`backend/src/desktop-perception.ts#DesktopPerceptionScope`
 - 实现：`backend/src/desktop-perception.ts#DesktopPerceptionHost`
 - 实现：`backend/src/desktop-perception.ts#DesktopPerceptionSession`
 - 实现：`backend/src/desktop-perception.ts#DesktopPerceptionPool`
+- 实现：`backend/src/desktop-perception.ts#observe`
+- 实现：`backend/src/desktop-perception.ts#annotate`
+- 实现：`backend/src/desktop-experience.ts#DesktopExperienceSession`
+- 实现：`backend/src/desktop-experience.ts#desktopStore`
+- 实现：`backend/src/desktop-experience.ts#desktopTargets`
+- 实现：`backend/src/desktop-experience.ts#matchDesktopExperience`
+- 实现：`backend/src/desktop-experience.ts#saveDesktopExperience`
 - 实现：`backend/src/authored-machine.ts#AuthoredMachineRuntime`
 - 实现：`backend/src/operator-machine-client.mjs#desktopSurface`
 - 实现：`backend/src/server.ts#createApp`
@@ -202,7 +212,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 
 宿主可以直接构造 `DesktopExperienceStore(db, scope, check, now)`。这项接口只负责存取经验，不开放桌面会话、输入或服务路由。宿主从已有授权确定 `businessSystemId`、`projectId`、`unitId` 和 `surfaceId`。最后一项是跨会话稳定的应用或工作区标识，长度为 1 至 128 个 ASCII 字符，以字母或数字开头，后续还允许点、下划线和连字符。宿主应在切换应用时重新绑定，不能由 Agent 指定分区或用网络地址代替应用标识。
 
-1. 同步和异步仓储共用 `ui_experience`。桌面分区的摘要输入为 `[businessSystemId, projectId, unitId, "desktop", surfaceId]`，网页继续使用原来的四项输入，末项为 `origin`。两者均要求系统处于活动状态、项目归属匹配且调用工位为就绪的 Operator。宿主注入的 `check()` 在授权无效时必须抛错。读写前后均检查权限，写入前在取证和复核后再次检查。永久清理业务系统时同时清除两种分区。
+1. 同步和异步仓储共用 `ui_experience`。桌面分区的摘要输入为 `[businessSystemId, projectId, unitId, "desktop", surfaceId]`，网页继续使用原来的四项输入，末项为 `origin`。两者均要求系统处于活动状态、项目归属匹配且调用工位是 Operator。直接调用桌面仓储时省略第五个参数，与网页仓储一样要求工位为 `ready`。Operator 的桌面邮箱路径传入第五个参数 `{runId, unitRunId}`，要求工位、所属业务运行和该工位在该运行中的指定 UnitRun 均为 `running`，并用 `active()` 核验当前领取权。运行标识只用于授权校验，不改变经验分区。宿主注入的 `check()` 在授权无效时必须抛错。读写前后均检查权限，写入前在取证和复核后再次检查。永久清理业务系统时同时清除两种分区。
 2. `save(value, evidence, approve?)` 使用 5.5 的标注、条件修订和撤销格式。宿主从当前授权区域提取证据，`evidence()` 必须同时提供 160 字节的 `Uint8Array` 原型 `prototype` 和由 64 个小写十六进制字符组成的上下文摘要 `iconGroup`。经授权的桌面宿主可同时提供 144 字节的 `Uint8Array` 外围描述符 `surround`，用于区分周边布局不同的同形图案。只允许宿主取证，网页和 Agent 参数不能提供。描述符随修订一并替换并在撤销时清空。使用这项依据的记录须复核当前外围，视野不足或缺少比较能力时不传播。桌面不接受网页结构锚点 `anchor`。工具和情境都需要视觉证据，纯文字情境不适用。撤销时跳过取证并清空载荷，保留修订号。
 3. 绑定观测版本的宿主使用 `saveObserved(value, evidence, approve, stillCurrent)`。完成异步审批和最后一次授权检查后，在提交条件写入之前同步复查原始帧、代次、租约和证据。回调必须明确返回布尔值 true。版本已切换、缺少证据或返回 Promise 时不提交。这个检查只覆盖提交 SQL 前的版本，宿主仍需串行管理采集和写入。
 4. 新建默认保存为候选，只有宿主的 `approve(scope, entry)` 明确返回 `true` 才可成为已验证记录。候选不能覆盖已验证记录，撤销后不能复活。`candidates()` 仅向宿主返回该分区最近更新的 256 条已验证记录。宿主负责核对当前上下文、图标匹配结果和修订，仅向调用者提供命中的语义说明，不传递原型或赋予操作权限。
@@ -218,11 +228,19 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 ### 5.9 已授权桌面的视觉结构与历史
 
 1. 同步和异步应用可注入 `desktopPerception`。宿主持有真实采集连接，在 `authorize(scope)` 核对业务系统、项目、工位、运行、UnitRun 和 `surfaceId`。只有当前尝试和宿主授权同时有效时，Operator 或接手脚本才能读取。默认关闭。传输、连接地址、凭据和模型加载都留在可信宿主。
-2. `desktop.observe` 仅接受宿主分配的 `surfaceId` 和可选 `perception`。脚本用 `desktopSurface(surfaceId).observe(perception?)`。标识以 ASCII 字母或数字开头，后续只允许字母、数字、下划线、点或连字符，共 1 至 96 个字符。查询沿用 4.2 的帧、视图、细节和区域约束，仅允许视觉来源 `vision`，缺省即选该来源。返回 `{ perception }`，不提供网页元素、选择器或点击权限。视觉结构和详情均标记 `can_act:false`。该入口未授权执行输入或写入经验。
+2. `desktop.observe` 仅接受宿主分配的 `surfaceId` 和可选 `perception`。脚本用 `desktopSurface(surfaceId).observe(perception?)`。标识以 ASCII 字母或数字开头，后续只允许字母、数字、下划线、点或连字符，共 1 至 96 个字符。查询沿用 4.2 的帧、视图、细节和区域约束，仅允许视觉来源 `vision`，缺省即选该来源。返回 `{ perception }`，不提供网页元素、选择器或点击权限。视觉结构和详情均标记 `can_act:false`。观察不执行输入或写入经验，经验授权与标注请求见 5.10。
 3. 宿主返回非空代次 `generation` 与独立的 `pixels` 许可。重新连接、授权重发或来源改绑必须轮换代次。可用 `onRevoke` 立即通知销毁。每次请求都复查授权，采集前后、推理后和裁图交付前也要复核。宿主提供同代次递增的 `sequence` 和 RGB 画面，每边最多 8192 像素，面积最多 16,777,216 像素。模型只接收三个字段 `rgb`、`width`、`height`。尺寸切换会新建视图。序号重复或回退不推进模型。
 4. 每个尝试邮箱另有最多 4 个桌面工作区，单一范围串行读取，空闲 60 秒到期。每个工作区最多索引 128 个版本，原生历史可更早淘汰。指定原 `viewId` 与 `frame` 的读取不截图、不续期。只读详情和 PNG 要求精确证据，裁片还要求像素授权。编码后从原区域再取像素，与编码前的独立副本核对，避免原生缓冲复用或单独淘汰视频图块造成误发。
 5. 撤权、关闭邮箱或交接脚本时旧视图不能继续读取。新脚本沿用原任务的宿主授权检查，必须重新观察。PNG 附件位于原尝试的 `responses/visual` 目录，随邮箱清理，交接时不复制到新邮箱。宿主负责停止自己管理的连接。业务经验的持久化边界见 5.7。
 6. 可信桌面会话可提供同步的 `comparePixels(previous, current)`。仅当同一工作区、同一授权代次和尺寸下连续两次成功的新观察均为 `exact`，MAO 才在最后一次授权复查后调用它，并在当前结果中附带 `perception.pixelChange`。其中 `previousFrame` 由 MAO 指向上次成功的新观察，`status` 仅接受 `unchanged`、`changed` 或 `unknown`。宿主必须核验两帧完整的精确 RGB，任一图块已淘汰时返回 `unknown`。异常或其他返回值也按 `unknown` 处理。比较中撤权或过期时拒绝交付。首次观察、成功交付降质帧后的首次观察和未实现该能力的宿主均省略此字段。复读不触发比较、不返回此字段，也不更新比较基准。比较不传出像素，不改变裁片权限，不能据此判定动作成功。
+
+### 5.10 桌面标注与经验回填
+
+1. 在 5.9 的桌面授权中，宿主可另授予 `experience: "read"` 或 `"write"`。缺省不读写经验。两者都允许从 5.7 的当前分区匹配已核准经验，只有 `"write"` 可以新建、纠正和撤销。该授权独立于像素导出，不提供输入权限。调用方不能通过请求参数授予权限或指定分区。
+2. `desktop.observe` 仅在最新帧的质量为 `exact` 且未请求 `region` 时附加经验。宿主会话可实现 `matchExperience`，用当前画面核对本分区的候选。匹配结果超过 512 项时不采用，匹配期间被修改或撤销的修订不得回填。同一目标有冲突的工具解释时只保留情境。仅返回匹配的已验证语义及其修订，不传递原型、上下文摘要或外围描述符。经验仅作参考，不能代替操作授权或业务回执。
+3. 主对象和显式展开的细节可含 `annotations`。自动匹配到的未展开细节只返回 `{box, can_act:false, annotations}`，放在 `matched_details` 或 `objects[].details`，不发放引用。启用匹配时，`annotation_count` 为附带的标注总数，`annotated_count` 为带标注的目标数。两项均按此次响应计算。
+4. `desktop.annotate` 新建或更正时接受 `{surfaceId, viewId, frame, target, annotation}`。脚本使用 `desktopSurface(surfaceId).annotate(annotation, {viewId, frame, target})`。宿主会话需提供 `experienceEvidence`。在有写入权限时观察最新精确帧，`target` 原样使用已展示、有边界框且唯一的主对象或显式细节 `ref`，不能用坐标、旧帧或尚未展开的细节替代。需要细节时在该帧调用 `observe({viewId, frame, details:true})` 后再选引用。读取旧帧不能把它变成当前帧。写入前须复查当前控件位置、所属关系和视觉证据。
+5. `annotation` 沿用 5.5 的八个字段，无 `status`。`id` 和 `semanticKey` 须匹配 `^[a-z0-9][a-z0-9_.-]{0,95}$`，说明字段限 256 个字符，禁止提交凭据或私密内容。初始修订号为零，更正时提交当前修订。宿主可在 `approveExperience(scope, generation, annotation)` 中审核，只有明确批准的记录才能作为 `verified` 回填。未经批准的 `candidate` 不能覆盖已验证记录。撤销请求只传 `{surfaceId, annotation:{id, revision, revoke:true}}`，脚本省略第二参数，不取画面证据。写入回执为 `{id, revision, status}`，撤销回执的状态为 `revoked`。
 
 ## 6. 错误
 
@@ -259,6 +277,13 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 - 验收：`backend/tests/desktop-perception.test.ts#desktop bounds sessions and frame history without renewing either on replay`
 - 验收：`backend/tests/desktop-mailbox.test.ts#desktop mailbox hands a script a fresh workspace and never forwards a client supplied endpoint`
 - 验收：`backend/tests/operator-machine-client.test.ts#desktop SDK binds read-only observations and retained crops to one host surface`
+- 验收：`backend/tests/operator-machine-client.test.ts#desktop SDK binds annotation edits to displayed references and revokes by revision`
+- 验收：`backend/tests/operator-machine-client.test.ts#desktop contracts describe separate experience grants for Operators and scripts in every locale`
+- 验收：`backend/tests/operator-machine-client.test.ts#desktop mailbox routes annotation checks through each attempt without enabling input`
+- 验收：`backend/tests/desktop-perception-experience.test.ts#desktop annotations require current published targets and explicit write access`
+- 验收：`backend/tests/desktop-perception-experience.test.ts#desktop experience joins verified revisions without exporting host evidence`
+- 验收：`backend/tests/desktop-experience-operator.test.ts#Operator desktop experience survives attempts and isolates owners and surfaces on SQLite`
+- 验收：`backend/tests/desktop-experience-operator.test.ts#Operator desktop experience survives attempts and isolates owners and surfaces on async SQLite`
 
 - 验收：`backend/tests/ui-experience.test.ts#perception and full screenshot requests cannot be mixed on either browser route`
 - 验收：`backend/tests/browser-perception.test.ts#perception rejects same-origin reloads during inference and crop reads`

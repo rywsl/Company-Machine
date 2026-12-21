@@ -158,7 +158,7 @@ Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查�
 
 为陌生图标补充说明时，在原授权会话或暂停的 Machine 上调用 `observe` 并传 `forAnnotation: true`。使用返回的 `annotationVersion` 和从零开始的控件下标 `index` 调用同范围的 `annotate`。脚本可用 `browserPage(target).annotationBasis()` 和 `annotate(annotation, { annotationVersion, index })`。首次写入用 `revision: 0`，更正时沿用回执里的 ID 与修订号。只填写可复用的说明，切勿写入页面正文或私密资料。候选须经宿主审核，撤销时传 `{id, revision, revoke: true}`。详见[控件标注字段和授权范围](../../spec/system/browser-machines.md)。
 
-同步和异步宿主可通过 `desktopPerception` 开启只读桌面观察。获准的 Operator 和脚本可向邮箱发送 `desktop.observe`，参数为宿主分配的 `surfaceId` 和可选的 `perception`。只使用本次授权给出的标识。接口不接受连接地址、目标覆盖或输入动作。桌面只支持默认来源 `vision`，返回 `{perception}`。
+同步和异步宿主可通过 `desktopPerception` 开启桌面观察。获准的 Operator 和脚本可向邮箱发送 `desktop.observe`，参数为宿主分配的 `surfaceId` 和可选的 `perception`。只使用本次授权给出的标识。接口不接受连接地址、目标覆盖或输入动作。桌面只支持默认来源 `vision`，返回 `{perception}`。
 
 脚本从 `machine.mjs` 导入 `desktopSurface`。用 `const desk = desktopSurface(surfaceId)` 绑定目标，先调用 `await desk.observe()`，从返回的 `perception` 取得 `viewId` 和 `frame`。用 `await desk.observe({viewId, frame, details: true})` 复读细节，不重新截图。加上 `region` 读取裁图需独立像素授权，坐标和附件路径与网页感知一致。
 
@@ -166,7 +166,11 @@ Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查�
 
 历史仅在同一尝试、桌面标识、连接和授权代次内可用。脚本接手后先重新观察。遇到 `DESKTOP_PERCEPTION_EXPIRED` 时获取新帧，`DESKTOP_PERCEPTION_DENIED` 时停止读取，`DESKTOP_PERCEPTION_BUSY` 时等待上次读取结束。遇到 `DESKTOP_PERCEPTION_INVALID` 时检查参数，`DESKTOP_PERCEPTION_UNAVAILABLE` 时核对宿主服务状态。
 
-桌面宿主可通过 `DesktopExperienceStore` 跨会话保存图标用途和有视觉依据的情境说明。按画面教入时使用 `saveObserved` 在写入前复核画面版本。授权区域覆盖图标周围时，宿主还可保存外围描述符 `surround`。再次读取这类记录时须同时匹配外围布局，只有图标相同时不带出说明。由宿主分配稳定的应用标识 `surfaceId`，在应用切换时重新核验授权。只有图标原型和上下文摘要齐备且经过复核的记录才会出现在匹配候选中。不同应用及网页的记录分别保存。该接口只提供存储，桌面采集、匹配和输入仍需宿主单独接入。详见[桌面经验分区](../../spec/system/browser-machines.md#57-桌面宿主的经验分区)。
+桌面经验默认关闭。宿主授予 `experience: "read"` 或 `"write"` 后，在最新的 `exact` 帧上观察且不指定 `region`，可从匹配对象或显式细节的 `annotations` 读取已核准的经验。`matched_details` 和 `objects[].details` 中没有 `ref` 的匹配项只供参考。要给其中的图标补充说明，先用 `details: true` 展开并核对对应的 `ref`。标注是参考数据，不能据此执行输入、导出像素或确认业务结果。
+
+只有 `experience: "write"` 允许提交、纠正或撤销。新建或更正前，请在取得写入权限后重新观察。用 `await desk.annotate(annotation, {viewId, frame, target})`，其中 `target` 是最新精确帧中已展示的 `objects[i].ref` 或 `details[i].ref`。直接调用邮箱时发送 `desktop.annotate` 和 `{surfaceId, viewId, frame, target, annotation}`。标注字段与[网页标注](../../spec/system/browser-machines.md#55-读取时附带控件经验)一致，只写可复用的用途、条件和核验方法。新建用 `revision: 0`，更正用当前修订号并重新核对画面。回执为 `{id, revision, status}`。宿主通过 `approveExperience` 明确批准后，记录才可作为 `verified` 回填。保留为 `candidate` 的记录不能覆盖已核准的经验。撤销用 `await desk.annotate({id, revision, revoke: true})`，无需帧号或目标。撤销后的 ID 不能复用。
+
+宿主通过 `DesktopExperienceStore` 按业务系统、项目、工位和稳定的 `surfaceId` 跨会话保存经验。切换应用时须重新核验授权。用 `saveObserved` 在写入前复核画面版本。授权覆盖图标周围时，宿主还可保存外围描述符 `surround`，读取时须同时匹配外围布局。只有图标原型和上下文摘要齐备且经过复核的记录才会出现在匹配候选中。不同应用及网页的记录分别保存。详见[桌面经验分区](../../spec/system/browser-machines.md#57-桌面宿主的经验分区)。
 
 调研公开 HTTPS 页面时，Operator 可以省略 `accountId` 调用 `browser.research.open`，将返回的 `id` 用作 `sessionId`。通过 `browser.research.step` 执行顶层页面脚本时，从 `value` 读取当次结果，默认上限 512 KiB。请让脚本同时返回页面网址、稳定条目标识和可核对的链接。只有页面明确显示回复关系时才记录父项，避免按显示顺序猜测。页面跳转或重新加载时，先重新观察，核对上次操作是否生效。指定账号、指定页面框架或使用 CDP 时只返回快照。完成后调用 `browser.research.close`。
 
