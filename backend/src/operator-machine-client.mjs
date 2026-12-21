@@ -204,6 +204,21 @@ export function createBrowseReview({ scope, limit, checkpoint } = {}) {
   });
 }
 
+// Only the host resolves this opaque ID and checks the attempt's current grant.
+export function desktopSurface(surfaceId) {
+  const invalid = () => Object.assign(new TypeError("Invalid desktop observation"), { code: "DESKTOP_PERCEPTION_INVALID" });
+  if (typeof surfaceId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(surfaceId)) throw invalid();
+  return Object.freeze({
+    async observe(perception) {
+      if (perception === undefined) return request("desktop.observe", { surfaceId });
+      if (!perception || typeof perception !== "object" || Array.isArray(perception)
+        || Object.keys(perception).some(key => !["source", "viewId", "frame", "details", "region"].includes(key))
+        || (perception.source !== undefined && perception.source !== "vision")) throw invalid();
+      return request("desktop.observe", { surfaceId, perception });
+    },
+  });
+}
+
 // A page stays bound to one authorized session or one paused Machine call. The
 // host verifies the binding on every operation, including each step of a batch.
 export function browserPage(target) {

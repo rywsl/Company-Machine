@@ -326,3 +326,54 @@ test("browser SDK preserves page snapshots and rereads perception within the ori
   ]);
   expect(output.result).toEqual({ checked: true });
 });
+
+test("desktop SDK binds read-only observations and retained crops to one host surface", { timeout: 15_000 }, async () => {
+  const seen: CtlRequest[] = [];
+  const viewId = "11111111-1111-4111-8111-111111111111";
+  const output = await guest(`
+    import { strict as assert } from "node:assert";
+    import { desktopSurface } from "./machine.mjs";
+    const invalid = { code: "DESKTOP_PERCEPTION_INVALID" };
+    for (const id of [null, 7, {}, "", ".hidden", "-test", "a/b", "vnc://example.org", "host:5900", "x".repeat(97)]) {
+      assert.throws(() => desktopSurface(id), invalid);
+    }
+    assert.doesNotThrow(() => desktopSurface("1" + "x".repeat(95)));
+    const surface = desktopSurface("Desk_1.lab-A");
+    assert.deepEqual(Object.keys(surface), ["observe"]);
+    assert.ok(Object.isFrozen(surface));
+    for (const query of [null, [], { surfaceId: "other" }, { address: "localhost" },
+      { action: { type: "click" } }, { source: "browser" }, { source: "fused" }]) {
+      await assert.rejects(surface.observe(query), invalid);
+    }
+    const first = await surface.observe();
+    assert.equal(first.perception.source, "vision");
+    assert.equal(first.page, undefined);
+    const { frame, viewId } = first.perception;
+    const { perception } = await surface.observe({ source: "vision", frame, viewId, details: true });
+    assert.deepEqual(perception.details, [{ ref: "g1_1", can_act: false }]);
+    const crop = { frame, viewId, region: [4, 8, 20, 24] };
+    assert.equal((await surface.observe(crop)).perception.attachment.path, "responses/visual/piece.png");
+    await assert.rejects(surface.observe(crop), { code: "DESKTOP_PERCEPTION_DENIED" });
+    await assert.rejects(surface.observe({ frame, viewId }), { code: "DESKTOP_PERCEPTION_EXPIRED" });
+    script.finish({ status: "completed", result: { frame } });
+  `, request => {
+    seen.push(request);
+    const perception = { frame: 17, viewId, source: "vision", retained: seen.length > 1 };
+    if (seen.length === 1) return { perception };
+    if (seen.length === 2) return { perception: { ...perception, details: [{ ref: "g1_1", can_act: false }] } };
+    if (seen.length === 3) return { perception: { ...perception, attachment: { path: "responses/visual/piece.png" } } };
+    return new FactoryError(seen.length === 4 ? "DESKTOP_PERCEPTION_DENIED" : "DESKTOP_PERCEPTION_EXPIRED", "Unavailable");
+  });
+  const surfaceId = "Desk_1.lab-A";
+  const previous = { frame: 17, viewId };
+  const crop = { ...previous, region: [4, 8, 20, 24] };
+  expect(seen.map(({ op }) => op)).toEqual(Array(5).fill("desktop.observe"));
+  expect(seen.map(({ args }) => args)).toEqual([
+    { surfaceId },
+    { surfaceId, perception: { ...previous, source: "vision", details: true } },
+    { surfaceId, perception: crop },
+    { surfaceId, perception: crop },
+    { surfaceId, perception: previous },
+  ]);
+  expect(output.result).toEqual({ frame: 17 });
+});

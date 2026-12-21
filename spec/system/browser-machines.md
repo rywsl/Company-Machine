@@ -48,6 +48,14 @@
 - 实现：`backend/src/browser-perception.ts#BrowserPerceptionSession`
 - 实现：`backend/src/browser-perception.ts#perceptionQuery`
 - 实现：`backend/src/browser-perception.ts#BrowserPerceptionPool`
+- 实现：`backend/src/browser-perception.ts#presentPerception`
+- 实现：`backend/src/browser-perception.ts#publishPerception`
+- 实现：`backend/src/desktop-perception.ts#DesktopPerceptionScope`
+- 实现：`backend/src/desktop-perception.ts#DesktopPerceptionHost`
+- 实现：`backend/src/desktop-perception.ts#DesktopPerceptionSession`
+- 实现：`backend/src/desktop-perception.ts#DesktopPerceptionPool`
+- 实现：`backend/src/authored-machine.ts#AuthoredMachineRuntime`
+- 实现：`backend/src/operator-machine-client.mjs#desktopSurface`
 - 实现：`backend/src/server.ts#createApp`
 - 实现：`backend/src/async-server.ts#createAsyncApp`
 - 实现：`backend/src/browser-card-actions.ts#BrowserCardActions`
@@ -207,7 +215,17 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 4. 每个池默认最多 4 个工作区，空闲 60 秒释放。满额时优先回收没有在途请求且最久未采集的工作区。每个工作区至多索引最近 128 个已发出的帧号。原生存储可提前回收或降质，复读不再截图，也不延长保留期。质量包括 `exact`、`reduced`、`coarse` 和 `media_skipped`。细节与裁图仅允许精确帧，裁图编码后还要复核原帧及请求范围内的图块仍精确、像素一致。已发布的附件按尝试邮箱的生命周期管理。
 5. 复读时不运行当前控件经验匹配，不把当前标注附到旧帧。`perception` 与 `screenshot: true` 不能合用。历史帧不能与 `forAnnotation: true` 合用，写入标注仍须按 5.5 节获取当前依据。只读观察不派发动作，不改变 Machine 检查点或替代业务回执。
 
+### 5.9 已授权桌面的视觉结构与历史
+
+1. 同步和异步应用可注入 `desktopPerception`。宿主持有真实采集连接，在 `authorize(scope)` 核对业务系统、项目、工位、运行、UnitRun 和 `surfaceId`。只有当前尝试和宿主授权同时有效时，Operator 或接手脚本才能读取。默认关闭。传输、连接地址、凭据和模型加载都留在可信宿主。
+2. `desktop.observe` 仅接受宿主分配的 `surfaceId` 和可选 `perception`。脚本用 `desktopSurface(surfaceId).observe(perception?)`。标识以 ASCII 字母或数字开头，后续只允许字母、数字、下划线、点或连字符，共 1 至 96 个字符。查询沿用 4.2 的帧、视图、细节和区域约束，仅允许视觉来源 `vision`，缺省即选该来源。返回 `{ perception }`，不提供网页元素、选择器或点击权限。视觉结构和详情均标记 `can_act:false`。该入口未授权执行输入或写入经验。
+3. 宿主返回非空代次 `generation` 与独立的 `pixels` 许可。重新连接、授权重发或来源改绑必须轮换代次。可用 `onRevoke` 立即通知销毁。每次请求都复查授权，采集前后、推理后和裁图交付前也要复核。宿主提供同代次递增的 `sequence` 和 RGB 画面，每边最多 8192 像素，面积最多 16,777,216 像素。模型只接收三个字段 `rgb`、`width`、`height`。尺寸切换会新建视图。序号重复或回退不推进模型。
+4. 每个尝试邮箱另有最多 4 个桌面工作区，单一范围串行读取，空闲 60 秒到期。每个工作区最多索引 128 个版本，原生历史可更早淘汰。指定原 `viewId` 与 `frame` 的读取不截图、不续期。只读详情和 PNG 要求精确证据，裁片还要求像素授权。编码后从原区域再取像素，与编码前的独立副本核对，避免原生缓冲复用或单独淘汰视频图块造成误发。
+5. 撤权、关闭邮箱或交接脚本时旧视图不能继续读取。新脚本沿用原任务的宿主授权检查，必须重新观察。PNG 附件位于原尝试的 `responses/visual` 目录，随邮箱清理，交接时不复制到新邮箱。宿主负责停止自己管理的连接。业务经验的持久化边界见 5.7。
+
 ## 6. 错误
+
+`DESKTOP_PERCEPTION_INVALID` 表示桌面请求或区域不合法，`DESKTOP_PERCEPTION_DENIED` 表示未安装服务或缺少授权。收到 `DESKTOP_PERCEPTION_EXPIRED` 时重新观察，不得以新帧顶替旧证据。`DESKTOP_PERCEPTION_BUSY` 表示同一桌面正在读取或池已满。`DESKTOP_PERCEPTION_UNAVAILABLE` 表示采集、格式或原生处理故障，调用方看不到内部诊断。工位已停止时沿用 `AUTHORED_MACHINE_CALL_ENDED`。
 
 `BROWSER_MACHINE_CALL_CONFLICT` 表示复用调用标识时输入或定义不符。`BROWSER_MACHINE_BUSY` 表示并发调用或检查点变化。`BROWSER_MACHINE_RECEIPT_REQUIRED` 表示前一动作仍需核验。授权失效报 `BROWSER_MACHINE_ACCESS_ENDED`。普通页面动作遇到验证可返回 `BROWSER_HUMAN_VERIFICATION_REQUIRED`。
 
@@ -224,6 +242,19 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 浏览器会话已撤销、Machine 授权已结束或检查点已变化时，原有会话和 Machine 错误继续生效。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/desktop-perception.test.ts#desktop replays pinned vision frames and exact pixel crops without recapture`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop rejects invalid requests before authorization and redacts host diagnostics`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop rejects malformed captures and browser rows from the visual host`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop scopes frames to the attempt, surface, host and grant generation`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop retires resized sessions and rejects unsequenced captures and duplicate frames`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop rechecks access around capture, native inference and pixel publication`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop rejects degraded or changed pixels without exposing an attachment`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop rejects a crop overwritten in a reused native read buffer`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop serializes one surface and cancels pending work on revocation or close`
+- 验收：`backend/tests/desktop-perception.test.ts#desktop bounds sessions and frame history without renewing either on replay`
+- 验收：`backend/tests/desktop-mailbox.test.ts#desktop mailbox hands a script a fresh workspace and never forwards a client supplied endpoint`
+- 验收：`backend/tests/operator-machine-client.test.ts#desktop SDK binds read-only observations and retained crops to one host surface`
 
 - 验收：`backend/tests/ui-experience.test.ts#perception and full screenshot requests cannot be mixed on either browser route`
 - 验收：`backend/tests/browser-perception.test.ts#perception rejects same-origin reloads during inference and crop reads`
