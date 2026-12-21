@@ -101,6 +101,16 @@ async function exercise(mode: "sync" | "async") {
         await expect(desktop.save(note, async () => invalid, approve)).rejects.toThrow();
       const surround = new Uint8Array(144).fill(37);
       const withContext = async () => ({ ...icon, surround });
+      const negative = { ...note, kind: "hallucination" };
+      for (const invalid of [
+        icon,
+        { ...icon, surround: new Uint8Array(143) },
+        { ...icon, surround, iconGroup: "x".repeat(64) },
+        { ...icon, surround, prototype: new Uint8Array(159) },
+      ])
+        await expect(desktop.save(negative, async () => invalid, approve)).rejects.toThrow();
+      await expect(desktop.save(negative, withContext)).rejects.toHaveProperty("code", "UI_EXPERIENCE_INVALID");
+      await expect(browser.save(negative, evidence, approve)).rejects.toHaveProperty("code", "UI_EXPERIENCE_INVALID");
       await expect(browser.save(note, withContext, approve)).rejects.toThrow();
       await expect(desktop.save({ ...note, surround }, evidence)).rejects.toThrow();
       await expect(desktop.save(note, async () => ({ ...icon, surround: Array(144) }) as any, approve)).rejects.toThrow();
@@ -199,6 +209,17 @@ async function exercise(mode: "sync" | "async") {
         "UI_EXPERIENCE_CONFLICT",
       );
       expect(await browser.candidates()).toMatchObject([{ label: "网页属性", revision: 1 }]);
+      const negative = { ...note, id: "background", kind: "hallucination" };
+      const sample = async () => ({ ...icon, surround: new Uint8Array(144).fill(29) });
+      expect(await desktop.save(negative, sample, async () => false)).toMatchObject({ status: "candidate" });
+      expect(await desktop.candidates()).toEqual([]);
+      await desktop.save({ ...negative, revision: 1 }, sample, approve);
+      expect(await desktop.candidates()).toMatchObject([{ ...negative, revision: 2, surround: Array(144).fill(29) }]);
+      expect(await browser.candidates()).toHaveLength(1);
+      // Corrupt legacy evidence must never be used to suppress an object.
+      const broken = JSON.stringify({ ...negative, prototype: Array(160).fill(1), iconGroup: icon.iconGroup });
+      await store.db.query("UPDATE ui_experience SET payload=? WHERE experience_id=?").run(broken, negative.id);
+      expect(await desktop.candidates()).toEqual([]);
       await desktop.save({ ...note, id: "second" }, evidence, approve);
       if (store instanceof SqliteStore)
         store.db.transaction(() => purgeBusinessRows(store.db, owner.businessSystemId)).immediate();

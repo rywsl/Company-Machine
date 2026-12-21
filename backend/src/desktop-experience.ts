@@ -149,7 +149,7 @@ export async function matchDesktopExperience(
   request: Frame,
   view: View,
 ) {
-  const candidates = await store.candidates();
+  const candidates = (await store.candidates()).filter((item) => item.kind !== "hallucination");
   const empty = { annotation_count: 0, annotated_count: 0 };
   if (!candidates.length || !session.matchExperience) return empty;
   const hits = await session.matchExperience({

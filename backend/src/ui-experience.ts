@@ -20,7 +20,7 @@ export type DesktopExperienceScope = Owner & { surfaceId: string };
 export type UiAnnotation = {
   id: string;
   revision: number;
-  kind: "tool" | "situation";
+  kind: "tool" | "situation" | "hallucination";
   semanticKey: string;
   label: string;
   context: string;
@@ -73,7 +73,10 @@ const own = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const fields = ["id", "revision", "kind", "semanticKey", "label", "context", "meaning", "verify"];
 
-export function parseUiAnnotation(value: unknown): RecordInput | { id: string; revision: number; revoke: true } {
+export function parseUiAnnotation(
+  value: unknown,
+  surface: "browser" | "desktop" = "browser",
+): RecordInput | { id: string; revision: number; revoke: true } {
   if (
     !own(value) ||
     !text(value.id) ||
@@ -89,7 +92,7 @@ export function parseUiAnnotation(value: unknown): RecordInput | { id: string; r
   const { kind, semanticKey, label, context, meaning, verify } = value;
   if (
     Object.keys(value).some((k) => !fields.includes(k)) ||
-    (kind !== "tool" && kind !== "situation") ||
+    (kind !== "tool" && kind !== "situation" && !(surface === "desktop" && kind === "hallucination")) ||
     !text(semanticKey) ||
     !keyPattern.test(semanticKey) ||
     !text(label) ||
@@ -127,6 +130,17 @@ const ownerSql = `FROM business_units AS unit
   WHERE unit.business_system_id=? AND unit.project_id=? AND unit.id=? AND unit.kind='operator'
     AND system_row.status='active'`;
 type Execution = { runId: string; unitRunId: string };
+function negativeEvidence(data: Data) {
+  const bytes = (values: number[] | undefined, size: number) =>
+    Array.isArray(values) && values.length === size && values.every((n) => Number.isInteger(n) && n >= 0 && n <= 255);
+  return (
+    !("anchor" in data) &&
+    typeof data.iconGroup === "string" &&
+    /^[0-9a-f]{64}$/.test(data.iconGroup) &&
+    bytes(data.prototype, 160) &&
+    bytes(data.surround, 144)
+  );
+}
 // Bind the SQL check to the same running attempt as the mailbox. Its transient
 // identifiers deliberately do not enter the durable experience partition.
 const runningOwner = `unit.status='running' AND EXISTS (
@@ -139,6 +153,9 @@ class ScopedExperienceStore<S extends Owner> {
   private readonly partition: string;
   private readonly owner: string[];
   private readonly ownerSql: string;
+  private get desktop() {
+    return "surfaceId" in this.scope && !("origin" in this.scope);
+  }
   constructor(
     private readonly db: Db,
     private readonly scope: S,
@@ -173,12 +190,12 @@ class ScopedExperienceStore<S extends Owner> {
       )
       .all(this.partition, ...this.owner);
     await this.check();
-    return rows.map((row) => ({
+    return rows.map((row): UiExperienceCandidate => ({
       ...(JSON.parse(row.payload) as Data),
       id: row.experience_id,
       revision: Number(row.revision),
       status: "verified",
-    }));
+    })).filter((entry) => entry.kind !== "hallucination" || (this.desktop && negativeEvidence(entry)));
   }
 
   protected async persist(
@@ -187,18 +204,19 @@ class ScopedExperienceStore<S extends Owner> {
     approve?: Approve<S>,
     stillCurrent?: () => boolean,
   ) {
-    const item = parseUiAnnotation(value);
+    const item = parseUiAnnotation(value, this.desktop ? "desktop" : "browser");
     await this.check();
     const { id, revision } = item;
     let status: "verified" | "candidate" | "revoked" = "revoked";
     let payload = "{}";
     if (!("revoke" in item)) {
+      if (item.kind === "hallucination" && typeof approve !== "function") throw reject();
       const seen = await evidence();
+      if (item.kind === "hallucination" && !seen.surround) throw reject("UI_EXPERIENCE_NO_EVIDENCE");
       if (seen.prototype !== undefined && (!(seen.prototype instanceof Uint8Array) || seen.prototype.length !== 160))
         throw reject();
       if (seen.surround !== undefined &&
-        (!("surfaceId" in this.scope) || "origin" in this.scope ||
-          !(seen.surround instanceof Uint8Array) || seen.surround.length !== 144)) throw reject();
+        (!this.desktop || !(seen.surround instanceof Uint8Array) || seen.surround.length !== 144)) throw reject();
       if (seen.anchor && !/^[0-9a-f]{64}$/.test(seen.anchor)) throw reject();
       if (seen.iconGroup && (!seen.prototype || !/^[0-9a-f]{64}$/.test(seen.iconGroup))) throw reject();
       if (!seen.anchor && !seen.prototype) throw reject("UI_EXPERIENCE_NO_EVIDENCE");
