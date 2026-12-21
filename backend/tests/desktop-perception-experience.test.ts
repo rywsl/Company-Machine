@@ -61,6 +61,7 @@ function fixture() {
     supportsNegative: false,
     child: false,
     matchedIds: [] as string[],
+    matchCalls: 0,
     pixels: true,
     surround: new Uint8Array(144) as Uint8Array | undefined,
   };
@@ -99,6 +100,7 @@ function fixture() {
           return { prototype: state.bytes, iconGroup: "f".repeat(64), surround: state.surround };
         },
         async matchExperience({ candidates }) {
+          state.matchCalls++;
           state.matchedIds = candidates.map((note) => note.id);
           for (const c of candidates) c.meaning = "host-only";
           await state.beforeReturn();
@@ -269,6 +271,37 @@ test("desktop hallucinations require explicit host capability and leave raw evid
     });
     expect((await read(here(next))).objects).toHaveLength(1);
     expect(state.sequence).toBe(2);
+  } finally {
+    close();
+  }
+});
+
+test("desktop negative matchers receive empty authorized reads after revocation without publishing stale hits", async () => {
+  const { read, write, here, state, close } = fixture();
+  try {
+    const first = here(await read());
+    expect(state.matchCalls).toBe(0);
+    state.supportsNegative = true;
+    state.hits = [{ id: negative.id, revision: 1, target: "r1" }];
+    expect((await read(first)).objects).toHaveLength(1);
+    expect(state.matchCalls).toBe(1);
+    expect(state.matchedIds).toEqual([]);
+    await write({ ...first, target: "r1", annotation: negative });
+    expect(state.matchCalls).toBe(1);
+    expect((await read(first)).suppressed_count).toBe(1);
+    expect(state.matchedIds).toEqual([negative.id]);
+    await write({ annotation: { id: negative.id, revision: 1, revoke: true } });
+    expect(state.matchCalls).toBe(2);
+    state.experience = "read";
+    const restored = await read(first);
+    expect(state.matchCalls).toBe(3);
+    expect(state.matchedIds).toEqual([]);
+    expect(restored).toMatchObject({ suppressed_count: 0, annotation_count: 0, annotated_count: 0 });
+    expect(restored.objects.map((row: any) => row.ref)).toEqual(["r1"]);
+    await read({ ...first, region: [0, 0, 1, 1] });
+    state.experience = undefined;
+    await read(first);
+    expect(state.matchCalls).toBe(3);
   } finally {
     close();
   }

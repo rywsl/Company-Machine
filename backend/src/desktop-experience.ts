@@ -182,14 +182,16 @@ export async function matchDesktopExperience(
   const negative = session.supportsNegative === true;
   const candidates = (await store.candidates()).filter((item) => negative || item.kind !== "hallucination");
   const empty = { annotation_count: 0, annotated_count: 0, ...(negative && { suppressed_count: 0 }) };
-  if (!candidates.length || !session.matchExperience) return empty;
+  if (!session.matchExperience || (!negative && !candidates.length)) return empty;
   if (purpose === "teach" && !candidates.some((item) => item.kind === "hallucination")) return empty;
+  // An empty authorized read tells a stateful matcher to retire the last
+  // revoked track. A response without a candidate basis is never evidence.
   const hits = await session.matchExperience({
     ...request,
     details: !!view.details,
     candidates: structuredClone(candidates),
   });
-  if (!Array.isArray(hits) || !hits.length || hits.length > 512) return empty;
+  if (!candidates.length || !Array.isArray(hits) || !hits.length || hits.length > 512) return empty;
   // A review, correction or revocation may have finished while inference ran.
   const initial = new Map(candidates.map((c) => [c.id, c.revision]));
   const allowed = new Map<string, UiAnnotation>();
