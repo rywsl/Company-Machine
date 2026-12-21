@@ -19,7 +19,7 @@ const countText = [Bun.argv[0], join(import.meta.dir, "../../tests/fakes/tools/c
 const scriptCommand = (name: string) => [Bun.argv[0], join(import.meta.dir, "../../tests/fakes", name)];
 
 test("Promise-only Runner gates and seals real output with lineage and fences a lost claim", { timeout: 60_000 }, async () => {
-  const root = mkdtempSync(join("tmp", "async-legacy-runner-"));
+  const root = mkdtempSync(join(tmpdir(), "async-legacy-runner-"));
   const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
   const clock = new FakeClock();
   const ids = new CounterIds();
@@ -53,7 +53,7 @@ test("Promise-only Runner gates and seals real output with lineage and fences a 
 });
 
 test("Promise-only Runner waits for a persisted proposal, verifies the Sink and suppresses repeat publication", { timeout: 60_000 }, async () => {
-  const root = mkdtempSync(join("tmp", "async-legacy-sink-"));
+  const root = mkdtempSync(join(tmpdir(), "async-legacy-sink-"));
   const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
   const clock = new FakeClock();
   const ids = new CounterIds();
@@ -95,7 +95,7 @@ test("Promise-only Runner waits for a persisted proposal, verifies the Sink and 
 });
 
 test("Promise-only Runner persists and resets a pooled instance across work", { timeout: 60_000 }, async () => {
-  const root = mkdtempSync(join("tmp", "async-legacy-pooled-"));
+  const root = mkdtempSync(join(tmpdir(), "async-legacy-pooled-"));
   const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
   const clock = new FakeClock();
   const ids = new CounterIds();
@@ -136,7 +136,7 @@ test("Promise-only Runner persists and resets a pooled instance across work", { 
 });
 
 test("Promise-only Runner preserves service operations through read failures, Gate retries and claim loss", { timeout: 60_000 }, async () => {
-  const root = mkdtempSync(join("tmp", "async-legacy-service-"));
+  const root = mkdtempSync(join(tmpdir(), "async-legacy-service-"));
   const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
   const clock = new FakeClock();
   const ids = new CounterIds();

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
@@ -9,7 +10,7 @@ import { CounterIds, FakeClock } from "../src/legacy/foundation";
 
 describe("Promise-only legacy warehouse", () => {
   test("stores, seals, traces and materializes beans through Bun.SQL SQLite", async () => {
-    const root = mkdtempSync(join("tmp", "async-warehouse-"));
+    const root = mkdtempSync(join(tmpdir(), "async-warehouse-"));
     const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
     const database = AsyncProviderStateDatabase.from(provider);
     const warehouse = await AsyncWarehouse.open(root, database, new FakeClock(), new CounterIds());
@@ -31,7 +32,7 @@ describe("Promise-only legacy warehouse", () => {
   });
 
   test("keeps idempotent sealing and rejects conflicting facts", async () => {
-    const root = mkdtempSync(join("tmp", "async-warehouse-"));
+    const root = mkdtempSync(join(tmpdir(), "async-warehouse-"));
     const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
     const database = AsyncProviderStateDatabase.from(provider);
     const warehouse = await AsyncWarehouse.open(root, database, new FakeClock(), new CounterIds());

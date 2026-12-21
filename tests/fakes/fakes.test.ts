@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeLlm } from "./fake_llm";
 
@@ -11,7 +12,7 @@ async function run(argv: string[], options: { cwd?: string; env?: Record<string,
 
 describe("Bun fixture Harnesses", () => {
   test("runs the migrated text validator fixtures", { timeout: 30_000 }, async () => {
-    const root = await mkdtemp(join(process.cwd(), "tmp", "fakes-test-"));
+    const root = await mkdtemp(join(tmpdir(), "fakes-test-"));
     try {
       const input = join(root, "input.txt");
       const output = join(root, "output.txt");
@@ -28,7 +29,7 @@ describe("Bun fixture Harnesses", () => {
   });
 
   test("emits the official stream-json-shaped fake agent result", { timeout: 30_000 }, async () => {
-    const root = await mkdtemp(join(process.cwd(), "tmp", "fake-agent-test-"));
+    const root = await mkdtemp(join(tmpdir(), "fake-agent-test-"));
     try {
       const script = join(root, "task", "task.json");
       await (await import("node:fs/promises")).mkdir(join(root, "task"), { recursive: true });
@@ -47,7 +48,7 @@ describe("Bun fixture Harnesses", () => {
   });
 
   test("serves the scripted Anthropic fixture without a model API", { timeout: 30_000 }, async () => {
-    const root = await mkdtemp(join(process.cwd(), "tmp", "fake-llm-test-"));
+    const root = await mkdtemp(join(tmpdir(), "fake-llm-test-"));
     const script = join(root, "llm.json");
     const fake = new FakeLlm(script);
     try {
