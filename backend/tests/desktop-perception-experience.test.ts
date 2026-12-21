@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { SqliteStore } from "../src/db";
-import { desktopStore } from "../src/desktop-experience";
+import { desktopStore, type DesktopExperienceSession } from "../src/desktop-experience";
 import { DesktopPerceptionPool, type DesktopPerceptionHost } from "../src/desktop-perception";
 import { FakeClock } from "../src/legacy/foundation";
 import { createUnitRunOwner } from "../src/unit-run-owner";
+import type { UiExperienceCandidate } from "../src/ui-experience";
 
 const surfaceId = "editor";
 const tool = {
@@ -60,6 +61,8 @@ function fixture() {
     hits: [] as any[],
     duplicate: false,
     supportsNegative: false,
+    acceptsNegative: undefined as DesktopExperienceSession["acceptsNegative"],
+    inspectCandidates: (_items: readonly UiExperienceCandidate[]) => {},
     child: false,
     matchedIds: [] as string[],
     matchCalls: 0,
@@ -82,6 +85,9 @@ function fixture() {
         get supportsNegative() {
           return state.supportsNegative ? true as const : undefined;
         },
+        get acceptsNegative() {
+          return state.acceptsNegative;
+        },
         observe: () => ++n,
         inspect(frame, source, details) {
           const row = { ref: "r1", box: state.box, role: "pane", source, agreement: "vision_only" };
@@ -103,6 +109,7 @@ function fixture() {
         async matchExperience({ candidates }) {
           state.matchCalls++;
           state.matchedIds = candidates.map((note) => note.id);
+          state.inspectCandidates(candidates);
           for (const c of candidates) c.meaning = "host-only";
           await state.beforeReturn();
           return state.hits;
@@ -127,12 +134,12 @@ function fixture() {
     state,
     clock,
     host,
-    async seedPositive(id: string) {
+    async seed(id: string, note = tool) {
       const records = desktopStore(store.db, { ...caller, surfaceId }, async () => {
         if (!active()) throw Error("claim ended");
       }, () => clock.now().toISOString());
       await records.save(
-        { ...tool, id },
+        { ...note, id },
         async () => ({ prototype: state.bytes, iconGroup: "f".repeat(64), surround: state.surround }),
         async () => true,
       );
@@ -319,14 +326,14 @@ test("desktop negative matchers receive empty authorized reads after revocation 
 });
 
 test("desktop suppresses at 256 verified records and preserves positives without suppression on overflow", async () => {
-  const { read, write, here, state, seedPositive, close } = fixture();
+  const { read, write, here, state, seed, close } = fixture();
   try {
     state.supportsNegative = true;
     const key = { ...here(await read()), details: true };
     await write({ ...here(key), target: "r1", annotation: negative });
     // The fake clock pins timestamps. ID ordering puts the negative in
     // position 256 and a conflicting positive just outside the window.
-    for (let n = 0; n < 255; n++) await seedPositive("p" + n);
+    for (let n = 0; n < 255; n++) await seed("p" + n);
     state.hits = [
       { id: negative.id, revision: 1, target: "r1" },
       { id: "p0", revision: 1, target: "g1_1" },
@@ -337,7 +344,7 @@ test("desktop suppresses at 256 verified records and preserves positives without
     expect(state.matchedIds.at(-1)).toBe(negative.id);
     expect(full.suppressed_count).toBe(1);
     expect(full.objects).toEqual([]);
-    state.beforeReturn = () => seedPositive("zz-conflict");
+    state.beforeReturn = () => seed("zz-conflict");
     const changed = await read(key);
     expect(changed.suppressed_count).toBe(0);
     expect(changed.objects).toHaveLength(1);
@@ -351,6 +358,101 @@ test("desktop suppresses at 256 verified records and preserves positives without
     expect(state.matchedIds).not.toContain("zz-conflict");
     await write({ annotation: { id: "zz-conflict", revision: 1, revoke: true } });
     expect((await read(key)).suppressed_count).toBe(1);
+  } finally {
+    close();
+  }
+});
+
+test("desktop prefilter skips only selected negatives and rejects stale, mutated or invented matches", async () => {
+  const { read, here, state, seed, close } = fixture();
+  try {
+    state.supportsNegative = true;
+    const frame = here(await read({ details: true }));
+    const inspect = () => read({ ...frame, details: true });
+    await seed("accept", negative);
+    await seed("skip", negative);
+    await seed("one");
+    await seed("two", { ...tool, meaning: "关闭面板" });
+    const seen: unknown[] = [];
+    state.acceptsNegative = (...args) => {
+      seen.push(args);
+      return args[0] === "accept";
+    };
+    const hit = { id: "accept", revision: 1, target: "r1" };
+    state.hits = [hit, { ...hit, id: "skip", target: "g1_1" }];
+    const originals: unknown[] = [];
+    state.inspectCandidates = (items) => {
+      const note = items.find((item) => item.id === "accept")!;
+      originals.push([note.meaning, note.prototype![0], note.surround![0]]);
+      note.id = "skip";
+      note.prototype![0] = 42;
+      note.surround![0] = 37;
+    };
+    const filtered = await inspect();
+    expect(seen).toEqual([["accept", 1, "f".repeat(64)], ["skip", 1, "f".repeat(64)]]);
+    expect(state.matchedIds).toEqual(["accept", "one", "two"]);
+    expect(filtered.suppressed_count).toBe(1);
+    expect(filtered.objects).toEqual([]);
+    expect(filtered.details.map((d: any) => d.ref)).toEqual(["g1_1"]);
+    state.hits = [hit, { ...hit, id: "one" }, { ...hit, id: "two" }];
+    expect(await inspect()).toMatchObject({ suppressed_count: 0, annotation_count: 0 });
+    expect(originals).toEqual([[negative.meaning, 0, 0], [negative.meaning, 0, 0]]);
+    state.inspectCandidates = () => {};
+    state.hits = [hit];
+    // The skipped record still belongs to the version fence. Only its revision changes.
+    state.beforeReturn = () => seed("skip", { ...negative, revision: 1 });
+    expect((await inspect()).suppressed_count).toBe(0);
+    state.beforeReturn = async () => {};
+    expect((await inspect()).suppressed_count).toBe(1);
+    expect(seen.at(-1)).toEqual(["skip", 2, "f".repeat(64)]);
+    state.acceptsNegative = () => false;
+    expect((await inspect()).suppressed_count).toBe(0);
+    expect(state.matchedIds).toEqual(["one", "two"]);
+    state.acceptsNegative = (() => Promise.resolve(true)) as any;
+    expect((await inspect()).suppressed_count).toBe(0);
+    state.acceptsNegative = () => {
+      throw Error("unexpected prefilter");
+    };
+    state.supportsNegative = false;
+    expect((await inspect()).suppressed_count).toBeUndefined();
+    expect(state.matchedIds).toEqual(["one", "two"]);
+  } finally {
+    close();
+  }
+});
+
+test("desktop prefilter counts every verified row and delivers empty reads across overflow and revocation", async () => {
+  const { read, here, state, seed, revokeElsewhere, close } = fixture();
+  try {
+    state.supportsNegative = true;
+    const frame = here(await read());
+    for (let n = 0; n < 256; n++) await seed("n" + n, negative);
+    let visits = 0;
+    state.acceptsNegative = (id) => {
+      visits++;
+      return id === "n0";
+    };
+    state.hits = [{ id: "n0", revision: 1, target: "r1" }];
+    expect((await read(frame)).suppressed_count).toBe(1);
+    expect(visits).toBe(256);
+    expect(state.matchedIds).toEqual(["n0"]);
+    state.beforeReturn = () => seed("zz-outside");
+    expect((await read(frame)).suppressed_count).toBe(0);
+    state.beforeReturn = async () => {};
+    const before = state.matchCalls;
+    expect((await read(frame)).suppressed_count).toBe(0);
+    expect(state.matchCalls).toBe(before + 1);
+    expect(state.matchedIds).toEqual([]);
+    expect(visits).toBe(512);
+    await revokeElsewhere("zz-outside");
+    expect((await read(frame)).suppressed_count).toBe(1);
+    await revokeElsewhere("n0");
+    expect((await read(frame)).suppressed_count).toBe(0);
+    expect(state.matchCalls).toBe(before + 3);
+    expect(state.matchedIds).toEqual([]);
+    state.acceptsNegative = undefined;
+    expect((await read(frame)).suppressed_count).toBe(0);
+    expect(state.matchedIds).toHaveLength(255);
   } finally {
     close();
   }

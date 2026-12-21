@@ -2,7 +2,12 @@ import { isDeepStrictEqual } from "node:util";
 import { presentPerception, validBox } from "./browser-perception";
 import type { DesktopPerceptionHost, DesktopPerceptionScope, DesktopPerceptionSession } from "./desktop-perception";
 import { FactoryError } from "./legacy/errors";
-import { DesktopExperienceStore, type DesktopExperienceCache, type UiAnnotation, type UiExperienceCandidate } from "./ui-experience";
+import {
+  DesktopExperienceStore,
+  type DesktopExperienceCache,
+  type UiAnnotation,
+  type UiExperienceCandidate,
+} from "./ui-experience";
 
 type View = ReturnType<typeof presentPerception>;
 type Note = Omit<UiAnnotation, "status">;
@@ -12,6 +17,8 @@ type Evidence = { prototype: Uint8Array; iconGroup: string; surround?: Uint8Arra
 export type DesktopExperienceSession = {
   /** Only opt in when the matcher verifies the current prototype, context and surroundings. */
   readonly supportsNegative?: true;
+  /** A synchronous hint from this session. Only verified negatives can be skipped. */
+  acceptsNegative?(id: string, revision: number, iconGroup: string): boolean;
   matchExperience?(
     input: Frame & { details: boolean; candidates: readonly UiExperienceCandidate[] },
   ): Promise<readonly Hit[]>;
@@ -182,7 +189,11 @@ export async function matchDesktopExperience(
 ) {
   const negative = session.supportsNegative === true;
   const window = await store.matchWindow(cache);
-  const candidates = window.candidates.filter((item) => negative || item.kind !== "hallucination");
+  const accepts = negative ? session.acceptsNegative : undefined;
+  const candidates = window.candidates.filter((item) =>
+    item.kind !== "hallucination" ||
+    (negative && (accepts === undefined || accepts.call(session, item.id, item.revision, item.iconGroup!) === true))
+  );
   const empty = { annotation_count: 0, annotated_count: 0, ...(negative && { suppressed_count: 0 }) };
   if (!session.matchExperience || (!negative && !candidates.length)) return empty;
   if (purpose === "teach" && !candidates.some((item) => item.kind === "hallucination")) return empty;
@@ -197,6 +208,8 @@ export async function matchDesktopExperience(
   // A review, correction or revocation may have finished while inference ran.
   const allowed = new Map<string, UiAnnotation>();
   const { current, complete } = await window.recheck();
+  // A hit can refer only to a record we actually offered. Recheck the entire
+  // partition window even when the session requested a single correction.
   const canHide = negative && complete && session.supportsNegative === true;
   for (const item of candidates) {
     if (item.kind === "hallucination" && !canHide) continue;

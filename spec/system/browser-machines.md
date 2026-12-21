@@ -251,6 +251,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 7. 匹配器核对当前上下文、原型及外围后，仅通过 `{id, revision, target}` 直接指向唯一的 `r` 对象或本帧已展开的 `g` 细节。MAO 复读已核准修订，若候选集合或任一修订在匹配期间变化，本次不隐藏对象。同一误检记录多次命中、引用重复、仅有坐标、同一目标有正向说明、目标有子节点或挂载的局部细节时均保留该行。即使子节点也需隐藏，仍保留原父节点。
 8. 仅从交付给 Agent 的 `objects` 和 `details` 移除核准误检，保留其他引用及顺序。`suppressed_count` 是本次实际隐藏的唯一行数，未命中时为零，未启用或未匹配经验时省略。误检记录不加入 `annotations`，不计入标注条数。隐藏后的引用不能作为标注依据，提交前还会针对仍可用的引用重新匹配。更正或撤销后从下次读取起采用最新记录。原生工作区、历史、网页和按原像素授权读取的 `region` 不变。
 9. 每个桌面会话只在当前数据库和经验分区内复用最近一次读取的至多 256 条解码结果。每次仍按授权查询已核准记录，记录 ID、修订或原始载荷变化时重新解码。关闭会话、改变授权代次或观察时失去经验授权会丢弃缓存。匹配器只接收副本。匹配返回命中后，MAO 重新按同一分区和运行归属检查已核准的 ID 与修订，查询前后均复核授权。两次窗口任一溢出或记录集合与修订不一致，均禁止本次误检隐藏。正向命中也必须仍在最近的 256 条内且修订未变。
+10. 声明 `supportsNegative: true` 的可信会话可同步实现 `acceptsNegative(id, revision, iconGroup)`。MAO 仅对窗口完整、证据有效且已核准的误检记录调用。实现时仅明确返回 `true` 才复制该记录交给匹配器，缺省保留原行为。所有正向候选仍参与匹配。预筛后为空的授权观察仍调用匹配器。未交给匹配器的记录不能命中，但仍参与 256 条上限与完整修订集合复核。该接口不接受 Agent 参数。
 
 9. 已启用误检反馈的宿主在每次有经验授权的最新精确观察中都会收到候选列表，包括撤销最后一条已验证记录后的空数组。宿主据此释放已失效的匹配轨迹。MAO 不采纳基于空列表的任何返回命中。写入前的复核、历史帧、区域裁片、未授权会话以及旧版匹配器不触发空列表通知。
 
@@ -297,6 +298,8 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 - 验收：`backend/tests/desktop-perception-experience.test.ts#desktop negative matches preserve ambiguous targets, annotated containers and current revisions`
 - 验收：`backend/tests/desktop-perception-experience.test.ts#desktop negative matchers receive empty authorized reads after revocation without publishing stale hits`
 - 验收：`backend/tests/desktop-perception-experience.test.ts#desktop suppresses at 256 verified records and preserves positives without suppression on overflow`
+- 验收：`backend/tests/desktop-perception-experience.test.ts#desktop prefilter skips only selected negatives and rejects stale, mutated or invented matches`
+- 验收：`backend/tests/desktop-perception-experience.test.ts#desktop prefilter counts every verified row and delivers empty reads across overflow and revocation`
 - 验收：`backend/tests/desktop-perception-experience.test.ts#desktop experience joins verified revisions without exporting host evidence`
 - 验收：`backend/tests/desktop-experience-operator.test.ts#Operator desktop experience survives attempts and isolates owners and surfaces on SQLite`
 - 验收：`backend/tests/desktop-experience-operator.test.ts#Operator desktop experience survives attempts and isolates owners and surfaces on async SQLite`

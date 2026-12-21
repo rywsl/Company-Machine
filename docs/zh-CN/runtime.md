@@ -178,6 +178,8 @@ Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查�
 
 当前桌面会话可复用 ID、修订和存储内容均未变化的解码结果。每次读取都会重新核验授权。若匹配期间已核准的记录集合或修订发生变化，MAO 在本次读取中保留全部对象。正向说明也须经复核确认修订仍然有效才会返回。
 
+启用 `supportsNegative: true` 的宿主可同步实现 `acceptsNegative(id, revision, iconGroup)`。返回 `true` 表示本次需要匹配这条已核准的误检记录。省略该接口时，宿主仍会收到所有符合条件的误检记录。跳过的记录仍计入容量上限和修订复核，正向经验不受预筛影响。
+
 宿主通过 `DesktopExperienceStore` 按业务系统、项目、工位和稳定的 `surfaceId` 跨会话保存经验。切换应用时须重新核验授权。用 `saveObserved` 在写入前复核画面版本。授权覆盖图标周围时，宿主还可保存外围描述符 `surround`，读取时须同时匹配外围布局。误检反馈必须提供此描述符。只有图标原型和上下文摘要齐备且经过复核的记录才会出现在匹配候选中。不同应用及网页的记录分别保存。详见[桌面经验分区](../../spec/system/browser-machines.md#57-桌面宿主的经验分区)。
 
 调研公开 HTTPS 页面时，Operator 可以省略 `accountId` 调用 `browser.research.open`，将返回的 `id` 用作 `sessionId`。通过 `browser.research.step` 执行顶层页面脚本时，从 `value` 读取当次结果，默认上限 512 KiB。请让脚本同时返回页面网址、稳定条目标识和可核对的链接。只有页面明确显示回复关系时才记录父项，避免按显示顺序猜测。页面跳转或重新加载时，先重新观察，核对上次操作是否生效。指定账号、指定页面框架或使用 CDP 时只返回快照。完成后调用 `browser.research.close`。
