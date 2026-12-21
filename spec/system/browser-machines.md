@@ -42,6 +42,14 @@
 - 实现：`backend/src/operator-machine-client.mjs#browserPage`
 - 实现：`backend/src/browser-machine.ts#parseBrowserMachinePublication`
 - 实现：`backend/src/browser-vision.ts#AttemptBrowserVision`
+- 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
+- 实现：`backend/src/browser-perception.ts#BrowserPerceptionScope`
+- 实现：`backend/src/browser-perception.ts#BrowserPerceptionHost`
+- 实现：`backend/src/browser-perception.ts#BrowserPerceptionSession`
+- 实现：`backend/src/browser-perception.ts#perceptionQuery`
+- 实现：`backend/src/browser-perception.ts#BrowserPerceptionPool`
+- 实现：`backend/src/server.ts#createApp`
+- 实现：`backend/src/async-server.ts#createAsyncApp`
 - 实现：`backend/src/browser-card-actions.ts#BrowserCardActions`
 - 实现：`backend/src/browser-socket.ts#WorkbenchSockets`
 - 实现：`backend/src/browser-authorization.ts#BrowserAuthorizations`
@@ -100,6 +108,18 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 附加检查条件独立保存在 `browser_session_health_rules`，按授权票据隔离，业务永久清理时删除。每次写入产生新修订，后台样本只在修订匹配时可见。清除附加条件后仍沿用原有登录验证标识（如有）。`healthRuleConfigured` 仅指附加条件，不代替登录证明。
 
 `observe` 使用 `screenshot:true` 时返回本次尝试的私有附件和 `coordinateSpace`。附件路径相对 `MAO_OPERATOR_MAILBOX`。视口与局部截图用 `origin`、`viewportCss`、`imagePixels`、`cssPerImagePixel` 描述坐标空间。验证扫描仅保留必要的可见状态、提示、区域与视口，普通动作不得越过验证暂停。
+
+普通 `browser.session.observe` 和暂停中的 `machine.browser.observe` 保留原有 `page` 和调用状态。邮箱参数 `perception` 可含 `source`、`viewId`、`frame`、`details`、`region`。SDK 的 `browserPage(target).observe(perception?)` 返回完整响应，`snapshot()` 仍只取 `page`。原有截图、监听和独立研究会话不使用此参数。
+
+| 读取方式 | 返回范围 |
+|---|---|
+| 省略参数 | 宿主启用且授权时附加 `perception`，默认 `source: "fused"`，合并网页结构和视觉证据 |
+| `source: "browser"` | 新观察只走原页面读取流程。指定历史帧时读取该帧的网页结构，不支持 `details: true` |
+| `source: "vision"` 或 `"fused"` | 分别读取视觉或融合对象，可用 `details: true` 展开最多 12 项视觉细节 |
+| 同时传入 `viewId` 和 `frame` | 用同一工作区已发出的帧号复读。此时 `perception.retained` 为真，顶层 `page` 仍描述当前页面 |
+| 在复读请求中追加 `region: [left, top, right, bottom]` | 以该帧的图像像素指定非空整数矩形，边界左闭右开、上闭下开。另经像素授权后在 `perception.attachment` 返回本次尝试的 PNG 附件 |
+
+感知结果包含 `viewId`、`frame`、`epoch`、`source`、`width`、`height`、`quality`、`retained`、`keyframes` 和最多 512 项 `objects`。每项的 `agreement` 表示单路证据、空间对应、冲突或歧义。新观察中的结构对象可用 `index` 对应 `page.elements`，同时取得该项已核准的 `annotations`。纯视觉对象不绑定网页下标。对象和细节均为 `can_act: false`，不签发输入权限。
 
 授权卡提交 `projectId`、`authorizationId` 和 `actions`。控件按 `id`、`name` 标识，可用 `role` 或 `selector` 消除歧义。卡片只向用户提供操作标识和展示名，厂长在后续快照读取 `cardReceipt`。
 
@@ -179,13 +199,51 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 3. 绑定观测版本的宿主使用 `saveObserved(value, evidence, approve, stillCurrent)`。完成异步审批和最后一次授权检查后，在提交条件写入之前同步复查原始帧、代次、租约和证据。回调必须明确返回布尔值 true。版本已切换、缺少证据或返回 Promise 时不提交。这个检查只覆盖提交 SQL 前的版本，宿主仍需串行管理采集和写入。
 4. 新建默认保存为候选，只有宿主的 `approve(scope, entry)` 明确返回 `true` 才可成为已验证记录。候选不能覆盖已验证记录，撤销后不能复活。`candidates()` 仅向宿主返回该分区最近更新的 256 条已验证记录。宿主负责核对当前上下文、图标匹配结果和修订，仅向调用者提供命中的语义说明，不传递原型或赋予操作权限。
 
+### 5.8 当前页面与有界视觉历史
+
+1. 同步和异步宿主通过 `browserPerception` 注入可信的 `BrowserPerceptionHost`。MAO 持有浏览器、标签页、授权和输入租约。宿主通过 `authorize(scope, "observe")` 批准当前范围的整幅视口感知，另用 `"pixels"` 批准返回指定区域的像素。调用者不能传入原生库、模型路径或权限。未接入宿主、缺少项目范围、初次检查未获视觉授权或出现验证码时，默认观察不附加感知结果。
+2. 获取新帧时在截图前后核对文档、来源、页面地址、视口、滚动、缩放和控件布局。将视口 PNG 解码成 RGB，按实际宽高比例把控件框从 CSS 坐标换算到图像像素，缺框保留空值。工作区接收像素、尺寸和至多 120 项控件的角色、框与公开标签，不接收选择器、执行句柄或租约。不支持的视觉视口缩放不参与融合。图标匹配需要独立复采时保留两次采集，融合复用最后一次取证。推理完成后和发布裁图前重新核对授权、标签实例、主文档加载标识和工作区有效性。途中撤权不发布结果。
+3. 每次 Operator 尝试的邮箱独立持有工作区池。按业务系统、项目、工位、运行、UnitRun、会话或 Machine 调用标识、账号、标签页及来源隔离。相同标签上的不同授权也不能互读。更换标签实例、文档、授权绑定版本或感知宿主后原视图失效。访问变化触发复查，撤权时释放相应订阅和工作区。关闭尝试同时关闭池，在途请求不能继续发布。
+4. 每个池默认最多 4 个工作区，空闲 60 秒释放。满额时优先回收没有在途请求且最久未采集的工作区。每个工作区至多索引最近 128 个已发出的帧号。原生存储可提前回收或降质，复读不再截图，也不延长保留期。质量包括 `exact`、`reduced`、`coarse` 和 `media_skipped`。细节与裁图仅允许精确帧，裁图编码后还要复核原帧及请求范围内的图块仍精确、像素一致。已发布的附件按尝试邮箱的生命周期管理。
+5. 复读时不运行当前控件经验匹配，不把当前标注附到旧帧。`perception` 与 `screenshot: true` 不能合用。历史帧不能与 `forAnnotation: true` 合用，写入标注仍须按 5.5 节获取当前依据。只读观察不派发动作，不改变 Machine 检查点或替代业务回执。
+
 ## 6. 错误
 
 `BROWSER_MACHINE_CALL_CONFLICT` 表示复用调用标识时输入或定义不符。`BROWSER_MACHINE_BUSY` 表示并发调用或检查点变化。`BROWSER_MACHINE_RECEIPT_REQUIRED` 表示前一动作仍需核验。授权失效报 `BROWSER_MACHINE_ACCESS_ENDED`。普通页面动作遇到验证可返回 `BROWSER_HUMAN_VERIFICATION_REQUIRED`。
 
 `UI_EXPERIENCE_INVALID` 表示字段、标注依据或原型无效。`UI_EXPERIENCE_NO_EVIDENCE` 表示没有可靠控件依据。`UI_EXPERIENCE_CONFLICT` 表示修订、归属或撤销状态不允许本次写入。`UI_EXPERIENCE_PAGE_CHANGED` 表示匹配期间页面已变化，应重新读取。原会话授权和 Machine 检查点失效仍沿用对应的浏览器错误。
 
+| 感知错误 | 处理 |
+|---|---|
+| `BROWSER_PERCEPTION_INVALID` | 检查来源、字段、帧号与视图配对、细节选项或区域范围 |
+| `BROWSER_PERCEPTION_DENIED` | 显式感知请求缺少宿主或授权、像素权限不足、复读与标注混用或读取期间视觉授权被撤销。停止读取受限证据 |
+| `BROWSER_PERCEPTION_EXPIRED` | 视图或帧失效、跨范围复读、截图期间布局变化，或细节与裁图缺少精确证据。重新观察当前授权页 |
+| `BROWSER_PERCEPTION_BUSY` | 同一范围仍有感知请求在途，等其结束 |
+| `BROWSER_PERCEPTION_UNAVAILABLE` | 显式请求的原生处理失败或返回无效。默认观察在可选原生处理失败时复查授权，保留原页面，不回传宿主诊断 |
+
+浏览器会话已撤销、Machine 授权已结束或检查点已变化时，原有会话和 Machine 错误继续生效。
+
 ## 7. 验收测试
+
+- 验收：`backend/tests/ui-experience.test.ts#perception and full screenshot requests cannot be mixed on either browser route`
+- 验收：`backend/tests/browser-perception.test.ts#perception rejects same-origin reloads during inference and crop reads`
+- 验收：`backend/tests/browser-perception.test.ts#perception releases every subscription and workspace despite teardown failures`
+- 验收：`backend/tests/browser-perception.test.ts#perception rejects degraded details and crops without dropping other frames`
+- 验收：`backend/tests/browser-perception.test.ts#perception refuses uncalibrated viewport scales before inference`
+- 验收：`backend/tests/browser-perception.test.ts#perception invalidates pending captures only within the selected attempt and resource`
+
+- 验收：`backend/tests/browser-perception.test.ts#perception accepts only bound frame queries and never publishes the host interface`
+- 验收：`backend/tests/browser-perception.test.ts#perception evicts bounded workspaces and releases subscriptions on idle and close`
+- 验收：`backend/tests/browser-perception.test.ts#perception closes in-flight reads and refuses competing publication on one session`
+- 验收：`backend/tests/browser-perception.test.ts#perception rechecks grants after native inference and before publishing any crop`
+- 验收：`backend/tests/browser-perception.test.ts#optional native failure preserves ordinary observation and explicit reads report unavailable`
+- 验收：`backend/tests/ui-experience.test.ts#browser observation preserves the original page and attaches verified experience only to authorized perception`
+- 验收：`backend/tests/ui-experience.test.ts#perception history cannot cross an authorization, attempt, tab incarnation or document`
+- 验收：`backend/tests/ui-experience.test.ts#paused Machine observations isolate each call and reject retained pixels after account revocation`
+- 验收：`backend/tests/ui-experience.test.ts#perception frame reads require current visual and independent pixel grants`
+- 验收：`backend/tests/ui-experience.test.ts#session grant revoked during screenshot prevents publishing the observation`
+- 验收：`backend/tests/ui-experience.test.ts#perception keeps earlier frames in one document and rejects a scroll during capture`
+- 验收：`backend/tests/operator-machine-client.test.ts#browser SDK preserves page snapshots and rereads perception within the original session or paused Machine call`
 
 - 验收：`backend/tests/desktop-experience.test.ts#sync desktop experience persists approved evidence and isolates surfaces through revocation and purge`
 - 验收：`backend/tests/desktop-experience.test.ts#async desktop experience persists approved evidence and isolates surfaces through revocation and purge`

@@ -14,7 +14,7 @@ export type BrowserAction =
   | { type: "navigate"; url: string }
   | { type: "cdp"; method: string; params?: Record<string, unknown>; scope?: "target" | "browser"; timeoutMs?: number; maxBytes?: number }
   | { type: "script"; expression: string; context?: "isolated" | "main"; frameId?: string; awaitPromise?: boolean; userGesture?: boolean; timeoutMs?: number; maxBytes?: number }
-  | { type: "snapshot"; geometry?: boolean }
+  | { type: "snapshot"; geometry?: boolean; layout?: boolean }
   | { type: "cardControl"; control: CardControl; activate?: boolean; documentId?: string }
   | { type: "click"; selector: string }
   | { type: "fill"; selector: string; text: string }
@@ -32,6 +32,7 @@ type ElementInfo = { tag: string; role?: string; label: string; selector?: strin
   box?:number[]; icon?:true; annotations?:import("./ui-experience").UiAnnotation[] };
 export type BrowserActionResult = {
   url: string; title: string; text?: string; elements?: ElementInfo[]; matches?: boolean; documentId?: string;
+  layout?: number[];
   checked?: BrowserCheckedState; captcha?: CaptchaScan; viewport?: { width: number; height: number };
   clicked?: { x: number; y: number }; value?: unknown;
 };
@@ -477,7 +478,7 @@ async function inspectPage(
         ...(candidate.length <= 256 && document.querySelectorAll(candidate).length === 1 ? { selector: candidate } : {}),
       };
     });
-    return { ...result, elements, ...(captcha.found ? { captcha: captcha as never } : {}) };
+    return { ...result, elements, ...(action.layout && {layout:[scrollX,scrollY,devicePixelRatio,window.visualViewport?.scale??1]}), ...(captcha.found ? { captcha: captcha as never } : {}) };
   }
   const semantic = action.type === "cardControl" ? action.control : undefined;
   const selector = action.type === "probe" ? action.condition.selector : action.type === "cardControl"

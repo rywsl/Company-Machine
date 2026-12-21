@@ -464,6 +464,7 @@ function runtimeDependency(health: RuntimeHealth, provider = "podman", checking 
 interface BackendAppOptions {
   browser?: { executable?: string; allowLoopback?: boolean };
   uiExperience?: UiExperienceHooks & { matcher?: UiExperienceMatcher };
+  browserPerception?: import("./browser-perception").BrowserPerceptionHost;
   dbPath?: string;
   legacyPath?: string;
   runtime?: RuntimeProbe | ContainerProvider;
@@ -815,7 +816,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (typeof provider.open !== "function") throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "当前运行时无法启动 Machine 容器");
       return runtime as ContainerProvider;
     }, prepareSources: prepareMachineSources, reviewBlob: storage.blob, state: syncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser, undefined,
-      options.uiExperience ? options.uiExperience.matcher ?? matchVerifiedStructure : undefined, options.uiExperience), postgres:machineWeb.callablePostgres }),
+      options.uiExperience ? options.uiExperience.matcher ?? matchVerifiedStructure : undefined, options.uiExperience, options.browserPerception), postgres:machineWeb.callablePostgres }),
     store, events, materialStage: (target) => target === "native" || supportsContainerMounts() ? createMaterialFileStage(uploads()) : undefined,
     chrome: { chromeRoot: join(storageRoot, "browser", "runtime"), chromeExecutable: options.browser?.executable },
     ...options.operator, onProgress: dispatchOperatorRun, ensureRuntime, readSecret: (ref) => storage.secret.get(ref),

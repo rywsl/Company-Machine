@@ -697,3 +697,365 @@ if (chrome && library && nativeHost && isolated)
       await removeBrowserFixture(root);
     }
   });
+
+// A 100x75 CSS viewport captured at 2x. The single gray rectangle occupies
+// [64,32,128,96] in PNG pixels and the original pageFixture box in CSS pixels.
+const perceptionPng = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAMgAAACWCAIAAAAUvlBOAAAA6klEQVR4nO3SAQ0AMAgDMJxjHRMj4U+roQUAAAAAAAAAAAAAAAAAAAAAAADk9OPEEkssscRCLMQSSyyxEAuxxBJLLMRCLLHEEguxEEusT4mFWGKJJRZiIZZYYomFWIglllhiIRZiiSWWWGKJhVjHYiEWYokllliIhVhiiSUWYiGWWGKJhViIJZZYYiEW68RCLLHEEksssRBLLLHEEkssxBJLLLHEEguxxBJLLLHEQiyxNoglllhiiSUWYoklllhiiYVYYoklllhiAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEDSANUJ0VrZrxEZAAAAAElFTkSuQmCC",
+  "base64",
+);
+
+function perceptionHost(access: {
+  observe: boolean;
+  pixels: boolean;
+}): import("../src/browser-perception").BrowserPerceptionHost {
+  return {
+    authorize: async (_, mode) => access[mode],
+    open() {
+      // Every workspace starts at frame 1. A valid frame number on its own
+      // must never authorize a read from a different workspace.
+      const frames = new Map<number, number[]>();
+      return {
+        observe({ rgb, width, height, elements }) {
+          expect([width, height, rgb.byteLength]).toEqual([200, 150, 90000]);
+          expect(rgb[3 * (200 * 32 + 64)]).toBe(127);
+          expect(elements[0].box).toEqual([64, 32, 128, 96]);
+          const frame = frames.size + 1;
+          frames.set(frame, [64, 32, 128, 96]);
+          return frame;
+        },
+        inspect(frame, source, details) {
+          const box = frames.get(frame);
+          if (!box) throw Error("missing frame");
+          const visual = { ref: "r1", box, score: 0.9 };
+          return {
+            frame,
+            width: 200,
+            height: 150,
+            epoch: 1,
+            quality: "exact",
+            keyframes: [],
+            objects:
+              source === "vision"
+                ? [{ ...visual, source, peer: "b1_0", agreement: "spatial" }]
+                : [{ ref: "b1_0", box, source, role: "button", index: 0, agreement: "spatial", visual }],
+            ...(details && { details: [{ ref: "g1_1", box, score: 0.8 }] }),
+          };
+        },
+        read(frame, [x, y, r, b]) {
+          if (!frames.has(frame)) throw Error("missing frame");
+          return new Uint8Array((r - x) * (b - y) * 3).fill(127);
+        },
+        close() {
+          frames.clear();
+        },
+      };
+    },
+  };
+}
+
+async function perceptionFixture(store: SqliteStore, root: string) {
+  const { AttemptBrowserVision } = await import("../src/browser-vision");
+  const { scope, unit, sessionId, caller } = await setup(store);
+  const { browser, state } = pageFixture();
+  const vision = new AttemptBrowserVision(join(root, "first"));
+  const other = new AttemptBrowserVision(join(root, "second"));
+  const perform = browser.perform;
+  const access = { observe: true, pixels: true, onCapture: () => {}, scrollY: 0, incarnation: "first", sampleTwice: false };
+  browser.incarnation = async (_, tab) => tab + ":" + access.incarnation;
+  browser.perform = async (...args) => ({
+    ...(await perform(...args)),
+    viewport: { width: 100, height: 75 },
+    ...(args[3].type === "snapshot" && args[3].layout && { layout: [0, access.scrollY, 2, 1] }),
+  });
+  browser.visualSource = async (_, __, ___, allowed) => ({
+    check: async () => {
+      if (!(await allowed())) throw Error("access lost");
+    },
+    capture: async () => {
+      state.captures++;
+      access.onCapture();
+      return perceptionPng;
+    },
+    onAccessChange: () => () => {},
+    subscribe: async () => {},
+  });
+  const machine = store.createBusinessUnit({
+    id: "perception-machine",
+    businessSystemId: scope.businessSystemId,
+    projectId: scope.projectId,
+    name: "Draft",
+    kind: "machine",
+    status: "ready",
+    machineRef: "browser://machine/perception-machine",
+    metadata: { browserMachine: { accountId: "profile", entryUrl: origin + "/business", access: "system" } },
+  });
+  store.db
+    .query(
+      "INSERT INTO business_resource_grants(unit_id,binding_name,kind,resource_id,updated_at) VALUES (?,'DRAFT','browser_account','profile',?)",
+    )
+    .run(machine.id, unit.updatedAt);
+  const runtime = new BrowserMachineRuntime(
+    store.db,
+    browser,
+    undefined,
+    async (input) => {
+      if (access.sampleTwice) {
+        await input.capture!();
+        await input.capture!();
+      }
+      return matchVerifiedStructure(input);
+    },
+    { approve: approved },
+    perceptionHost(access),
+  );
+  const authored = new AuthoredMachineRuntime({
+    provider: () => {
+      throw Error("unexpected container");
+    },
+    prepareSources: async () => undefined,
+    state: syncAuthoredMachineState(store.db),
+    browser: runtime,
+  });
+  const call = operatorMachines(
+    authored,
+    store,
+    unit,
+    {
+      id: caller.unitRunId,
+      runId: caller.runId,
+      unitId: unit.id,
+      attempt: 1,
+      status: "running",
+      inputs: [],
+      outputs: [],
+      createdAt: unit.createdAt,
+      updatedAt: unit.updatedAt,
+    },
+    "owner",
+    () => true,
+    () => {},
+  )!;
+  let seq = 0;
+  const invoke = (op: string, args: Record<string, unknown>, attempt = vision): Promise<any> =>
+    call(op, args, "perception-" + ++seq, attempt);
+  const observe = (args = {}, attempt = vision) => invoke("browser.session.observe", { sessionId, ...args }, attempt);
+  const revoke = (id: string) =>
+    store.db.query("UPDATE business_resource_grants SET revoked_at=? WHERE unit_id=?").run(unit.updatedAt, id);
+  const plain = new BrowserMachineRuntime(store.db, browser);
+  return {
+    state,
+    access,
+    observe,
+    invoke,
+    vision,
+    other,
+    unit,
+    machine,
+    sessionId,
+    revoke,
+    db: store.db,
+    load: (path: string) => Bun.file(join(root, "first", path)).arrayBuffer(),
+    withoutMatcher: () =>
+      new BrowserMachineRuntime(
+        store.db,
+        browser,
+        undefined,
+        undefined,
+        undefined,
+        perceptionHost(access),
+      ).operatorSession("browser.session.observe", { sessionId }, caller, approved, other),
+    baseline: () => plain.operatorSession("browser.session.observe", { sessionId }, caller, approved, vision),
+  };
+}
+
+async function withPerception(run: (fixture: Awaited<ReturnType<typeof perceptionFixture>>) => Promise<void>) {
+  const store = new SqliteStore(":memory:", ":memory:");
+  const root = mkdtempSync(join(tmpdir(), "mao-ui-perception-"));
+  try {
+    const fixture = await perceptionFixture(store, root);
+    try {
+      await run(fixture);
+      expect(fixture.state.inputs).toBe(0);
+    } finally {
+      fixture.vision.close();
+      fixture.other.close();
+    }
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function replay({ viewId, frame }: { viewId: string; frame: number }) {
+  return { perception: { source: "vision", viewId, frame, details: true } };
+}
+
+test("browser observation preserves the original page and attaches verified experience only to authorized perception", () =>
+  withPerception(async ({ observe, invoke, sessionId, state, access, baseline, withoutMatcher }) => {
+    const original = await baseline();
+    expect(await observe({ perception: { source: "browser" } })).toEqual(original);
+    access.observe = false;
+    expect(await observe()).toEqual(original);
+    expect(state.captures).toBe(0);
+    access.observe = true;
+    expect(await withoutMatcher()).toMatchObject({ ...original, perception: { source: "fused" } });
+    const basis = await observe({ forAnnotation: true });
+    expect(basis.page.elements[0].box).toBeUndefined();
+    expect(
+      await invoke("browser.session.annotate", {
+        sessionId,
+        annotation: record,
+        annotationVersion: basis.annotationVersion,
+        index: 0,
+      }),
+    ).toMatchObject({ annotation: { id: record.id, status: "verified" } });
+    const before = state.captures;
+    const pageOnly = await observe({ perception: { source: "browser" } });
+    expect(state.captures).toBe(before);
+    const result = await observe();
+    expect(state.captures).toBe(before + 1);
+    expect(result.page).toEqual(pageOnly.page);
+    const annotations = [{ ...record, revision: 1, status: "verified" }];
+    expect(result.page.elements[0].annotations).toEqual(annotations);
+    expect(result.perception.source).toBe("fused");
+    expect(result.perception.viewId).toBeString();
+    expect(result.perception.objects[0]).toMatchObject({ index: 0, can_act: false, annotations });
+    const again = await observe(replay(result.perception));
+    expect(again.perception).toMatchObject({
+      source: "vision",
+      viewId: result.perception.viewId,
+      frame: result.perception.frame,
+    });
+    expect(state.captures).toBe(before + 1);
+    access.sampleTwice = true;
+    const sampled = await observe();
+    expect(sampled.perception.objects[0].annotations).toEqual(annotations);
+    expect(state.captures).toBe(before + 3);
+  }));
+
+test("perception history cannot cross an authorization, attempt, tab incarnation or document", () =>
+  withPerception(async ({ db, observe, sessionId, other, state, access, revoke, unit }) => {
+    const first = await observe();
+    const old = replay(first.perception);
+    // Same account, origin, caller, grant and tab. Only the authorization ID differs.
+    db.query(
+      `INSERT INTO browser_authorizations(id,status,config,tab_id,expires,next_poll,poll_seconds,detail)
+      SELECT 'other-ticket',status,config,tab_id,expires,next_poll,poll_seconds,detail FROM browser_authorizations WHERE id=?`,
+    ).run(sessionId);
+    const expired = (result: Promise<unknown>) =>
+      expect(result).rejects.toHaveProperty("code", "BROWSER_PERCEPTION_EXPIRED");
+    await expired(observe({ ...old, sessionId: "other-ticket" }));
+    await expired(observe(old, other));
+    state.document = "other-document";
+    await expired(observe(old));
+    const current = replay((await observe()).perception);
+    access.incarnation = "replaced";
+    await expired(observe(current));
+    const restored = replay((await observe()).perception);
+    const captures = state.captures;
+    revoke(unit.id);
+    await expect(observe(restored)).rejects.toHaveProperty("code", "BROWSER_SESSION_UNAVAILABLE");
+    expect(state.captures).toBe(captures);
+    db.query("UPDATE business_resource_grants SET revoked_at=NULL WHERE unit_id=?").run(unit.id);
+    await expired(observe(restored));
+    const rebound = replay((await observe()).perception);
+    db.query("UPDATE business_resource_grants SET updated_at=? WHERE unit_id=?").run("2026-01-01T00:00:00Z", unit.id);
+    await expired(observe(rebound));
+  }));
+
+test("paused Machine observations isolate each call and reject retained pixels after account revocation", () =>
+  withPerception(async ({ invoke, observe, machine, revoke, state, db }) => {
+    const session = await observe();
+    const args = { machineId: machine.id, requestId: "one" };
+    const second = { ...args, requestId: "two" };
+    for (const request of [args, second])
+      expect(await invoke("machine.call", request)).toMatchObject({ status: "needs_agent" });
+    const read = (params = {}) => invoke("machine.browser.observe", { ...args, ...params });
+    const paused = await read();
+    expect(paused).toMatchObject({ status: "needs_agent", page: session.page, perception: { source: "fused" } });
+    expect(paused.perception.viewId).not.toBe(session.perception.viewId);
+    const current = replay(paused.perception);
+    await expect(read(replay(session.perception))).rejects.toHaveProperty("code", "BROWSER_PERCEPTION_EXPIRED");
+    await expect(read({ ...second, ...current })).rejects.toHaveProperty("code", "BROWSER_PERCEPTION_EXPIRED");
+    expect((await read(current)).perception.frame).toBe(paused.perception.frame);
+    const captures = state.captures;
+    revoke(machine.id);
+    await expect(read(current)).rejects.toHaveProperty("code", "BROWSER_MACHINE_ACCESS_ENDED");
+    expect(state.captures).toBe(captures);
+    db.query("UPDATE business_resource_grants SET revoked_at=NULL WHERE unit_id=?").run(machine.id);
+    await expect(read(current)).rejects.toHaveProperty("code", "BROWSER_PERCEPTION_EXPIRED");
+    const rebound = replay((await read()).perception);
+    db.query("UPDATE business_resource_grants SET updated_at=? WHERE unit_id=?").run("2026-01-01T00:00:00Z", machine.id);
+    await expect(read(rebound)).rejects.toHaveProperty("code", "BROWSER_PERCEPTION_EXPIRED");
+  }));
+
+test("perception frame reads require current visual and independent pixel grants", () =>
+  withPerception(async ({ observe, state, access, load }) => {
+    const { perception } = await observe();
+    const old = replay(perception);
+    const captures = state.captures;
+    for (const incomplete of [{ viewId: perception.viewId }, { frame: perception.frame }]) {
+      await expect(observe({ perception: incomplete })).rejects.toHaveProperty("code", "BROWSER_PERCEPTION_INVALID");
+    }
+    const crop = await observe({ perception: { ...old.perception, region: [64, 32, 128, 96] } });
+    const shot = crop.perception.attachment;
+    expect(shot).toMatchObject({ width: 64, height: 64, mediaType: "image/png" });
+    expect(shot.path).toMatch(/^responses\/visual\/[-a-f0-9]+\.png$/);
+    const png = decodeChromeViewport(new Uint8Array(await load(shot.path)));
+    expect(png.bytes.every((v) => v === 127)).toBe(true);
+    access.pixels = false;
+    await expect(observe({ perception: { ...old.perception, region: [64, 32, 128, 96] } })).rejects.toHaveProperty(
+      "code",
+      "BROWSER_PERCEPTION_DENIED",
+    );
+    access.observe = false;
+    await expect(observe(old)).rejects.toHaveProperty("code", "BROWSER_PERCEPTION_DENIED");
+    expect((await observe()).perception).toBeUndefined();
+    expect(state.captures).toBe(captures);
+  }));
+
+test("perception and full screenshot requests cannot be mixed on either browser route", () =>
+  withPerception(async ({ invoke, observe, machine, state }) => {
+    const args = { machineId: machine.id, requestId: "mixed" };
+    expect(await invoke("machine.call", args)).toMatchObject({ status: "needs_agent" });
+    const mixed = { screenshot: true, perception: { source: "vision", region: [0, 0, 1, 1] } };
+    await expect(observe(mixed)).rejects.toHaveProperty("code", "BROWSER_PERCEPTION_INVALID");
+    await expect(invoke("machine.browser.observe", { ...args, ...mixed })).rejects.toHaveProperty(
+      "code",
+      "BROWSER_PERCEPTION_INVALID",
+    );
+    expect(state.captures).toBe(0);
+  }));
+
+test("session grant revoked during screenshot prevents publishing the observation", () =>
+  withPerception(async ({ observe, state, access, revoke, unit }) => {
+    access.onCapture = () => {
+      revoke(unit.id);
+    };
+    await expect(observe()).rejects.toHaveProperty("code", "BROWSER_SESSION_UNAVAILABLE");
+    expect(state.captures).toBe(1);
+  }));
+
+test("perception keeps earlier frames in one document and rejects a scroll during capture", () =>
+  withPerception(async ({ observe, state, access }) => {
+    const first = await observe();
+    expect(first.page.layout).toBeUndefined();
+    const second = await observe({ perception: { source: "vision" } });
+    expect(second.perception.viewId).toBe(first.perception.viewId);
+    expect(second.perception.frame).toBeGreaterThan(first.perception.frame);
+    const historical = await observe(replay(first.perception));
+    expect(historical.perception.frame).toBe(first.perception.frame);
+    expect(historical.perception.details[0]).toMatchObject({ ref: "g1_1", can_act: false });
+    expect(state.captures).toBe(2);
+    // A sticky toolbar may occupy exactly the same rectangle while the
+    // underlying document scrolls between snapshot and screenshot.
+    access.onCapture = () => {
+      access.scrollY += 20;
+    };
+    await expect(observe({ perception: { source: "fused" } })).rejects.toHaveProperty(
+      "code",
+      "BROWSER_PERCEPTION_EXPIRED",
+    );
+    expect(state.captures).toBe(3);
+  }));

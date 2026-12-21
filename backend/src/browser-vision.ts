@@ -1,5 +1,6 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { BrowserPerceptionPool } from "./browser-perception";
 import { randomUuid } from "./legacy/foundation";
 import { FactoryError } from "./legacy/errors";
 import type { FrameConsumer } from "./browser-projection";
@@ -17,6 +18,7 @@ export type VisualCapture = {
 };
 export type VisualSource = {
   check():Promise<void>;
+  currentDocument?():Promise<string>;
   capture():Promise<Uint8Array>;
   captureWithCaptcha?(options?: { region?: "captcha" }):Promise<VisualCapture>;
   subscribe(consumer:FrameConsumer,signal:AbortSignal):Promise<unknown>;
@@ -38,6 +40,9 @@ export class AttemptBrowserVision {
   private readonly directory:string;
   private closed=false;
   private readonly watches=new Map<string,Watch>();
+  readonly perception = new BrowserPerceptionPool((image,width,height)=>({
+    path:this.publish(randomUuid()+".png",image),mediaType:"image/png",width,height,
+  }));
   constructor(mailbox:string) {
     this.directory=join(mailbox,"responses","visual");
     mkdirSync(this.directory,{mode:0o755,recursive:true});
@@ -152,6 +157,7 @@ export class AttemptBrowserVision {
   }
   close() {
     this.closed=true;
+    this.perception.close();
     for (const id of this.watches.keys()) this.unmount(id);
   }
 }

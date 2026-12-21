@@ -828,6 +828,13 @@ export class ManagedBrowser {
     };
     return {
       check:async()=>{await within();},
+      currentDocument:async()=>{
+        const {chrome,sessionId}=await within();
+        const {frameTree}=await chrome.send("Page.getFrameTree",{},sessionId);
+        const {url,loaderId}=frameTree.frame;
+        if(!loaderId || (!unrestricted && new URL(url).origin!==origin))throw denied();
+        return loaderId as string;
+      },
       capture:()=>this.serial(accountId,tabId,async()=>{
         const {chrome,sessionId}=await within();
         const document=async()=>{

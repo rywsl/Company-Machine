@@ -10,6 +10,7 @@ import { browserBatchLimits, browserCapabilities, browserCapabilityOperations, p
 import type { BusinessUnit } from "./models";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import { trackUnitCall } from "./unit-recovery";
+import { perceptionQuery, type BrowserPerceptionHost } from "./browser-perception";
 import { UiExperienceStore, observeUiExperience, type UiExperienceHooks, type UiExperienceMatcher } from "./ui-experience";
 
 export const browserMachineSchema = `
@@ -49,7 +50,7 @@ type CallState = {
 };
 type CallRow = { revision: number; digest: string; state: string };
 type RecipeRow = { id: string; parent_id: string | null; recipe: string };
-type SessionRow = HealthRuleRow & { id: string; config: string; tab_id: string; manually_confirmed: number; direct_grant: number };
+type SessionRow = HealthRuleRow & { id: string; config: string; tab_id: string; manually_confirmed: number; direct_grant: number; grant_version: string };
 
 function restorableEntry(row: SessionRow, spec: LoginSpec, origin: string) {
   if (Number(row.direct_grant) !== 1 || Number(row.manually_confirmed) !== 1 || row.id !== row.tab_id ||
@@ -251,13 +252,19 @@ export class BrowserMachineRuntime {
 
   constructor(private readonly db: StateDatabase | AsyncStateDatabase, private readonly browser: Browser,
     private readonly clock: Clock = new SystemClock(), private readonly matcher?:UiExperienceMatcher,
-    private readonly uiHooks?:UiExperienceHooks) {}
+    private readonly uiHooks?:UiExperienceHooks, private readonly perception?:BrowserPerceptionHost) {}
 
   private async observation(accountId:string,tabId:string,token:string,origin:string,caller:Context["caller"],
-    check:()=>Promise<void>,args:Record<string,unknown>,write:boolean){
+    check:()=>Promise<void>,args:Record<string,unknown>,write:boolean,kind:"session"|"machine",resourceId:string,
+    vision?:AttemptBrowserVision,grantVersion?:string){
     const {businessSystemId,unitId,projectId}=caller;
     await check();
-    if(!projectId || (!this.matcher && !write && args.forAnnotation!==true)){
+    const query=perceptionQuery(args.perception);
+    const explicit=args.perception!==undefined;
+    const wants=!write&&(query.source!=="browser"||query.frame!==undefined);
+    const host=wants&&vision&&projectId&&this.browser.visualSource?this.perception:undefined;
+    if(explicit && (write || (query.frame!==undefined&&args.forAnnotation===true) || (wants && !host)))throw failed("BROWSER_PERCEPTION_DENIED","当前任务没有这项画面读取授权");
+    if(!projectId || (!host && !this.matcher && !write && args.forAnnotation!==true)){
       if(write||args.forAnnotation===true)throw failed("UI_EXPERIENCE_SCOPE_REQUIRED","标注需要当前工位的项目授权");
       const page=await this.browser.perform(accountId,tabId,token,{type:"snapshot"});
       await check();
@@ -267,15 +274,19 @@ export class BrowserMachineRuntime {
     const store=new UiExperienceStore(this.db,scope,check,()=>this.clock.now().toISOString());
     const binding=digest([caller.unitRunId,accountId,tabId,scope]);
     let open=true;
+    let initial:{page:BrowserActionResult;document:string;layout?:number[]}|undefined;
+    let captured: Uint8Array | undefined;
     const read=async()=>{
       await check();
       let document="";
-      const page=await this.browser.perform(accountId,tabId,token,{type:"snapshot",geometry:true},async frame=>{
+      const {layout,...page}=await this.browser.perform(accountId,tabId,token,{type:"snapshot",geometry:true,...(host&&{layout:true})},async frame=>{
         if(new URL(frame.url).origin!==origin || !frame.loaderId)throw failed("UI_EXPERIENCE_PAGE_CHANGED","授权页面已更换");
         document=frame.loaderId;
       });
       await check();
-      return {page,document};
+      const observed={page,document,layout};
+      initial??=observed;
+      return observed;
     };
     const capture=this.browser.visualSource?async()=>{
       if(!open)throw failed("UI_EXPERIENCE_PAGE_CHANGED","本次页面读取已结束");
@@ -285,12 +296,25 @@ export class BrowserMachineRuntime {
       });
       const bytes=await source.capture();
       await check();
+      // Each matcher request still takes a fresh sample. Use its last PNG
+      // for fusion, so an unchanged DOM cannot attach an icon to a later image.
+      if(host && !write) captured=Uint8Array.from(bytes);
       return bytes;
     }:undefined;
     try {
-      const result=await observeUiExperience({store,scope,binding,read,capture,matcher:this.matcher,hooks:this.uiHooks,args,write});
+      // Retained versions cannot inherit current annotations or trigger a fresh
+      // icon sample. The separate public page always describes the live tab.
+      const matcher=query.frame===undefined?this.matcher:undefined;
+      const result=await observeUiExperience({store,scope,binding,read,capture,matcher,hooks:this.uiHooks,args,write});
       await check();
-      return result;
+      if(!host||!vision||!initial||!("page" in result)||!result.page)return result;
+      const perception=await vision.perception.observe({
+        host,scope:Object.freeze({businessSystemId,projectId,unitId,runId:caller.runId,unitRunId:caller.unitRunId,
+          kind,resourceId,accountId,tabId,origin}),initial,page:result.page,check,read,grantVersion,captured,
+        incarnation:()=>this.browser.incarnation(accountId,tabId),
+        source:()=>this.browser.visualSource!(accountId,tabId,origin,async()=>{await check();return true;}),
+      },query,explicit);
+      return perception?{...result,perception}:result;
     } finally { open=false; }
   }
 
@@ -303,7 +327,7 @@ export class BrowserMachineRuntime {
         ? `JSON_UNQUOTE(JSON_EXTRACT(ticket.config,'$.${key}'))` : `json_extract(ticket.config,'$.${key}')`;
     const cardKey = this.db.dialect === "mysql" ? "CONCAT('browser-auth:',ticket.id)" : "('browser-auth:' || ticket.id)";
     return {
-      sql: `SELECT ticket.id,ticket.config,ticket.tab_id,h.rule_json,h.revision_id,
+      sql: `SELECT ticket.id,ticket.config,ticket.tab_id,h.rule_json,h.revision_id,grant_row.updated_at AS grant_version,
         CASE WHEN ticket.id=signal.id AND ticket.status='applied' AND ticket.tab_id=ticket.id
           AND signal.source='resource_dispatch' AND signal.requested_action='browser.authorization.request'
           AND signal.status='resolved' AND signal.required_resource=grant_row.binding_name
@@ -446,7 +470,10 @@ export class BrowserMachineRuntime {
   }
 
   async operatorSession(op: string, args: Record<string, unknown>, caller: Context["caller"], active: () => Promise<boolean>, vision?:AttemptBrowserVision) {
-    const unavailable = (reason = "当前 Operator 没有此登录会话的有效授权") => failed("BROWSER_SESSION_UNAVAILABLE", reason);
+    const unavailable = (reason = "当前 Operator 没有此登录会话的有效授权") => {
+      vision?.perception.invalidate(caller.unitRunId, "session", typeof args.sessionId==="string" ? args.sessionId : undefined);
+      return failed("BROWSER_SESSION_UNAVAILABLE", reason);
+    };
     if (!await active()) throw unavailable();
     const { sql, parameters } = this.sessions(caller);
     if (op === "browser.session.list") {
@@ -483,12 +510,15 @@ export class BrowserMachineRuntime {
     const check = async () => {
       const current = await find();
       if (!await active() || current?.tab_id !== tabId || current.config !== row.config ||
+        (this.perception && vision && current.grant_version !== row.grant_version) ||
         Number(current.manually_confirmed) !== Number(row.manually_confirmed) ||
         (entry && !restorableEntry(current,spec,origin))) throw unavailable();
     };
     await check();
     if (op === "browser.session.capabilities" || op === "browser.capabilities") return browserCapabilities(this.browser as ManagedBrowser, "browser.session");
     const observing = op === "browser.session.observe";
+    if (observing && args.screenshot === true && args.perception !== undefined)
+      throw failed("BROWSER_PERCEPTION_INVALID","截图与画面回读请分开请求");
     const cold = observing && await this.browser.hasLiveAuthorizationTab?.(accountId,tabId) === false;
     let onGrantedOrigin = false;
     let tabMissing = false;
@@ -598,7 +628,7 @@ export class BrowserMachineRuntime {
       if(observing || annotating) {
         if(annotating && spec.projectId!==caller.projectId)throw unavailable();
         return await this.observation(accountId,tabId,lease.token,origin,
-          spec.projectId===caller.projectId?caller:{...caller,projectId:undefined},check,args,annotating);
+          spec.projectId===caller.projectId?caller:{...caller,projectId:undefined},check,args,annotating,"session",sessionId,vision,row.grant_version);
       }
       await trackInteractive();
       const page = await this.browser.perform(accountId, tabId, lease.token, action);
@@ -644,9 +674,14 @@ export class BrowserMachineRuntime {
     const { machine, caller, requestId } = context;
     const definition = browserMachineDefinition(machine);
     if (!definition || !this.browser.hasAccount(definition.accountId)) throw failed("BROWSER_MACHINE_ACCOUNT_REQUIRED", "网页 Machine 需要可用的浏览器账号");
-    if (!await context.active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
-    if (op === "machine.browser.capabilities") return browserCapabilities(this.browser as ManagedBrowser, "machine.browser");
     const callId = digest({ machine: machine.id, caller: caller.unitRunId, requestId });
+    if (!await context.active()) {
+      context.vision?.perception.invalidate(caller.unitRunId,"machine",callId);
+      throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
+    }
+    if (op === "machine.browser.capabilities") return browserCapabilities(this.browser as ManagedBrowser, "machine.browser");
+    if (op === "machine.browser.observe" && args.screenshot === true && args.perception !== undefined)
+      throw failed("BROWSER_PERCEPTION_INVALID","截图与画面回读请分开请求");
     if (this.running.has(callId)) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 正在处理这次调用");
     this.running.add(callId);
     try {
@@ -686,6 +721,7 @@ export class BrowserMachineRuntime {
       state = next;
     };
     if (state.phase === "completed") {
+      context.vision?.perception.invalidate(caller.unitRunId,"machine",callId);
       if (state.candidate) await this.promote(machine.id, state.recipeId, state.headGeneration, state.candidate);
       return { status: "completed" as const, output: state.output! };
     }
@@ -800,6 +836,7 @@ export class BrowserMachineRuntime {
       const recipeId = candidate ? digest({ parent: state.recipeId, recipe: candidate }) : state.recipeId;
       const output = { verified: true as const, recipeId, tabId: state.tabId };
       await save({ ...state, phase: "completed", output, candidate });
+      context.vision?.perception.invalidate(caller.unitRunId,"machine",callId);
       const promoted = candidate ? await this.promote(machine.id, state.recipeId, state.headGeneration, candidate) === recipeId : undefined;
       return { status: "completed" as const, output, ...(candidate && { promoted }) };
     };
@@ -850,9 +887,23 @@ export class BrowserMachineRuntime {
         return { ...halted(state.reason ?? "page-change"), batch };
       }
       if (op === "machine.browser.observe" || op==="machine.browser.annotate") {
+        // Rebinding an account or a cross-system Machine rotates the
+        // workspace even if the tab and the request ID are unchanged.
+        const grants = async () => {
+          const rows = await this.db.query<{unit_id:string;binding_name:string;updated_at:string}>(
+            `SELECT unit_id,binding_name,updated_at FROM business_resource_grants
+             WHERE revoked_at IS NULL AND ((unit_id=? AND kind='browser_account' AND resource_id=?)
+               OR (unit_id=? AND kind='machine' AND resource_id=?))
+             ORDER BY unit_id,binding_name`).all(machine.id,accountId,caller.unitId,machine.id);
+          return digest(rows);
+        };
+        const version = this.perception && context.vision && op==="machine.browser.observe" ? await grants() : undefined;
         const result=await this.observation(accountId,state.tabId,lease.token,origin,caller,async()=>{
-          if(!await callAllowed())throw failed("BROWSER_MACHINE_BUSY","网页 Machine 检查点已变更");
-        },args,op==="machine.browser.annotate");
+          if(!await callAllowed() || (version && version!==await grants())) {
+            context.vision?.perception.invalidate(caller.unitRunId,"machine",callId);
+            throw failed("BROWSER_MACHINE_BUSY","网页 Machine 检查点已变更");
+          }
+        },args,op==="machine.browser.annotate","machine",callId,context.vision,version);
         const captcha="page" in result ? result.page?.captcha : undefined;
         return { ...halted(state.reason ?? "page-change"), ...result, ...(captcha ? {captcha} : {}) };
       }

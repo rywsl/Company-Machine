@@ -224,6 +224,7 @@ export function browserPage(target) {
     capabilities: () => call("capabilities"),
     step,
     snapshot: async () => (await call("observe")).page,
+    observe: perception => call("observe", perception === undefined ? {} : { perception }),
     annotationBasis: () => call("observe", { forAnnotation: true }),
     annotate: async (annotation, { annotationVersion, index } = {}) =>
       (await call("annotate", { annotation, annotationVersion, index })).annotation,

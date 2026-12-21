@@ -281,3 +281,48 @@ test("browser SDK binds annotation versions to the authorized session and origin
   expect(seen[2].args).toMatchObject({machineId:"machine",requestId:"r",input:{original:true},annotation:{revoke:true}});
   expect(output.result).toMatchObject({status:"candidate"});
 });
+
+test("browser SDK preserves page snapshots and rereads perception within the original session or paused Machine call", { timeout: 15_000 }, async () => {
+  const seen: CtlRequest[] = [];
+  const output = await guest(`
+    import { strict as assert } from "node:assert";
+    const target = { machineId: "draft", requestId: "original", input: { part: 7 } };
+    const machine = browserPage(target);
+    target.input.part = 8;
+    for (const client of [browserPage({ sessionId: "approved" }), machine]) {
+      const observation = await client.observe();
+      const { frame, viewId, source } = observation.perception;
+      assert.equal(source, "fused");
+      assert.equal(observation.page.title, "Draft");
+      if (client === machine) assert.equal(observation.status, "needs_agent");
+      const replay = await client.observe({ source: "vision", frame, viewId, details: true });
+      assert.deepEqual(replay.perception, { source: "vision", frame, viewId, details: [{ ref: "g1_1" }] });
+      assert.deepEqual(await client.snapshot(), observation.page);
+    }
+    await assert.rejects(machine.observe(), /no longer paused/);
+    script.finish({ status: "completed", result: { checked: true } });
+  `, request => {
+    seen.push(request);
+    const machine = request.op === "machine.browser.observe";
+    const viewId = machine ? "22222222-2222-4222-8222-222222222222" : "11111111-1111-4111-8111-111111111111";
+    return {
+      ...(machine && { status: seen.length === 7 ? "completed" : "needs_agent" }),
+      page: { title: "Draft" },
+      perception: { frame: 17, viewId, ...(request.args.perception
+        ? { source: "vision", details: [{ ref: "g1_1" }] } : { source: "fused" }) },
+    };
+  });
+  const session = { sessionId: "approved" };
+  const machine = { machineId: "draft", requestId: "original", input: { part: 7 } };
+  const read = (viewId: string) => ({ source: "vision", frame: 17, viewId, details: true });
+  expect(seen.map(({ op, args }) => ({ op, args }))).toEqual([
+    { op: "browser.session.observe", args: session },
+    { op: "browser.session.observe", args: { ...session, perception: read("11111111-1111-4111-8111-111111111111") } },
+    { op: "browser.session.observe", args: session },
+    { op: "machine.browser.observe", args: machine },
+    { op: "machine.browser.observe", args: { ...machine, perception: read("22222222-2222-4222-8222-222222222222") } },
+    { op: "machine.browser.observe", args: machine },
+    { op: "machine.browser.observe", args: machine },
+  ]);
+  expect(output.result).toEqual({ checked: true });
+});
