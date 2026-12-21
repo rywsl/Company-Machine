@@ -129,7 +129,7 @@ const ownerSql = `FROM business_units AS unit
 type Execution = { runId: string; unitRunId: string };
 // Bind the SQL check to the same running attempt as the mailbox. Its transient
 // identifiers deliberately do not enter the durable experience partition.
-const runningOwner = ` AND unit.status='running' AND EXISTS (
+const runningOwner = `unit.status='running' AND EXISTS (
   SELECT 1 FROM unit_runs AS attempt JOIN business_runs AS execution ON execution.id=attempt.run_id
   WHERE attempt.unit_id=unit.id AND execution.business_system_id=unit.business_system_id
     AND execution.id=? AND attempt.id=? AND execution.status='running' AND attempt.status='running')`;
@@ -151,7 +151,12 @@ class ScopedExperienceStore<S extends Owner> {
     this.owner = [this.scope.businessSystemId, this.scope.projectId, this.scope.unitId];
     if (this.owner.some((v) => !v)) throw reject();
     this.partition = digest([...this.owner, ...namespace(this.scope)]);
-    this.ownerSql = ownerSql + (execution ? runningOwner : " AND unit.status='ready'");
+    // Browser sessions also support an authorized ready unit before dispatch.
+    // A desktop mailbox always requires a live claim.
+    const readyOwner = "unit.status='ready'";
+    const condition = !execution ? readyOwner
+      : "origin" in scope ? `(${readyOwner} OR (${runningOwner}))` : runningOwner;
+    this.ownerSql = ownerSql + " AND " + condition;
     if (execution) {
       if (!execution.runId || !execution.unitRunId) throw reject();
       this.owner.push(execution.runId, execution.unitRunId);
@@ -247,11 +252,11 @@ export class UiExperienceStore extends ScopedExperienceStore<UiExperienceScope> 
     return this.persist(value, evidence, approve);
   }
 
-  constructor(db: Db, scope: UiExperienceScope, check: () => Promise<void>, now: () => string) {
+  constructor(db: Db, scope: UiExperienceScope, check: () => Promise<void>, now: () => string, execution?: Execution) {
     super(db, scope, check, now, ({ origin }) => {
       if (!origin || new URL(origin).origin !== origin) throw reject();
       return [origin];
-    });
+    }, execution);
   }
 }
 

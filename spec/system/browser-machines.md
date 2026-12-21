@@ -194,6 +194,8 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 
 MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_experience` 表。每条经验以调用方的业务系统、项目、工位、站点来源和经验 ID 隔离，永久清除业务系统时一并清理。通过其他系统的 Machine 访问网页时仍按原调用工位分区。没有项目的调用方保留原有观察能力，不能创建项目标注。
 
+已授权网页会话保留工位处于 `ready` 时的读写规则。工位开始执行后，受管会话和暂停等待 Agent 的网页 Machine 使用调用者的 `runId` 和 `unitRunId`。读写经验时在同一条数据库语句中核对活动系统、项目、运行中的工位、所属业务运行和本次领取的工位运行，并在异步步骤前后复核任务及页面授权。更换运行不会改变经验分区。
+
 1. 在有效的 `browser.session.observe` 或待 Agent 处理的 `machine.browser.observe` 上指定 `forAnnotation: true`。返回的 `annotationVersion` 绑定当前调用、标签页、文档、可见控件和视口。截图和监听不发布经验。SDK 使用 `browserPage(target).annotationBasis()` 取得依据。
 2. 通过同一范围的 `browser.session.annotate` 或 `machine.browser.annotate` 提供 `annotationVersion`、从零开始的 `index` 和 `annotation`。标注含 `id`、`revision`、`kind`、`semanticKey`、`label`、`context`、`meaning`、`verify`。类别为 `tool` 或 `situation`。新建时修订为零，更正时传当前修订，条件写入只有一个竞争者成功。SDK 使用 `annotate(annotation, { annotationVersion, index })`。撤销传 `{id, revision, revoke: true}`，清空正文与原型，保留撤销版本。撤销后的 ID 不能再次使用。
 3. 新标注默认是候选。宿主通过应用选项 `uiExperience.approve` 显式复核后才是已验证经验。输入端不能传入验证状态、向量、选择器或任意控件坐标。仅存可复用的语义摘要、匹配摘要与可选的 160 字节原型。不得提交页面正文、账号资料或凭据。结构匹配以路径及唯一控件的选择器、标签和角色生成摘要，不保存原选择器与截图。
@@ -212,7 +214,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 
 宿主可以直接构造 `DesktopExperienceStore(db, scope, check, now)`。这项接口只负责存取经验，不开放桌面会话、输入或服务路由。宿主从已有授权确定 `businessSystemId`、`projectId`、`unitId` 和 `surfaceId`。最后一项是跨会话稳定的应用或工作区标识，长度为 1 至 128 个 ASCII 字符，以字母或数字开头，后续还允许点、下划线和连字符。宿主应在切换应用时重新绑定，不能由 Agent 指定分区或用网络地址代替应用标识。
 
-1. 同步和异步仓储共用 `ui_experience`。桌面分区的摘要输入为 `[businessSystemId, projectId, unitId, "desktop", surfaceId]`，网页继续使用原来的四项输入，末项为 `origin`。两者均要求系统处于活动状态、项目归属匹配且调用工位是 Operator。直接调用桌面仓储时省略第五个参数，与网页仓储一样要求工位为 `ready`。Operator 的桌面邮箱路径传入第五个参数 `{runId, unitRunId}`，要求工位、所属业务运行和该工位在该运行中的指定 UnitRun 均为 `running`，并用 `active()` 核验当前领取权。运行标识只用于授权校验，不改变经验分区。宿主注入的 `check()` 在授权无效时必须抛错。读写前后均检查权限，写入前在取证和复核后再次检查。永久清理业务系统时同时清除两种分区。
+1. 同步和异步仓储共用 `ui_experience`。桌面分区的摘要输入为 `[businessSystemId, projectId, unitId, "desktop", surfaceId]`，网页继续使用原来的四项输入，末项为 `origin`。两者均要求系统处于活动状态、项目归属匹配且调用工位是 Operator。直接调用桌面或网页仓储时省略第五个参数，均要求工位为 `ready`。Operator 的桌面邮箱路径传入第五个参数 `{runId, unitRunId}`，要求工位、所属业务运行和该工位在该运行中的指定 UnitRun 均为 `running`，并用 `active()` 核验当前领取权。运行标识只用于授权校验，不改变经验分区。宿主注入的 `check()` 在授权无效时必须抛错。读写前后均检查权限，写入前在取证和复核后再次检查。永久清理业务系统时同时清除两种分区。
 2. `save(value, evidence, approve?)` 使用 5.5 的标注、条件修订和撤销格式。宿主从当前授权区域提取证据，`evidence()` 必须同时提供 160 字节的 `Uint8Array` 原型 `prototype` 和由 64 个小写十六进制字符组成的上下文摘要 `iconGroup`。经授权的桌面宿主可同时提供 144 字节的 `Uint8Array` 外围描述符 `surround`，用于区分周边布局不同的同形图案。只允许宿主取证，网页和 Agent 参数不能提供。描述符随修订一并替换并在撤销时清空。使用这项依据的记录须复核当前外围，视野不足或缺少比较能力时不传播。桌面不接受网页结构锚点 `anchor`。工具和情境都需要视觉证据，纯文字情境不适用。撤销时跳过取证并清空载荷，保留修订号。
 3. 绑定观测版本的宿主使用 `saveObserved(value, evidence, approve, stillCurrent)`。完成异步审批和最后一次授权检查后，在提交条件写入之前同步复查原始帧、代次、租约和证据。回调必须明确返回布尔值 true。版本已切换、缺少证据或返回 Promise 时不提交。这个检查只覆盖提交 SQL 前的版本，宿主仍需串行管理采集和写入。
 4. 新建默认保存为候选，只有宿主的 `approve(scope, entry)` 明确返回 `true` 才可成为已验证记录。候选不能覆盖已验证记录，撤销后不能复活。`candidates()` 仅向宿主返回该分区最近更新的 256 条已验证记录。宿主负责核对当前上下文、图标匹配结果和修订，仅向调用者提供命中的语义说明，不传递原型或赋予操作权限。
@@ -308,6 +310,8 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 - 验收：`backend/tests/desktop-experience.test.ts#sync desktop experience persists approved evidence and isolates surfaces through revocation and purge`
 - 验收：`backend/tests/desktop-experience.test.ts#async desktop experience persists approved evidence and isolates surfaces through revocation and purge`
 - 验收：`backend/tests/ui-experience.test.ts#Operator session and paused Machine share authorized observations but not write authority from tool arguments`
+- 验收：`backend/tests/ui-experience.test.ts#Browser experience follows the exact running Operator and stops on pause on SQLite`
+- 验收：`backend/tests/ui-experience.test.ts#Browser experience follows the exact running Operator and stops on pause on async SQLite`
 - 验收：`backend/tests/ui-experience.test.ts#read checks revision again after model inference and rejects a different document`
 - 验收：`backend/tests/ui-experience.test.ts#missing geometry never triggers extraction and lost authorization prevents publication`
 - 验收：`backend/tests/ui-experience.test.ts#conflicting verified tool meanings stay hidden without suppressing independent situation hints`

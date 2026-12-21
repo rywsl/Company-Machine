@@ -271,7 +271,9 @@ export class BrowserMachineRuntime {
       return {page};
     }
     const scope={businessSystemId,unitId,projectId,origin};
-    const store=new UiExperienceStore(this.db,scope,check,()=>this.clock.now().toISOString());
+    const store=new UiExperienceStore(this.db,scope,check,()=>this.clock.now().toISOString(),{
+      runId:caller.runId,unitRunId:caller.unitRunId,
+    });
     const binding=digest([caller.unitRunId,accountId,tabId,scope]);
     let open=true;
     let initial:{page:BrowserActionResult;document:string;layout?:number[]}|undefined;

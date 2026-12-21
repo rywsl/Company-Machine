@@ -11,7 +11,8 @@ import { closeAsyncStorage, createAsyncStorageProviders } from "../src/storage-f
 import { BrowserMachineRuntime } from "../src/browser-machine";
 import { ManagedBrowser } from "../src/managed-browser";
 import { operatorMachines } from "../src/operator-machines";
-import { AuthoredMachineRuntime, syncAuthoredMachineState } from "../src/authored-machine";
+import { AuthoredMachineRuntime, asyncAuthoredMachineState, syncAuthoredMachineState } from "../src/authored-machine";
+import { createUnitRunOwner } from "../src/unit-run-owner";
 import { purgeAsyncBusinessRows, purgeBusinessRows } from "../src/business-purge";
 import { UiExperienceStore, matchVerifiedStructure, type UiExperienceMatcher } from "../src/ui-experience";
 
@@ -199,26 +200,160 @@ for (const mode of ["sync", "async"] as const) {
   });
 }
 
+async function draftMachine(store: Store, { scope, unit }: Awaited<ReturnType<typeof setup>>) {
+  const machine = await store.createBusinessUnit({
+    id: "draft-machine",
+    businessSystemId: scope.businessSystemId,
+    projectId: scope.projectId,
+    name: "Draft",
+    kind: "machine",
+    status: "ready",
+    machineRef: "browser://machine/draft-machine",
+    metadata: { browserMachine: { accountId: "profile", entryUrl: origin + "/business", access: "system" } },
+  });
+  await store.db
+    .query(
+      `INSERT INTO business_resource_grants(unit_id,binding_name,kind,resource_id,updated_at)
+      VALUES (?,'DRAFT','browser_account','profile',?)`,
+    )
+    .run(machine.id, unit.updatedAt);
+  return machine;
+}
+
+async function exerciseClaim(store: Store) {
+  const fixture = await setup(store);
+  const { unit, caller, sessionId, system } = fixture;
+  const machine = await draftMachine(store, fixture);
+  const { browser, state } = pageFixture();
+  const runtime = new BrowserMachineRuntime(store.db, browser, undefined, matchVerifiedStructure, {
+    approve: approved,
+  });
+  const session =
+    (identity: typeof caller) =>
+    (op: string, args = {}): Promise<any> =>
+      runtime.operatorSession("browser.session." + op, { sessionId, ...args }, identity, approved);
+  const ready = session(caller);
+  const header = await ready("observe", { forAnnotation: true });
+  const context = { ...record, kind: "situation", id: "selection" };
+  const proposal = (annotationVersion: string, annotation = record) => ({ annotationVersion, index: 0, annotation });
+  const receipt = (id: string, revision: number) => ({ annotation: { id, revision, status: "verified" } });
+  expect(await ready("annotate", proposal(header.annotationVersion, context))).toEqual(receipt(context.id, 1));
+  const initial = { ...context, revision: 1, status: "verified" };
+  expect((await ready("observe")).page.elements[0].annotations).toEqual([initial]);
+
+  const owner = createUnitRunOwner();
+  const run =
+    store instanceof SqliteStore
+      ? store.createBusinessRun(system.id)!
+      : await store.createBusinessRun({ businessSystemId: system.id });
+  const attempt =
+    store instanceof SqliteStore
+      ? store.claimUnitRun(run.id, unit.id, "session", owner)!
+      : (await store.claimUnitRun(run.id, unit.id, owner.token))!;
+  expect(attempt.status).toBe("running");
+  expect((await store.getBusinessUnit(unit.id))?.status).toBe("running");
+  const active = () =>
+    store instanceof SqliteStore
+      ? store.ownsRunningUnitRun(attempt.id, owner.token)
+      : store.ownsUnitRunClaim(attempt.id, owner.token);
+  expect(await active()).toBe(true);
+  const authored = new AuthoredMachineRuntime({
+    provider: () => {
+      throw Error("unexpected container");
+    },
+    prepareSources: async () => undefined,
+    state: store instanceof SqliteStore ? syncAuthoredMachineState(store.db) : asyncAuthoredMachineState(store.db),
+    browser: runtime,
+  });
+  const invoke = operatorMachines(authored, store, unit, attempt, owner.token, active, () => {})!;
+  const call = (op: string, args: Record<string, unknown>): Promise<any> => invoke(op, args, crypto.randomUUID());
+  const observe = () => call("browser.session.observe", { sessionId, forAnnotation: true });
+  const live = await observe();
+  expect(live.page.elements[0].annotations).toEqual([initial]);
+  expect(live.annotationVersion).not.toBe(header.annotationVersion);
+  expect(await call("browser.session.annotate", { sessionId, ...proposal(live.annotationVersion) })).toEqual(
+    receipt(record.id, 1),
+  );
+  const verified = { ...record, status: "verified", revision: 1 };
+  expect((await observe()).page.elements[0].annotations).toContainEqual(verified);
+
+  const args = { machineId: machine.id, requestId: "running-lesson" };
+  expect(await call("machine.call", args)).toMatchObject({ status: "needs_agent" });
+  const paused = await call("machine.browser.observe", { ...args, forAnnotation: true });
+  expect(paused.status).toBe("needs_agent");
+  expect(paused.page.elements[0].annotations).toContainEqual(verified);
+  const edit = { ...record, revision: 1, label: "检查属性" };
+  expect(
+    await call("machine.browser.annotate", { ...args, ...proposal(paused.annotationVersion, edit) }),
+  ).toMatchObject(receipt(record.id, 2));
+  const retained = (await observe()).page.elements[0].annotations;
+  expect(retained).toHaveLength(2);
+  expect(retained).toContainEqual(initial);
+  expect(retained).toContainEqual({ ...edit, status: "verified", revision: 2 });
+
+  const identity = { ...caller, runId: run.id, unitRunId: attempt.id };
+  const revoke = { annotation: { id: record.id, revision: 2, revoke: true } };
+  // Even if the outer tab grant stays valid, the SQL fence must still protect
+  // every read and write. Each probe gets a fresh version for its own caller.
+  async function denied(request: typeof identity) {
+    const probe = session(request);
+    const view = await probe("observe", { forAnnotation: true });
+    expect(view.page.elements[0].annotations).toBeUndefined();
+    expect(view.annotationVersion).toBeString();
+    for (const input of [
+      proposal(view.annotationVersion, { ...record, id: "unbound" }),
+      proposal(view.annotationVersion, { ...record, revision: 2 }),
+      revoke,
+    ])
+      await expect(probe("annotate", input)).rejects.toHaveProperty("code", "UI_EXPERIENCE_CONFLICT");
+  }
+  await denied({ ...identity, runId: crypto.randomUUID() });
+  await denied({ ...identity, unitRunId: crypto.randomUUID() });
+  expect((await observe()).page.elements[0].annotations).toEqual(retained);
+  expect((await store.pauseBusinessRun(run.id))?.status).toBe("paused");
+  expect(await active()).toBe(false);
+  await expect(observe()).rejects.toHaveProperty("code", "AUTHORED_MACHINE_CALL_ENDED");
+  await expect(call("browser.session.annotate", { sessionId, ...revoke })).rejects.toHaveProperty(
+    "code",
+    "AUTHORED_MACHINE_CALL_ENDED",
+  );
+  await expect(call("machine.browser.observe", args)).rejects.toHaveProperty("code", "AUTHORED_MACHINE_CALL_ENDED");
+  await denied(identity);
+  expect(state.captures).toBe(0);
+  expect(state.inputs).toBe(0);
+}
+
+async function runClaim(asyncMode: boolean) {
+  const root = mkdtempSync(join(tmpdir(), "mao-browser-claim-"));
+  const path = join(root, "state.db");
+  const storage = asyncMode
+    ? createAsyncStorageProviders({
+        root,
+        env: { FACTORY_ROOT: root, MAO_STORAGE_MODE: "local", BUSINESS_DB_PATH: path },
+      })
+    : undefined;
+  try {
+    const store = storage ? await openAsyncBusinessStore(storage) : new SqliteStore(path, path);
+    try {
+      await exerciseClaim(store);
+    } finally {
+      await store.close();
+    }
+  } finally {
+    if (storage) await closeAsyncStorage(storage);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("Browser experience follows the exact running Operator and stops on pause on SQLite", () => runClaim(false));
+test("Browser experience follows the exact running Operator and stops on pause on async SQLite", () => runClaim(true));
+
 test("Operator session and paused Machine share authorized observations but not write authority from tool arguments", async () => {
   const store = new SqliteStore(":memory:", ":memory:");
   try {
-    const { scope, unit, sessionId, caller } = await setup(store);
-    const machine = store.createBusinessUnit({
-      id: "draft-machine",
-      businessSystemId: scope.businessSystemId,
-      projectId: scope.projectId,
-      name: "Draft",
-      kind: "machine",
-      status: "ready",
-      machineRef: "browser://machine/draft-machine",
-      metadata: { browserMachine: { accountId: "profile", entryUrl: origin + "/business", access: "system" } },
-    });
-    store.db
-      .query(
-        `INSERT INTO business_resource_grants(unit_id,binding_name,kind,resource_id,updated_at)
-      VALUES (?,'DRAFT','browser_account','profile',?)`,
-      )
-      .run(machine.id, unit.updatedAt);
+    const fixture = await setup(store);
+    const { unit, sessionId, caller } = fixture;
+    const machine = await draftMachine(store, fixture);
     const { browser, state } = pageFixture();
     let approve = false;
     const runtime = new BrowserMachineRuntime(store.db, browser, undefined, matchVerifiedStructure, {

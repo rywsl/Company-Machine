@@ -57,7 +57,7 @@ Take `viewId` and `frame` from the returned `perception` and call `await tab.obs
 
 Rereading a frame neither extends retention nor attaches current annotations to old frames. Stay within the same attempt, session or paused call, tab and document. On `BROWSER_PERCEPTION_EXPIRED`, observe again. On `BROWSER_PERCEPTION_DENIED`, stop requesting restricted evidence. Never use a historical frame to annotate a current control or confirm a business result.
 
-When the host enables UI experience, `page.elements[i].annotations` can include approved guidance for the current system, project, Operator unit and site. Verify the actual business result separately. Reading these hints sends no notification and performs no input.
+When the host enables UI experience, `page.elements[i].annotations` can include approved guidance for the current system, project, Operator unit and site. A later authorized attempt can reuse these records. During execution, access is bound to the current claim and stops on pause. Verify the actual business result separately. Reading these hints sends no notification and performs no input.
 
 The host may enable Rust icon matching with a trusted native library. Approve pixel access separately from accepting the guidance. Only allow clearly bounded icons that can be isolated from private page content. A moved icon may still match. Inspect the current page when interpretations conflict or the available evidence is insufficient.
 
