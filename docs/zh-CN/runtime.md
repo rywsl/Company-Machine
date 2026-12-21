@@ -170,7 +170,9 @@ Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查�
 
 只有 `experience: "write"` 允许提交、纠正或撤销。新建或更正前，请在取得写入权限后重新观察。用 `await desk.annotate(annotation, {viewId, frame, target})`，其中 `target` 是最新精确帧中已展示的 `objects[i].ref` 或 `details[i].ref`。直接调用邮箱时发送 `desktop.annotate` 和 `{surfaceId, viewId, frame, target, annotation}`。标注字段与[网页标注](../../spec/system/browser-machines.md#55-读取时附带控件经验)一致，只写可复用的用途、条件和核验方法。新建用 `revision: 0`，更正用当前修订号并重新核对画面。回执为 `{id, revision, status}`。宿主通过 `approveExperience` 明确批准后，记录才可作为 `verified` 回填。保留为 `candidate` 的记录不能覆盖已核准的经验。撤销用 `await desk.annotate({id, revision, revoke: true})`，无需帧号或目标。撤销后的 ID 不能复用。
 
-宿主通过 `DesktopExperienceStore` 按业务系统、项目、工位和稳定的 `surfaceId` 跨会话保存经验。切换应用时须重新核验授权。用 `saveObserved` 在写入前复核画面版本。授权覆盖图标周围时，宿主还可保存外围描述符 `surround`，读取时须同时匹配外围布局。只有图标原型和上下文摘要齐备且经过复核的记录才会出现在匹配候选中。不同应用及网页的记录分别保存。详见[桌面经验分区](../../spec/system/browser-machines.md#57-桌面宿主的经验分区)。
+如果视频中的装饰图案被误识别为控件，确认后可用同一写入方式提交 `kind: "hallucination"`，说明适用场景及复核方法。仅桌面支持，宿主会话须显式启用 `supportsNegative: true` 并核对当前图标、上下文及外围布局。审核通过且匹配唯一时，当前观察会隐藏误检行，`perception.suppressed_count` 给出本次隐藏数量。与正向经验冲突的行、有子节点或挂载细节的容器仍然可见。隐藏引用不能用于新标注。发现误判时用原记录的 ID 和当前修订撤销，再复读画面。历史和获准的区域裁图仍然可用。
+
+宿主通过 `DesktopExperienceStore` 按业务系统、项目、工位和稳定的 `surfaceId` 跨会话保存经验。切换应用时须重新核验授权。用 `saveObserved` 在写入前复核画面版本。授权覆盖图标周围时，宿主还可保存外围描述符 `surround`，读取时须同时匹配外围布局。误检反馈必须提供此描述符。只有图标原型和上下文摘要齐备且经过复核的记录才会出现在匹配候选中。不同应用及网页的记录分别保存。详见[桌面经验分区](../../spec/system/browser-machines.md#57-桌面宿主的经验分区)。
 
 调研公开 HTTPS 页面时，Operator 可以省略 `accountId` 调用 `browser.research.open`，将返回的 `id` 用作 `sessionId`。通过 `browser.research.step` 执行顶层页面脚本时，从 `value` 读取当次结果，默认上限 512 KiB。请让脚本同时返回页面网址、稳定条目标识和可核对的链接。只有页面明确显示回复关系时才记录父项，避免按显示顺序猜测。页面跳转或重新加载时，先重新观察，核对上次操作是否生效。指定账号、指定页面框架或使用 CDP 时只返回快照。完成后调用 `browser.research.close`。
 

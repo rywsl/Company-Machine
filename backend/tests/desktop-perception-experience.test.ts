@@ -16,6 +16,7 @@ const tool = {
   verify: "核对标题",
 };
 const detail = { ...tool, id: "hint", kind: "situation", meaning: "面板已展开" };
+const negative = { ...tool, id: "video-mark", kind: "hallucination", meaning: "视频画面内的装饰标记" };
 function fixture() {
   const store = new SqliteStore(":memory:", ":memory:");
   const system = store.createBusinessSystem({ name: "Layout" });
@@ -57,10 +58,15 @@ function fixture() {
     beforeReturn: async () => {},
     hits: [] as any[],
     duplicate: false,
+    supportsNegative: false,
+    child: false,
+    matchedIds: [] as string[],
+    pixels: true,
+    surround: new Uint8Array(144) as Uint8Array | undefined,
   };
   const host: DesktopPerceptionHost = {
     async authorize() {
-      return { generation: state.generation, pixels: true, experience: state.experience };
+      return { generation: state.generation, pixels: state.pixels, experience: state.experience };
     },
     async capture() {
       return { width: 16, height: 12, rgb: new Uint8Array(16 * 12 * 3), sequence: ++state.sequence };
@@ -71,6 +77,9 @@ function fixture() {
     open() {
       let n = 0;
       return {
+        get supportsNegative() {
+          return state.supportsNegative ? true as const : undefined;
+        },
         observe: () => ++n,
         inspect(frame, source, details) {
           const row = { ref: "r1", box: state.box, role: "pane", source, agreement: "vision_only" };
@@ -81,15 +90,16 @@ function fixture() {
             height: 12,
             quality: state.quality,
             keyframes: [],
-            objects: state.duplicate ? [row, row] : [row],
+            objects: state.duplicate ? [row, row] : state.child ? [row, { ...row, ref: "r2", parent: "r1" }] : [row],
             ...(details && { details: [{ ref: "g" + frame + "_1", box: [2, 2, 5, 5], score: 0.96 }] }),
           };
         },
         experienceEvidence() {
           state.samples++;
-          return { prototype: state.bytes, iconGroup: "f".repeat(64), surround: new Uint8Array(144) };
+          return { prototype: state.bytes, iconGroup: "f".repeat(64), surround: state.surround };
         },
         async matchExperience({ candidates }) {
+          state.matchedIds = candidates.map((note) => note.id);
           for (const c of candidates) c.meaning = "host-only";
           await state.beforeReturn();
           return state.hits;
@@ -113,7 +123,8 @@ function fixture() {
     here,
     state,
     clock,
-    async revokeElsewhere() {
+    host,
+    async revokeElsewhere(id = detail.id) {
       const other = new DesktopPerceptionPool(() => {
         throw Error("no image");
       }, clock);
@@ -121,7 +132,7 @@ function fixture() {
         await other.annotate(
           host,
           caller,
-          { surfaceId, annotation: { id: detail.id, revision: 1, revoke: true } },
+          { surfaceId, annotation: { id, revision: 1, revoke: true } },
           active,
           store.db,
         );
@@ -190,6 +201,128 @@ test("desktop annotations require current published targets and explicit write a
       "DESKTOP_PERCEPTION_EXPIRED",
     );
     expect((await read()).annotation_count).toBe(0);
+  } finally {
+    close();
+  }
+});
+
+test("desktop hallucinations require explicit host capability and leave raw evidence intact", async () => {
+  const { read, write, here, state, host, close } = fixture();
+  try {
+    const frame = here(await read({ details: true }));
+    const request = { ...frame, target: "g1_1", annotation: negative };
+    await expect(write(request)).rejects.toHaveProperty("code", "DESKTOP_PERCEPTION_DENIED");
+    state.supportsNegative = true;
+    const review = host.approveExperience;
+    delete host.approveExperience;
+    await expect(write(request)).rejects.toHaveProperty("code", "DESKTOP_PERCEPTION_DENIED");
+    host.approveExperience = review;
+    expect(state.samples).toBe(0);
+    state.surround = undefined;
+    await expect(write(request)).rejects.toHaveProperty("code", "UI_EXPERIENCE_NO_EVIDENCE");
+    state.surround = new Uint8Array(144);
+    state.review = async () => false;
+    expect(await write(request)).toEqual({ id: negative.id, revision: 1, status: "candidate" });
+    state.hits = [{ id: negative.id, revision: 1, target: request.target }];
+    const inspect = () => read({ ...frame, details: true });
+    expect((await inspect()).suppressed_count).toBe(0);
+    state.review = async () => true;
+    expect(await write({ ...request, annotation: { ...negative, revision: 1 } })).toEqual({
+      id: negative.id,
+      revision: 2,
+      status: "verified",
+    });
+    state.hits[0].revision = 2;
+    // A previously issued ref is also unusable before the caller requests a new view.
+    await expect(write({ ...request, annotation: tool })).rejects.toHaveProperty("code", "DESKTOP_PERCEPTION_EXPIRED");
+    const filtered = await inspect();
+    expect(filtered).toMatchObject({ suppressed_count: 1, annotation_count: 0, annotated_count: 0, details: [] });
+    expect(filtered.objects).toHaveLength(1);
+    expect(JSON.stringify(filtered)).not.toMatch(/hallucination|video-mark|prototype|surround|iconGroup/);
+    await expect(write({ ...request, annotation: tool })).rejects.toHaveProperty("code", "DESKTOP_PERCEPTION_EXPIRED");
+    const crop = await read({ ...frame, region: [2, 2, 3, 3] });
+    expect(crop.attachment).toMatchObject({ width: 1, height: 1 });
+    expect(crop.suppressed_count).toBeUndefined();
+    state.pixels = false;
+    await expect(read({ ...frame, region: [2, 2, 3, 3] })).rejects.toHaveProperty("code", "DESKTOP_PERCEPTION_DENIED");
+    state.experience = "read";
+    expect((await inspect()).details).toEqual([]);
+    state.supportsNegative = false;
+    state.matchedIds = [];
+    const unfiltered = await inspect();
+    expect(unfiltered.suppressed_count).toBeUndefined();
+    expect(unfiltered.details[0].ref).toBe(request.target);
+    expect(state.matchedIds).toEqual([]);
+    state.supportsNegative = true;
+    state.hits[0].target = "r1";
+    const next = await read();
+    expect(next.objects).toEqual([]);
+    expect(next.suppressed_count).toBe(1);
+    expect((await read(frame)).objects).toHaveLength(1);
+    expect((await inspect()).suppressed_count).toBeUndefined();
+    state.quality = "reduced";
+    expect((await read(here(next))).objects).toHaveLength(1);
+    state.quality = "exact";
+    state.experience = "write";
+    expect(await write({ annotation: { id: negative.id, revision: 2, revoke: true } })).toMatchObject({
+      revision: 3, status: "revoked",
+    });
+    expect((await read(here(next))).objects).toHaveLength(1);
+    expect(state.sequence).toBe(2);
+  } finally {
+    close();
+  }
+});
+
+test("desktop negative matches preserve ambiguous targets, annotated containers and current revisions", async () => {
+  const { read, write, here, state, close, revokeElsewhere } = fixture();
+  try {
+    state.supportsNegative = true;
+    const first = here(await read({ details: true }));
+    const save = (annotation: unknown) => write({ ...first, target: "r1", annotation });
+    for (const item of [negative, tool, detail, { ...tool, id: "other", meaning: "关闭" }]) await save(item);
+    const hit = { id: negative.id, revision: 1, target: "r1" };
+    const positive = { ...hit, id: tool.id };
+    const local = { id: detail.id, revision: 1, parent: "r1", box: [2, 2, 5, 5] };
+    const inspect = async (...hits: unknown[]) => {
+      state.hits = hits;
+      return read({ ...first, details: true });
+    };
+    for (const hits of [
+      [hit, hit],
+      [hit, { ...hit, target: "g1_1" }],
+      [{ ...hit, revision: 0 }],
+      [{ ...hit, target: "g2_1" }],
+      [{ ...hit, parent: "r1" }],
+      [{ ...local, id: negative.id }],
+      [{ ...hit, unexpected: true }],
+      [hit, positive, { ...positive, id: "other" }],
+    ]) {
+      const result = await inspect(...hits);
+      expect(result.suppressed_count).toBe(0);
+      expect(result.objects).toHaveLength(1);
+      expect(result.details).toHaveLength(1);
+      expect(result.annotation_count).toBe(0);
+    }
+    const conflict = await inspect(positive, hit);
+    expect(conflict.suppressed_count).toBe(0);
+    expect(conflict.objects[0].annotations.map((item: any) => item.id)).toEqual([tool.id]);
+    const container = await inspect(hit, local);
+    expect(container).toMatchObject({ suppressed_count: 0, annotation_count: 1, annotated_count: 1 });
+    expect(container.objects[0].details[0].annotations[0].id).toBe(detail.id);
+    state.child = true;
+    expect((await inspect(hit)).objects.map((o: any) => o.ref)).toEqual(["r1", "r2"]);
+    const leaf = await inspect({ ...hit, target: "r2" });
+    expect(leaf.suppressed_count).toBe(1);
+    expect(leaf.objects.map((o: any) => o.ref)).toEqual(["r1"]);
+    state.child = false;
+    state.duplicate = true;
+    expect((await inspect(hit)).objects).toHaveLength(2);
+    state.duplicate = false;
+    state.beforeReturn = () => revokeElsewhere(negative.id);
+    expect((await inspect(hit)).suppressed_count).toBe(0);
+    state.beforeReturn = async () => {};
+    expect((await inspect(hit)).objects).toHaveLength(1);
   } finally {
     close();
   }

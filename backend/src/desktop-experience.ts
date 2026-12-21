@@ -10,6 +10,8 @@ type Frame = { scope: DesktopPerceptionScope; generation: string; frame: number 
 type Hit = { id: string; revision: number; target?: string; parent?: string; box?: readonly number[] };
 type Evidence = { prototype: Uint8Array; iconGroup: string; surround?: Uint8Array };
 export type DesktopExperienceSession = {
+  /** Only opt in when the matcher verifies the current prototype, context and surroundings. */
+  readonly supportsNegative?: true;
   matchExperience?(
     input: Frame & { details: boolean; candidates: readonly UiExperienceCandidate[] },
   ): Promise<readonly Hit[]>;
@@ -76,7 +78,7 @@ function project({
 
 type Local = { box: number[]; can_act: false; annotations: UiAnnotation[] };
 type Destination = { annotations?: UiAnnotation[]; details?: Local[] };
-function attach(view: View, hits: readonly Hit[], allowed: Map<string, UiAnnotation>) {
+function attach(view: View, hits: readonly Hit[], allowed: Map<string, UiAnnotation>, negative: boolean) {
   const refs = desktopTargets(view);
   const direct = new Map<string, Destination>();
   const parents = new Map<string, View["objects"][number]>();
@@ -90,7 +92,21 @@ function attach(view: View, hits: readonly Hit[], allowed: Map<string, UiAnnotat
     string,
     { dest?: Destination; parent?: Destination; box?: number[]; notes: Map<string, UiAnnotation> }
   >();
+  // A parent stays available even if all of its children are suppressed.
+  const protectedRefs = new Set(view.objects.map((row) => row.parent).filter(Boolean));
+  const negativeHits = new Map<string, string | undefined>();
   for (const hit of hits) {
+    const note = allowed.get(hit?.id);
+    if (!note || note.revision !== hit.revision) continue;
+    if (note.kind === "hallucination") {
+      // Ambiguous or indirect matches cannot remove an object. Even a
+      // duplicate report of the same target makes this record ineligible.
+      const exact = negative && !negativeHits.has(note.id) && !Array.isArray(hit) &&
+        Object.keys(hit).length === 3 && ["id", "revision", "target"].every((key) => Object.hasOwn(hit, key)) &&
+        typeof hit.target === "string" && direct.has(hit.target);
+      negativeHits.set(note.id, exact ? hit.target : undefined);
+      continue;
+    }
     if (
       !hit ||
       typeof hit !== "object" ||
@@ -98,18 +114,18 @@ function attach(view: View, hits: readonly Hit[], allowed: Map<string, UiAnnotat
       !Object.keys(hit).every((k) => ["id", "revision", "target", "parent", "box"].includes(k))
     )
       continue;
-    const { id, revision, target, parent, box } = hit;
-    const note = allowed.get(id);
-    if (!note || note.revision !== revision) continue;
+    const { id, target, parent, box } = hit;
     const dest = target === undefined ? undefined : direct.get(target);
     if (target !== undefined) {
       if (!dest || parent !== undefined || box !== undefined) continue;
+      protectedRefs.add(target);
     } else {
       if (!validBox(box, view.width, view.height)) continue;
       if (parent !== undefined) {
         const bounds = parents.get(parent)?.box;
         if (!bounds || box[2] <= bounds[0] || box[3] <= bounds[1] || box[0] >= bounds[2] || box[1] >= bounds[3])
           continue;
+        protectedRefs.add(parent);
       } else if (view.details) continue;
     }
     const key = JSON.stringify([target, parent, box]);
@@ -140,7 +156,20 @@ function attach(view: View, hits: readonly Hit[], allowed: Map<string, UiAnnotat
     annotated_count++;
     annotation_count += annotations.length;
   }
-  return { annotated_count, annotation_count, ...(matched_details.length && { matched_details }) };
+  const hidden = new Set<string>();
+  for (const target of negativeHits.values()) {
+    if (target && !protectedRefs.has(target)) hidden.add(target);
+  }
+  if (hidden.size) {
+    view.objects = view.objects.filter((row) => !hidden.has(row.ref));
+    if (view.details) view.details = view.details.filter((row) => !hidden.has(row.ref));
+  }
+  return {
+    annotated_count,
+    annotation_count,
+    ...(negative && { suppressed_count: hidden.size }),
+    ...(matched_details.length && { matched_details }),
+  };
 }
 
 export async function matchDesktopExperience(
@@ -148,10 +177,13 @@ export async function matchDesktopExperience(
   session: DesktopPerceptionSession,
   request: Frame,
   view: View,
+  purpose: "read" | "teach" = "read",
 ) {
-  const candidates = (await store.candidates()).filter((item) => item.kind !== "hallucination");
-  const empty = { annotation_count: 0, annotated_count: 0 };
+  const negative = session.supportsNegative === true;
+  const candidates = (await store.candidates()).filter((item) => negative || item.kind !== "hallucination");
+  const empty = { annotation_count: 0, annotated_count: 0, ...(negative && { suppressed_count: 0 }) };
   if (!candidates.length || !session.matchExperience) return empty;
+  if (purpose === "teach" && !candidates.some((item) => item.kind === "hallucination")) return empty;
   const hits = await session.matchExperience({
     ...request,
     details: !!view.details,
@@ -161,10 +193,16 @@ export async function matchDesktopExperience(
   // A review, correction or revocation may have finished while inference ran.
   const initial = new Map(candidates.map((c) => [c.id, c.revision]));
   const allowed = new Map<string, UiAnnotation>();
-  for (const item of await store.candidates()) {
+  const live = await store.candidates();
+  for (const item of live) {
     if (initial.get(item.id) === item.revision) allowed.set(item.id, project(item));
   }
-  return attach(view, hits, allowed);
+  // A newly approved positive record might contradict an older negative.
+  // Wait for the next read to match the complete revised candidate set.
+  if (negative && (session.supportsNegative !== true || allowed.size !== initial.size || live.length !== initial.size)) {
+    for (const [id, note] of allowed) if (note.kind === "hallucination") allowed.delete(id);
+  }
+  return attach(view, hits, allowed, negative);
 }
 
 export async function saveDesktopExperience(

@@ -245,6 +245,9 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 3. 主对象和显式展开的细节可含 `annotations`。自动匹配到的未展开细节只返回 `{box, can_act:false, annotations}`，放在 `matched_details` 或 `objects[].details`，不发放引用。启用匹配时，`annotation_count` 为附带的标注总数，`annotated_count` 为带标注的目标数。两项均按此次响应计算。
 4. `desktop.annotate` 新建或更正时接受 `{surfaceId, viewId, frame, target, annotation}`。脚本使用 `desktopSurface(surfaceId).annotate(annotation, {viewId, frame, target})`。宿主会话需提供 `experienceEvidence`。在有写入权限时观察最新精确帧，`target` 原样使用已展示、有边界框且唯一的主对象或显式细节 `ref`，不能用坐标、旧帧或尚未展开的细节替代。需要细节时在该帧调用 `observe({viewId, frame, details:true})` 后再选引用。读取旧帧不能把它变成当前帧。写入前须复查当前控件位置、所属关系和视觉证据。
 5. `annotation` 沿用 5.5 的八个字段，无 `status`。`id` 和 `semanticKey` 须匹配 `^[a-z0-9][a-z0-9_.-]{0,95}$`，说明字段限 256 个字符，禁止提交凭据或私密内容。初始修订号为零，更正时提交当前修订。宿主可在 `approveExperience(scope, generation, annotation)` 中审核，只有明确批准的记录才能作为 `verified` 回填。未经批准的 `candidate` 不能覆盖已验证记录。撤销请求只传 `{surfaceId, annotation:{id, revision, revoke:true}}`，脚本省略第二参数，不取画面证据。写入回执为 `{id, revision, status}`，撤销回执的状态为 `revoked`。
+6. 桌面误检反馈默认关闭。仅宿主打开的会话声明 `supportsNegative: true`，且实现 `matchExperience` 时，才向其传递 5.7 中的已核准误检记录。新增或更正为 `kind: "hallucination"` 还须有写授权、`experienceEvidence` 和宿主 `approveExperience`。授权与审批流程同上。未启用时禁止该类写入，已有记录仍可按修订撤销。
+7. 匹配器核对当前上下文、原型及外围后，仅通过 `{id, revision, target}` 直接指向唯一的 `r` 对象或本帧已展开的 `g` 细节。MAO 复读已核准修订，若候选集合或任一修订在匹配期间变化，本次不隐藏对象。同一误检记录多次命中、引用重复、仅有坐标、同一目标有正向说明、目标有子节点或挂载的局部细节时均保留该行。即使子节点也需隐藏，仍保留原父节点。
+8. 仅从交付给 Agent 的 `objects` 和 `details` 移除核准误检，保留其他引用及顺序。`suppressed_count` 是本次实际隐藏的唯一行数，未命中时为零，未启用或未匹配经验时省略。误检记录不加入 `annotations`，不计入标注条数。隐藏后的引用不能作为标注依据，提交前还会针对仍可用的引用重新匹配。更正或撤销后从下次读取起采用最新记录。原生工作区、历史、网页和按原像素授权读取的 `region` 不变。
 
 ## 6. 错误
 
@@ -285,6 +288,8 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 - 验收：`backend/tests/operator-machine-client.test.ts#desktop contracts describe separate experience grants for Operators and scripts in every locale`
 - 验收：`backend/tests/operator-machine-client.test.ts#desktop mailbox routes annotation checks through each attempt without enabling input`
 - 验收：`backend/tests/desktop-perception-experience.test.ts#desktop annotations require current published targets and explicit write access`
+- 验收：`backend/tests/desktop-perception-experience.test.ts#desktop hallucinations require explicit host capability and leave raw evidence intact`
+- 验收：`backend/tests/desktop-perception-experience.test.ts#desktop negative matches preserve ambiguous targets, annotated containers and current revisions`
 - 验收：`backend/tests/desktop-perception-experience.test.ts#desktop experience joins verified revisions without exporting host evidence`
 - 验收：`backend/tests/desktop-experience-operator.test.ts#Operator desktop experience survives attempts and isolates owners and surfaces on SQLite`
 - 验收：`backend/tests/desktop-experience-operator.test.ts#Operator desktop experience survives attempts and isolates owners and surfaces on async SQLite`

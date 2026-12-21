@@ -77,6 +77,7 @@ async function exercise(store: Store, root: string) {
     open() {
       let latest = 0;
       return {
+        supportsNegative: true,
         observe: () => ++latest,
         inspect: (frame, source, details) => ({
           frame,
@@ -320,6 +321,25 @@ async function exercise(store: Store, root: string) {
     expect(revoked.details![0].annotations).toEqual(approved.details![0].annotations);
     expect((await next.candidates()).map((item) => item.id)).toEqual([situation.id]);
     expect((await next.observe(otherSurface)).objects[0].annotations![0].label).toBe(tool.label);
+    // A negative correction on a separate surface can be replaced using
+    // fresh, still-visible evidence without releasing the Operator claim.
+    const mediaSurface = "design.preview";
+    const background: Note = { ...tool, kind: "hallucination", meaning: "画面中的装饰图标" };
+    const visible = await next.observe(mediaSurface);
+    expect(await next.save(visible, background, mediaSurface)).toEqual({
+      id: tool.id, status: "verified", revision: 1,
+    });
+    const filtered = await next.observe(mediaSurface);
+    expect(filtered).toMatchObject({ suppressed_count: 1, annotation_count: 0, annotated_count: 0 });
+    expect(filtered.details).toEqual([]);
+    await expect(next.save(filtered, situation, mediaSurface)).rejects.toHaveProperty("code", "DESKTOP_PERCEPTION_EXPIRED");
+    expect(await next.save(filtered, { ...tool, revision: 1 }, mediaSurface)).toEqual({
+      id: tool.id, status: "verified", revision: 2,
+    });
+    const restored = await next.observe(mediaSurface);
+    expect(restored).toMatchObject({ suppressed_count: 0, annotation_count: 1, annotated_count: 1 });
+    expect(restored.objects[0].annotations![0]).toMatchObject({ kind: "tool", revision: 2 });
+    expect(restored.details).toHaveLength(1);
     await next.finish();
   } finally {
     for (const vision of visions) vision.close();

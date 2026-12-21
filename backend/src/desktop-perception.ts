@@ -237,7 +237,7 @@ export class DesktopPerceptionPool {
     db: DesktopExperienceDb,
   ) {
     const { surfaceId } = parse({ surfaceId: args.surfaceId });
-    const note = parseUiAnnotation(args.annotation);
+    const note = parseUiAnnotation(args.annotation, "desktop");
     const revoke = "revoke" in note;
     const { viewId, frame, target } = args;
     if (
@@ -283,21 +283,31 @@ export class DesktopPerceptionPool {
         !entry.targets.has(target)
       )
         throw new DesktopError("EXPIRED");
+      const negative = () => entry.session.supportsNegative === true && !!entry.session.matchExperience;
+      if (note.kind === "hallucination" && (!negative() || !host.approveExperience || !entry.session.experienceEvidence))
+        throw new DesktopError("DENIED");
       const details = target.startsWith("g");
-      const current = () => {
-        if (!valid()) return false;
+      const inspect = () => {
+        if (!valid()) return;
         const raw = entry.session.inspect(frame, "vision", details);
-        if (raw.quality !== "exact") return false;
+        if (raw.quality !== "exact") return;
         const view = presentPerception(entry.id, frame, { source: "vision", details }, raw);
-        return desktopTargets(view).get(target) === entry.targets.get(target) && valid();
+        if (desktopTargets(view).get(target) === entry.targets.get(target) && valid()) return view;
       };
-      if (!current()) throw new DesktopError("EXPIRED");
+      const view = inspect();
+      if (!view) throw new DesktopError("EXPIRED");
+      const request = { scope, generation, frame };
+      if (negative()) {
+        // A second attempt may have taught this very target since it was published.
+        await matchDesktopExperience(store, entry.session, request, view, "teach");
+        if (!desktopTargets(view).has(target)) throw new DesktopError("EXPIRED");
+      }
       return await saveDesktopExperience(store, note, {
         host,
         session: entry.session,
-        request: { scope, generation, frame },
+        request,
         target,
-        valid: current,
+        valid: () => (note.kind !== "hallucination" || negative()) && !!inspect(),
       });
     } catch (error) {
       if (
@@ -432,10 +442,11 @@ export class DesktopPerceptionPool {
           current.quality !== "exact"
         )
           throw new DesktopError("EXPIRED");
-        if (experience === "write" && entry.session.experienceEvidence) {
-          const targets = desktopTargets(result);
+        if (entry.session.experienceEvidence) {
           for (const ref of entry.targets.keys()) if (q.details || !ref.startsWith("g")) entry.targets.delete(ref);
-          for (const [ref, geometry] of targets) entry.targets.set(ref, geometry);
+          if (experience === "write") {
+            for (const [ref, geometry] of desktopTargets(result)) entry.targets.set(ref, geometry);
+          }
         }
       }
       const freshExact = !perception.retained && perception.quality === "exact";

@@ -438,7 +438,7 @@ test("desktop contracts describe separate experience grants for Operators and sc
     for (const locale of locales) {
       const text = platformPromptFiles(role, locale)["contract/machines.md"];
       for (const token of ["desktop.observe", "desktop.annotate", "experience=read", "experience=write",
-        "annotate(annotation,{viewId,frame,target})", "revoke:true"]) expect(text).toContain(token);
+          "annotate(annotation,{viewId,frame,target})", "revoke:true", "hallucination", "suppressed_count"]) expect(text).toContain(token);
     }
   }
 });
