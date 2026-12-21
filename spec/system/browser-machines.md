@@ -33,6 +33,8 @@
 - 实现：`backend/src/browser-machine.ts#BrowserMachineRuntime`
 - 实现：`backend/src/ui-experience.ts#UiExperienceStore`
 - 实现：`backend/src/ui-experience.ts#DesktopExperienceStore`
+- 实现：`backend/src/ui-experience.ts#DesktopExperienceCache`
+- 实现：`backend/src/ui-experience.ts#matchWindow`
 - 实现：`backend/src/ui-experience.ts#DesktopExperienceScope`
 - 实现：`backend/src/ui-experience.ts#UiAnnotation`
 - 实现：`backend/src/ui-experience.ts#parseUiAnnotation`
@@ -248,6 +250,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 6. 桌面误检反馈默认关闭。仅宿主打开的会话声明 `supportsNegative: true`，且实现 `matchExperience` 时，才向其传递 5.7 中的已核准误检记录。新增或更正为 `kind: "hallucination"` 还须有写授权、`experienceEvidence` 和宿主 `approveExperience`。授权与审批流程同上。未启用时禁止该类写入，已有记录仍可按修订撤销。
 7. 匹配器核对当前上下文、原型及外围后，仅通过 `{id, revision, target}` 直接指向唯一的 `r` 对象或本帧已展开的 `g` 细节。MAO 复读已核准修订，若候选集合或任一修订在匹配期间变化，本次不隐藏对象。同一误检记录多次命中、引用重复、仅有坐标、同一目标有正向说明、目标有子节点或挂载的局部细节时均保留该行。即使子节点也需隐藏，仍保留原父节点。
 8. 仅从交付给 Agent 的 `objects` 和 `details` 移除核准误检，保留其他引用及顺序。`suppressed_count` 是本次实际隐藏的唯一行数，未命中时为零，未启用或未匹配经验时省略。误检记录不加入 `annotations`，不计入标注条数。隐藏后的引用不能作为标注依据，提交前还会针对仍可用的引用重新匹配。更正或撤销后从下次读取起采用最新记录。原生工作区、历史、网页和按原像素授权读取的 `region` 不变。
+9. 每个桌面会话只在当前数据库和经验分区内复用最近一次读取的至多 256 条解码结果。每次仍按授权查询已核准记录，记录 ID、修订或原始载荷变化时重新解码。关闭会话、改变授权代次或观察时失去经验授权会丢弃缓存。匹配器只接收副本。匹配返回命中后，MAO 重新按同一分区和运行归属检查已核准的 ID 与修订，查询前后均复核授权。两次窗口任一溢出或记录集合与修订不一致，均禁止本次误检隐藏。正向命中也必须仍在最近的 256 条内且修订未变。
 
 9. 已启用误检反馈的宿主在每次有经验授权的最新精确观察中都会收到候选列表，包括撤销最后一条已验证记录后的空数组。宿主据此释放已失效的匹配轨迹。MAO 不采纳基于空列表的任何返回命中。写入前的复核、历史帧、区域裁片、未授权会话以及旧版匹配器不触发空列表通知。
 

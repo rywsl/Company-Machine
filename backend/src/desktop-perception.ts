@@ -7,7 +7,7 @@ import {
   type DesktopExperienceDb,
   type DesktopExperienceSession,
 } from "./desktop-experience";
-import { parseUiAnnotation, type UiAnnotation } from "./ui-experience";
+import { parseUiAnnotation, type DesktopExperienceCache, type UiAnnotation } from "./ui-experience";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import {
@@ -64,6 +64,7 @@ type Entry = {
   sequence: number;
   issued: Set<number>;
   targets: Map<string, string>;
+  experienceCache: DesktopExperienceCache;
   until: number;
   timer?: ReturnType<typeof setTimeout>;
   unsubscribe?: () => void;
@@ -139,6 +140,7 @@ export class DesktopPerceptionPool {
     this.entries.delete(key);
     clearTimeout(entry.timer);
     entry.issued.clear();
+    entry.experienceCache.previous = undefined;
     try {
       entry.unsubscribe?.();
     } catch {
@@ -185,6 +187,7 @@ export class DesktopPerceptionPool {
       latest: 0,
       issued: new Set(),
       targets: new Map(),
+      experienceCache: {},
       session: host.open(),
       until: 0,
     };
@@ -299,7 +302,7 @@ export class DesktopPerceptionPool {
       const request = { scope, generation, frame };
       if (negative()) {
         // A second attempt may have taught this very target since it was published.
-        await matchDesktopExperience(store, entry.session, request, view, "teach");
+        await matchDesktopExperience(store, entry.session, request, view, "teach", entry.experienceCache);
         if (!desktopTargets(view).has(target)) throw new DesktopError("EXPIRED");
       }
       return await saveDesktopExperience(store, note, {
@@ -350,6 +353,7 @@ export class DesktopPerceptionPool {
         entry = undefined;
       }
       const { generation, pixels, experience } = await authorize();
+      if (entry && !experience) entry.experienceCache.previous = undefined;
       if (entry && entry.generation !== generation) {
         this.drop(key, entry);
         entry = undefined;
@@ -425,6 +429,8 @@ export class DesktopPerceptionPool {
               entry.session,
               { scope, generation, frame },
               result,
+              "read",
+              entry.experienceCache,
             )
           : undefined;
       const perception = q.region

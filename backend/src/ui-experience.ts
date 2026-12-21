@@ -55,7 +55,23 @@ export type UiExperienceHooks = {
   sampleIcons?: (source: UiIconSource) => Promise<ReadonlyMap<number, UiIcon>>;
 };
 type Data = Omit<UiExperienceCandidate, "id" | "revision" | "status">;
-type Row = { experience_id: string; revision: number; payload: string };
+type Version = { experience_id: string; revision: number };
+type Row = Version & { payload: string };
+type Decoded = { payload: string; item: UiExperienceCandidate; valid: boolean };
+
+// Owned by one desktop pool entry. Never hand these decoded rows to a matcher.
+export type DesktopExperienceCache = {
+  previous?: { db: Db; partition: string; entries: Map<string, Decoded> };
+};
+
+function decode(row: Row): UiExperienceCandidate {
+  return {
+    ...(JSON.parse(row.payload) as Data),
+    id: row.experience_id,
+    revision: Number(row.revision),
+    status: "verified",
+  };
+}
 type RecordInput = Omit<UiAnnotation, "status">;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const reject = (code = "UI_EXPERIENCE_INVALID") => new FactoryError(code, "请核对页面授权、控件位置和标注版本");
@@ -180,27 +196,50 @@ class ScopedExperienceStore<S extends Owner> {
     }
   }
 
-  async candidates(): Promise<UiExperienceCandidate[]> {
+  protected async verified(payload: true): Promise<Row[]>;
+  protected async verified(payload: false): Promise<Version[]>;
+  protected async verified(payload: boolean): Promise<Version[]> {
     await this.check();
     const rows = await this.db
-      .query<Row>(
-        `SELECT experience_id,revision,payload FROM ui_experience
+      .query<Version>(
+        `SELECT experience_id,revision${payload ? ",payload" : ""} FROM ui_experience
       WHERE scope_digest=? AND status='verified' AND EXISTS (SELECT 1 ${this.ownerSql})
       ORDER BY updated_at DESC,experience_id LIMIT ${this.desktop ? 257 : 256}`,
       )
       .all(this.partition, ...this.owner);
     await this.check();
+    return rows;
+  }
+
+  async candidates(): Promise<UiExperienceCandidate[]> {
+    const rows = await this.verified(true);
     // A positive counterexample beyond the window could invalidate any
     // suppression. The extra row only detects overflow and never leaves MAO.
     const completeDesktop = this.desktop && rows.length <= 256;
     return rows.slice(0, 256)
-      .map((row): UiExperienceCandidate => ({
-        ...(JSON.parse(row.payload) as Data),
-        id: row.experience_id,
-        revision: Number(row.revision),
-        status: "verified",
-      }))
+      .map(decode)
       .filter((entry) => entry.kind !== "hallucination" || (completeDesktop && negativeEvidence(entry)));
+  }
+
+  protected decodeWindow(rows: Row[], cache: DesktopExperienceCache) {
+    const last = cache.previous;
+    const previous = last?.db === this.db && last.partition === this.partition ? last.entries : undefined;
+    const entries = new Map<string, Decoded>();
+    const candidates: UiExperienceCandidate[] = [];
+    for (const row of rows.slice(0, 256)) {
+      const old = previous?.get(row.experience_id);
+      // Even a repaired or damaged legacy row with the same revision must decode again.
+      let current = old;
+      if (!current || current.item.revision !== Number(row.revision) || current.payload !== row.payload) {
+        const item = decode(row);
+        current = { payload: row.payload, item, valid: item.kind !== "hallucination" || negativeEvidence(item) };
+      }
+      entries.set(row.experience_id, current);
+      if (current.valid && (current.item.kind !== "hallucination" || rows.length <= 256))
+        candidates.push(current.item);
+    }
+    cache.previous = { db: this.db, partition: this.partition, entries };
+    return candidates;
   }
 
   protected async persist(
@@ -284,6 +323,22 @@ export class UiExperienceStore extends ScopedExperienceStore<UiExperienceScope> 
 }
 
 export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperienceScope> {
+  async matchWindow(cache: DesktopExperienceCache) {
+    const rows = await this.verified(true);
+    const candidates = this.decodeWindow(rows, cache);
+    // Compare the entire authorized window, including rows excluded from matching.
+    // All experience writes advance the revision or remove the row from this query.
+    const revisions = new Map(rows.map((row) => [row.experience_id, Number(row.revision)]));
+    const recheck = async () => {
+      const live = await this.verified(false);
+      const current = new Map(live.slice(0, 256).map((row) => [row.experience_id, Number(row.revision)]));
+      const complete = live.length <= 256 && rows.length === live.length &&
+        live.every((row) => revisions.get(row.experience_id) === Number(row.revision));
+      return { current, complete };
+    };
+    return { candidates, recheck };
+  }
+
   constructor(db: Db, scope: DesktopExperienceScope, check: () => Promise<void>, now: () => string, execution?: Execution) {
     super(db, scope, check, now, (binding) => {
       const { surfaceId } = binding;

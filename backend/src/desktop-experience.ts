@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { presentPerception, validBox } from "./browser-perception";
 import type { DesktopPerceptionHost, DesktopPerceptionScope, DesktopPerceptionSession } from "./desktop-perception";
 import { FactoryError } from "./legacy/errors";
-import { DesktopExperienceStore, type UiAnnotation, type UiExperienceCandidate } from "./ui-experience";
+import { DesktopExperienceStore, type DesktopExperienceCache, type UiAnnotation, type UiExperienceCandidate } from "./ui-experience";
 
 type View = ReturnType<typeof presentPerception>;
 type Note = Omit<UiAnnotation, "status">;
@@ -178,9 +178,11 @@ export async function matchDesktopExperience(
   request: Frame,
   view: View,
   purpose: "read" | "teach" = "read",
+  cache: DesktopExperienceCache = {},
 ) {
   const negative = session.supportsNegative === true;
-  const candidates = (await store.candidates()).filter((item) => negative || item.kind !== "hallucination");
+  const window = await store.matchWindow(cache);
+  const candidates = window.candidates.filter((item) => negative || item.kind !== "hallucination");
   const empty = { annotation_count: 0, annotated_count: 0, ...(negative && { suppressed_count: 0 }) };
   if (!session.matchExperience || (!negative && !candidates.length)) return empty;
   if (purpose === "teach" && !candidates.some((item) => item.kind === "hallucination")) return empty;
@@ -193,16 +195,12 @@ export async function matchDesktopExperience(
   });
   if (!candidates.length || !Array.isArray(hits) || !hits.length || hits.length > 512) return empty;
   // A review, correction or revocation may have finished while inference ran.
-  const initial = new Map(candidates.map((c) => [c.id, c.revision]));
   const allowed = new Map<string, UiAnnotation>();
-  const live = await store.candidates();
-  for (const item of live) {
-    if (initial.get(item.id) === item.revision) allowed.set(item.id, project(item));
-  }
-  // A newly approved positive record might contradict an older negative.
-  // Wait for the next read to match the complete revised candidate set.
-  if (negative && (session.supportsNegative !== true || allowed.size !== initial.size || live.length !== initial.size)) {
-    for (const [id, note] of allowed) if (note.kind === "hallucination") allowed.delete(id);
+  const { current, complete } = await window.recheck();
+  const canHide = negative && complete && session.supportsNegative === true;
+  for (const item of candidates) {
+    if (item.kind === "hallucination" && !canHide) continue;
+    if (current.get(item.id) === item.revision) allowed.set(item.id, project(item));
   }
   return attach(view, hits, allowed, negative);
 }

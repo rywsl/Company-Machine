@@ -216,11 +216,33 @@ async function exercise(mode: "sync" | "async") {
       await desktop.save({ ...negative, revision: 1 }, sample, approve);
       expect(await desktop.candidates()).toMatchObject([{ ...negative, revision: 2, surround: Array(144).fill(29) }]);
       expect(await browser.candidates()).toHaveLength(1);
+      const cache = {};
+      const window = await desktop.matchWindow(cache);
+      expect(window.candidates).toHaveLength(1);
+      expect((await desktop.matchWindow(cache)).candidates[0]).toBe(window.candidates[0]);
+      expect((await window.recheck()).complete).toBe(true);
+      const elsewhere = new DesktopExperienceStore(store.db, { ...scope, surfaceId: "different" }, check, now);
+      expect((await elsewhere.matchWindow(cache)).candidates).toEqual([]);
+      const fresh = await desktop.matchWindow(cache);
+      expect(fresh.candidates[0]).not.toBe(window.candidates[0]);
+      granted = false;
+      await expect(fresh.recheck()).rejects.toThrow("surface access ended");
+      await expect(desktop.matchWindow(cache)).rejects.toThrow("surface access ended");
+      granted = true;
       // Corrupt legacy evidence must never be used to suppress an object.
       const broken = JSON.stringify({ ...negative, prototype: Array(160).fill(1), iconGroup: icon.iconGroup });
       await store.db.query("UPDATE ui_experience SET payload=? WHERE experience_id=?").run(broken, negative.id);
       expect(await desktop.candidates()).toEqual([]);
+      expect((await desktop.matchWindow(cache)).candidates).toEqual([]);
       await desktop.save({ ...note, id: "second" }, evidence, approve);
+      expect((await fresh.recheck()).complete).toBe(false);
+      const next = await desktop.matchWindow(cache);
+      expect(next.candidates.map((c) => c.id)).toEqual(["second"]);
+      await desktop.save({ ...note, id: "second", revision: 1, meaning: "new" }, evidence, approve);
+      const changed = await next.recheck();
+      expect(changed.complete).toBe(false);
+      expect(changed.current.get("second")).toBe(2);
+      expect((await desktop.matchWindow(cache)).candidates).toMatchObject([{ revision: 2, meaning: "new" }]);
       if (store instanceof SqliteStore)
         store.db.transaction(() => purgeBusinessRows(store.db, owner.businessSystemId)).immediate();
       else await store.db.transaction((tx) => purgeAsyncBusinessRows(tx, owner.businessSystemId));
