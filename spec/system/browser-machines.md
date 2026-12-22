@@ -270,7 +270,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 
 ### V6.1 持续感知的生命周期
 
-一次成功的授权观察启动当前工作区的独立定时采集。每个工作区只允许一个在途采集，前台访问等待正在执行的采集结束。后台推进观察和完整有效页投影，不发放帧引用、不读取经验、不延长空闲期。前台仍复查有效质量、授权、文档和发布范围。撤销或关闭先摘除旧会话并唤醒等待读者，原生计算归还后再释放资源。迟到结果不得覆盖新工作区。
+一次成功的授权观察启动当前工作区的独立定时采集。每个工作区只允许一个在途采集，前台访问等待正在执行的采集结束。后台推进观察和完整有效页投影，不发放帧引用、不读取经验、不延长空闲期。前台仍复查有效质量、授权、文档和发布范围。撤销或关闭先摘除旧会话并唤醒等待读者，原生计算归还后再释放资源。迟到结果不得覆盖新工作区。会话撤权与在途任务取消同时发生时，保留宿主给出的会话拒绝原因。
 
 桌面用来源序号辨别缺帧。仅连续、同尺寸、逐帧 RGB 摘要相同的采集可跳过重复编码。真正跳号切断关联，缺少支持的旧会话需要重建。浏览器通过授权的只读视口通道重新核对布局、标签实例、文档、来源和验证码。后台不持有短期动作租约，动作派发会使跨动作采集失效。屏幕变化不能证明业务成功，操作仍须当前租约和动作前核验。
 
@@ -314,6 +314,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 - 验收：`backend/tests/browser-continuous-perception.test.ts#browser dispatch isolates tabs and discards a capture crossing an action or a layout change`
 - 验收：`backend/tests/browser-continuous-perception.test.ts#browser background stops on grant, visual source, tab or document change and never renews idle expiry`
 - 验收：`backend/tests/browser-continuous-perception.test.ts#cancelling browser inference detaches readers, forbids stale merges and closes after the worker settles`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#in-flight invalidation preserves a session denial and never publishes its frame`
 - 验收：`backend/tests/browser-continuous-perception.test.ts#browser dispatch cancels in-flight native advances and retires that workspace`
 - 验收：`backend/tests/browser-continuous-perception.test.ts#browser since rejects malformed cursors, retained or detail requests and guest policy controls`
 - 验收：`backend/tests/browser-continuous-perception.test.ts#browser cold open refreshes stale pixels without recycling the workspace or rebinding matcher evidence`

@@ -6,6 +6,7 @@ import { ManagedBrowser } from "../src/managed-browser";
 import { BrowserPerceptionPool, perceptionQuery, type BrowserPerceptionHost } from "../src/browser-perception";
 import type { VisualSource } from "../src/browser-vision";
 import { FakeClock } from "../src/legacy/foundation";
+import { FactoryError } from "../src/legacy/errors";
 
 // The two 2x1 RGB images differ only in the last bit of the last pixel.
 const images = [
@@ -329,6 +330,21 @@ test("cancelling browser inference detaches readers, forbids stale merges and cl
     expect((await read()).viewId).toBe(next.viewId);
   } finally {
     hold.release();
+    pool.close();
+  }
+});
+
+test("in-flight invalidation preserves a session denial and never publishes its frame", async () => {
+  const { state, pool, read } = fixture();
+  try {
+    state.inferHook = async () => {
+      pool.invalidate("attempt", "session", "grant");
+      throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "会话授权已撤回");
+    };
+    await expect(read()).rejects.toHaveProperty("code", "BROWSER_SESSION_UNAVAILABLE");
+    expect(state.inspected).toHaveLength(0);
+    expect(state.closed).toBe(1);
+  } finally {
     pool.close();
   }
 });

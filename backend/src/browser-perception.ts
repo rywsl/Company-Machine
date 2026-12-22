@@ -770,6 +770,9 @@ export class BrowserPerceptionPool {
       }
       if (task.cancelled) {
         this.drop(key, s);
+        // Revoking a session can also invalidate this task. Keep the
+        // authoritative host failure instead of masking it as an old frame.
+        if (error instanceof FactoryError) throw error;
         throw expired();
       }
       if (!rejectedQuery) this.drop(key, s);
