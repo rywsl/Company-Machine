@@ -554,6 +554,100 @@ test("perception runtime keeps completion provisional when its durable receipt c
   } finally { f.close(); }
 });
 
+test("perception runtime charges watch details across status and resume without hiding the terminal state", async () => {
+  const f = fixture();
+  f.grant({ ...approved, budget: { ...approved.budget, maxNewTokensPerDecision: 2048 } });
+  try {
+    const original = f.session.observe;
+    const evidenceRefs = Array.from({ length: 18 }, (_, i) => i + "-" + "a".repeat(64));
+    f.session.observe = async (...args) => {
+      const snapshot = (await original(...args)).snapshot!;
+      const watch = { completed: true, artifactVerified: true, evidenceRefs };
+      return { status: "ok", snapshot: { ...snapshot, value: { ...snapshot.value, watch } } };
+    };
+    f.runtime.beginDecision(scope, "one");
+    const { leaseId } = await f.call(start);
+    await f.call({ op: "watch", leaseId, watch: { timeoutMs: 5000 } });
+    await f.call({ op: "observe", leaseId, consistency: "fresh" });
+    const status = async (op = "status") => (await f.call({ op, leaseId })).watch;
+    const redacted = { state: "VERIFIED", terminal: true, detailsOmitted: true };
+    expect(await status()).toMatchObject(redacted);
+    expect(await status("pause")).toMatchObject(redacted);
+    expect(await status("resume")).toMatchObject(redacted);
+    f.runtime.beginDecision(scope, "two");
+    expect(await status()).toMatchObject({ state: "VERIFIED", evidenceRefs });
+    const repeated = await status();
+    expect(repeated).toMatchObject(redacted);
+    expect(repeated).not.toHaveProperty("evidenceRefs");
+    expect(repeated).not.toHaveProperty("lastProgress");
+  } finally { f.close(); }
+});
+
+test("perception runtime pages an event backlog without starving observations or acknowledging hidden events", async () => {
+  const f = fixture();
+  f.grant({ ...approved, budget: { ...approved.budget, maxNewTokensPerDecision: 2048 } });
+  try {
+    const { leaseId } = await f.call(start);
+    for (let i = 0; i < 32; i++) {
+      f.emit({ type: "progress", priority: "P3", evidenceRefs: ["receipt-" + i] });
+    }
+    const observation = await f.call({ op: "observe", leaseId });
+    expect(observation).toMatchObject({ status: "ok", summary: { pendingEventsOmitted: true } });
+    const tail = JSON.parse((observation.summary as Args).tail as string);
+    expect(tail.pendingEvents.length).toBeLessThanOrEqual(3);
+    await expect(f.call({ op: "ack", leaseId, through: 1 })).rejects.toBeDefined();
+    const read = (after: number) => f.call({ op: "events", leaseId, after });
+    let delivered = 0;
+    for (let round = 0; delivered < 32 && round < 32; round++) {
+      f.runtime.beginDecision(scope, "batch-" + round);
+      const page = await read(delivered);
+      const items = page.events as Args[];
+      expect(items.length).toBeGreaterThan(0);
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(2048);
+      for (const item of items) {
+        expect(item.evidenceRefs).toEqual(["receipt-" + delivered]);
+        expect(item.sequence).toBe(++delivered);
+      }
+      expect(page.lastSequence).toBe(delivered);
+      if (delivered < 32) {
+        expect(page.more).toBe(true);
+        await expect(f.call({ op: "ack", leaseId, through: delivered + 1 })).rejects.toBeDefined();
+        expect(await read(delivered)).toMatchObject({ events: [], lastSequence: delivered, more: true, detailsOmitted: true });
+      }
+      await f.call({ op: "ack", leaseId, through: delivered });
+    }
+    expect(delivered).toBe(32);
+    expect((await read(delivered)).events).toEqual([]);
+  } finally { f.close(); }
+});
+
+test("perception runtime previews a blocked event without granting acknowledgement until budgeted delivery", async () => {
+  const f = fixture();
+  f.grant({ ...approved, budget: { ...approved.budget, maxNewTokensPerDecision: 2048 } });
+  try {
+    const { leaseId } = await f.call(start);
+    const refs = Array.from({ length: 4 }, (_, i) => String(i).repeat(350));
+    f.emit({ type: "TIMEOUT", priority: "P2", requiresAck: true, evidenceRefs: refs });
+    await f.call({ op: "observe", leaseId });
+    const read = () => f.call({ op: "events", leaseId });
+    const preview = await read();
+    expect(preview).toMatchObject({ blocked: true, lastSequence: 0, detailsOmitted: true, more: true,
+      events: [{ preview: true, priority: "P2", type: "TIMEOUT" }] });
+    expect(JSON.stringify(preview)).not.toContain("evidenceRefs");
+    await expect(f.call({ op: "ack", leaseId, through: 1 })).rejects.toBeDefined();
+    f.runtime.beginDecision(scope, "event-details");
+    expect(await read()).toMatchObject({ lastSequence: 1, events: [{ sequence: 1, evidenceRefs: refs }] });
+    await f.call({ op: "ack", leaseId, through: 1 });
+    f.runtime.beginDecision(scope, "oversized");
+    f.emit({ type: "dialog", priority: "P1", evidenceRefs: [...refs, ...refs] });
+    const compact = await read();
+    expect(compact).toMatchObject({ blocked: true, lastSequence: 2, detailsOmitted: true,
+      events: [{ sequence: 2, type: "dialog", requiresAck: true }] });
+    expect(JSON.stringify(compact)).not.toContain("evidenceRefs");
+    expect((await f.call({ op: "ack", leaseId, through: 2 })).blocked).toBe(false);
+  } finally { f.close(); }
+});
+
 test("perception runtime shares one decision budget across five requests, sources and renewed leases", async () => {
   const f = fixture();
   f.grant({ ...approved, budget: { ...approved.budget, maxNewTokensPerDecision: 2048 } });
@@ -667,9 +761,18 @@ test("perception runtime preserves a pending watch across restart and resumes th
     const replay = await next.runtime.restoreWait(scope, control);
     expect(replay).toMatchObject({ sessionId: "official-session", eventTypes: ["VERIFIED"], through: 1 });
     expect(next.counts.observed).toBe(0);
+    expect((await next.call({ op: "status", leaseId: replay!.leaseId })).watch)
+      .toMatchObject({ state: "VERIFIED", terminal: true });
     await next.call({ op: "events", leaseId: replay!.leaseId });
     await next.call({ op: "ack", leaseId: replay!.leaseId, through: replay!.through });
     expect(await unacknowledged.binding(scope)).toBeUndefined();
+    const reread = next.session.observe;
+    next.session.observe = async (args, context) => {
+      const snapshot = (await reread(args, context)).snapshot!;
+      return { status: "ok", snapshot: { ...snapshot, value: { ...snapshot.value, watch: { completed: true, artifactVerified: true } } } };
+    };
+    await next.call({ op: "observe", leaseId: replay!.leaseId });
+    expect((await next.call({ op: "events", leaseId: replay!.leaseId })).events).toEqual([]);
   } finally { next?.close(); f.close(); db.close(); }
 });
 
@@ -748,4 +851,96 @@ test("perception runtime declines unsupported wake sessions and cancels revoked 
     await expect(f.runtime.waitForWake(scope, { ...control, sessionId: "official" }))
       .rejects.toMatchObject({ code: "PERCEPTION_WAKE_INTERRUPTED" });
   } finally { f.close(); db.close(); }
+});
+
+test("perception runtime reserves one wake per attempt during concurrent same-source and cross-source registration", async () => {
+  const db = new ManagedDatabase(":memory:");
+  const events = new PerceptionEventService(new SyncPerceptionEventStore(db));
+  const wake = new PerceptionWakeScheduler(db, events);
+  const f = fixture({ wake, events });
+  const register = (leaseId: unknown, surfaceId: string) => f.call({
+    op: "watch", leaseId, surfaceId, waitForWake: true, watch: { timeoutMs: 5000 },
+  });
+  try {
+    const a = await f.call({ ...start, surfaceId: "a" });
+    const b = await f.call({ ...start, surfaceId: "b" });
+    const pending = await Promise.allSettled([register(b.leaseId, "b"), register(a.leaseId, "a"), register(b.leaseId, "b")]);
+    expect(pending.map(result => result.status === "rejected" ? result.reason.code : result.status))
+      .toEqual(["fulfilled", "PERCEPTION_WAIT_EXISTS", "PERCEPTION_WAIT_EXISTS"]);
+    expect(db.query("SELECT COUNT(*) AS n FROM perception_wake_waits").get()).toEqual({ n: 1 });
+    expect(await wake.binding(scope)).toMatchObject({ leaseId: b.leaseId, surfaceId: "b" });
+    await expect(register(a.leaseId, "a")).rejects.toMatchObject({ code: "PERCEPTION_WAIT_EXISTS" });
+    await register(b.leaseId, "b");
+    const control = { active: () => true, signal: new AbortController().signal, sessionId: "official" };
+    const receipt = f.runtime.waitForWake(scope, control);
+    await expect(f.runtime.waitForWake(scope, control)).rejects.toMatchObject({ code: "PERCEPTION_WAIT_EXISTS" });
+    f.emit({ type: "dialog", priority: "P1" });
+    await expect(receipt).resolves.toMatchObject({ leaseId: b.leaseId, surfaceId: "b", through: 1 });
+    await expect(register(a.leaseId, "a")).rejects.toMatchObject({ code: "PERCEPTION_WAIT_EXISTS" });
+    await f.call({ op: "events", leaseId: b.leaseId, surfaceId: "b" });
+    await f.call({ op: "ack", leaseId: b.leaseId, surfaceId: "b", through: 1 });
+    await register(a.leaseId, "a");
+    await f.call({ op: "ack", leaseId: b.leaseId, surfaceId: "b", through: 1 });
+    expect(await wake.binding(scope)).toMatchObject({ leaseId: a.leaseId, surfaceId: "a" });
+  } finally { f.close(); db.close(); }
+});
+
+test("perception runtime clears an acknowledged terminal wake before the registering turn exits", async () => {
+  const db = new ManagedDatabase(":memory:");
+  const events = new PerceptionEventService(new SyncPerceptionEventStore(db));
+  const wake = new PerceptionWakeScheduler(db, events);
+  const f = fixture({ wake, events });
+  try {
+    const { leaseId } = await f.call(start);
+    const end = f.runtime.beginTurn(scope);
+    await f.call({ op: "watch", leaseId, waitForWake: true, watch: { timeoutMs: 5000 } });
+    f.emit({ type: "progress", priority: "P3" });
+    const original = f.session.observe;
+    f.session.observe = async (args, context) => {
+      const snapshot = (await original(args, context)).snapshot!;
+      return { status: "ok", snapshot: { ...snapshot, value: { ...snapshot.value, watch: { completed: true, artifactVerified: true } } } };
+    };
+    await f.call({ op: "observe", leaseId });
+    expect((await f.call({ op: "events", leaseId })).events).toMatchObject([
+      { sequence: 1, type: "progress" }, { sequence: 2, type: "VERIFIED", requiresAck: true },
+    ]);
+    await f.call({ op: "ack", leaseId, through: 1 });
+    expect(await wake.binding(scope)).toMatchObject({ leaseId });
+    await f.call({ op: "ack", leaseId, through: 2 });
+    await f.call({ op: "ack", leaseId, through: 2 });
+    expect(await wake.binding(scope)).toBeUndefined();
+    end();
+    await expect(f.runtime.waitForWake(scope, { active: () => true, signal: new AbortController().signal }))
+      .resolves.toBeUndefined();
+  } finally { f.close(); db.close(); }
+});
+
+test("perception runtime releases a wake reservation after storage failure or cancellation during registration", async () => {
+  const db = new ManagedDatabase(":memory:");
+  const events = new PerceptionEventService(new SyncPerceptionEventStore(db));
+  const wake = new PerceptionWakeScheduler(db, events);
+  const f = fixture({ wake, events });
+  const saved = gate(), resume = gate();
+  try {
+    const { leaseId } = await f.call(start);
+    const register = () => f.call({ op: "watch", leaseId, waitForWake: true, watch: { timeoutMs: 5000 } });
+    const watch = wake.watch.bind(wake);
+    wake.watch = async () => { throw Error("PERCEPTION_STORAGE_UNAVAILABLE"); };
+    await expect(register()).rejects.toMatchObject({ code: "PERCEPTION_STORAGE_UNAVAILABLE" });
+    wake.watch = async (...args) => {
+      await watch(...args);
+      saved.release();
+      await resume.pending;
+    };
+    const pending = register();
+    await saved.pending;
+    await f.call({ op: "pause", leaseId });
+    await f.call({ op: "resume", leaseId });
+    resume.release();
+    await expect(pending).rejects.toMatchObject({ code: "PERCEPTION_REVOKED" });
+    expect(await wake.binding(scope)).toBeUndefined();
+    wake.watch = watch;
+    await register();
+    expect(await wake.binding(scope)).toMatchObject({ leaseId });
+  } finally { resume.release(); f.close(); db.close(); }
 });

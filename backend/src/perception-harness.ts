@@ -323,29 +323,36 @@ export function createPerceptionHarnessScheduler(input: {
       return result;
     },
     /** Explicit Agent event-tool read. This is demand-driven and never polls. */
-    async read(afterSequence = cursor, limit = 128): Promise<PerceptionWakeBoundary> {
+    async read(afterSequence = cursor, limit = 128,
+      select?: (page: PerceptionWakeBoundary) => number,
+      deferDelivery?: (publish: () => void) => void): Promise<PerceptionWakeBoundary> {
       if (!Number.isSafeInteger(afterSequence) || afterSequence < cursor || afterSequence > readThrough) {
         throw new Error("Perception event read cursor is outside the acknowledged or delivered range");
       }
       const page = await input.store.read(input.subscriptionId, afterSequence, limit);
       const effectiveAfter = Math.max(afterSequence, page.acknowledgedThrough);
       const events = [...page.events].sort((left, right) => left.sequence - right.sequence);
-      if (page.gap) return Object.freeze({ events, nextTurnWake: true, inputBlocked: true, eventGap: page.gap });
-      let expected = effectiveAfter + 1;
-      for (const event of events) {
-        if (event.sequence !== expected || event.sourceGeneration !== input.sourceGeneration) {
-          return Object.freeze({ events, nextTurnWake: true, inputBlocked: true });
-        }
-        expected += 1;
+      const discontinuous = !!page.gap || (!events.length && page.highWatermark > effectiveAfter) ||
+        events.some((event, i) => event.sequence !== effectiveAfter + i + 1 || event.sourceGeneration !== input.sourceGeneration);
+      const inputBlocked = discontinuous || page.blocked || await input.store.hasBlockingEvents(input.subscriptionId) ||
+        events.some(event => event.requiresAck || event.priority === "P0" || event.priority === "P1");
+      const boundary = {
+        events, inputBlocked, nextTurnWake: discontinuous || page.highWatermark > (events.at(-1)?.sequence ?? effectiveAfter),
+        ...(page.gap && { eventGap: page.gap }),
+      };
+      // A database read can be much larger than one decision. Only a contiguous,
+      // delivered prefix can authorize later reads or acknowledgement.
+      const count = select ? select(boundary) : events.length;
+      if (!Number.isSafeInteger(count) || count < 0 || count > events.length) throw new Error("Invalid event prefix");
+      const through = !discontinuous && count ? events[count - 1].sequence : undefined;
+      if (through !== undefined) {
+        const publish = () => { readThrough = Math.max(readThrough, through); };
+        if (deferDelivery) deferDelivery(publish);
+        else publish();
       }
-      if (!events.length && page.highWatermark > effectiveAfter) return Object.freeze({ events, nextTurnWake: true, inputBlocked: true });
-      if (events.length) readThrough = Math.max(readThrough, events.at(-1)!.sequence);
-      const storeBlocked = await input.store.hasBlockingEvents(input.subscriptionId);
       return Object.freeze({
-        events,
-        nextTurnWake: page.highWatermark > readThrough,
-        inputBlocked: storeBlocked || events.some((event) => event.priority === "P0" || event.priority === "P1"),
-        ...(events.length ? { readThrough: events.at(-1)!.sequence } : {}),
+        ...boundary, events: events.slice(0, count), nextTurnWake: boundary.nextTurnWake || count < events.length,
+        ...(through !== undefined && { readThrough: through }),
       });
     },
     beginTurn(): () => void {

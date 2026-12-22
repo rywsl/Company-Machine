@@ -181,6 +181,34 @@ describe("perception Harness boundaries", () => {
     expect(calls).toEqual(["read"]);
   });
 
+  test("an event budget publishes only a delivered prefix and never a speculative acknowledgement", async () => {
+    const pending = [event("P3", 1), event("P1", 2), event("P2", 3)];
+    const value: PerceptionEventStore = {
+      read: async (_id, after = 0) => readPage({
+        events: pending.filter(e => e.sequence > after), lastSequence: 3, blocked: true,
+      }),
+      ack: async (_id, through) => ({ acknowledgedThrough: through, blocked: through < 3 }),
+      hasBlockingEvents: async () => true,
+    };
+    const scheduler = createPerceptionHarnessScheduler({ store: value, subscriptionId: "sub", sourceGeneration: "surface-a" });
+    let publish!: () => void;
+    const page = await scheduler.read(0, 128, () => 1, commit => { publish = commit; });
+    expect(page).toMatchObject({ events: [pending[0]], readThrough: 1, inputBlocked: true, nextTurnWake: true });
+    await expect(scheduler.ackRequested(1)).rejects.toThrow("outside the delivered cursor");
+    publish();
+    await expect(scheduler.ackRequested(2)).rejects.toThrow("outside the delivered cursor");
+    await expect(scheduler.read(2)).rejects.toThrow("outside the acknowledged or delivered range");
+    const exhausted = await scheduler.read(1, 128, () => 0);
+    expect(exhausted).toMatchObject({ events: [], nextTurnWake: true, inputBlocked: true });
+    expect(exhausted.readThrough).toBeUndefined();
+    await expect(scheduler.ackRequested(2)).rejects.toThrow("outside the delivered cursor");
+    await scheduler.ackRequested(1);
+    const resumed = await scheduler.read();
+    expect(resumed.events).toEqual(pending.slice(1));
+    await scheduler.ackRequested(3);
+    expect(scheduler.cursor).toBe(3);
+  });
+
   test("supports explicit event-tool reads and only acknowledges a delivered cursor", async () => {
     const calls: string[] = [];
     const value: PerceptionEventStore = {
