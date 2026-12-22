@@ -1210,7 +1210,11 @@ export class ManagedBrowser {
     return { chrome: running.chrome, sessionId: live.sessionId, info, slot, live };
   }
 
-  async perform(accountId: string, tabId: string, token: string, action: BrowserAction, checkDocument?: BrowserDocumentCheck): Promise<BrowserActionResult> {
+  async perform(accountId: string, tabId: string, token: string, action: BrowserAction,
+    checkDocument?: BrowserDocumentCheck, beforeInput?: (phase: "prepare" | "dispatch") => void): Promise<BrowserActionResult> {
+    // A conditional execution driver can use only bound selector actions.
+    if (beforeInput && (!checkDocument || !["click", "fill", "press"].includes(action.type)
+      || !("selector" in action) || !action.selector)) throw new FactoryError("BROWSER_INPUT_INVALID", "需要可复验的浏览器目标");
     const execute = () => this.serial(accountId, tabId, async () => {
       const lease = this.lease(accountId, tabId, token);
       const origins = lease.owner.kind === "human" ? undefined : lease.owner.origins;
@@ -1243,7 +1247,11 @@ export class ManagedBrowser {
         this.save();
         return { url: slot.url, title: "" };
       }
-      const response = await browserPageAction(chrome, sessionId, action, origins, live.inputScale, lease.owner.kind === "captcha", false, checkDocument);
+      const fence = beforeInput && ((phase: "prepare" | "dispatch") => {
+        this.lease(accountId, tabId, token);
+        beforeInput(phase);
+      });
+      const response = await browserPageAction(chrome, sessionId, action, origins, live.inputScale, lease.owner.kind === "captcha", false, checkDocument, fence);
       return { ...response, url: publicAddress(response.url) };
     });
     if (action.type !== "waitFor") return execute();

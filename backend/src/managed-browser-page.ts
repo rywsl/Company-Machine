@@ -383,6 +383,7 @@ async function inspectPage(
   settleMs: number,
   allowChallenge: boolean,
   gateTexts: string[],
+  boundInput = false,
 ): Promise<PageResult> {
   const viewport = { width: innerWidth, height: innerHeight };
   const result: PageResult = { url: location.href, title: document.title, viewport };
@@ -493,7 +494,11 @@ async function inspectPage(
     return { ...result, failure: "selector" };
   }
   let matches: Element[];
-  try { matches = Array.from(document.querySelectorAll(selector)).filter(visible); }
+  try {
+    const nodes = document.querySelectorAll(selector);
+    if (boundInput && nodes.length !== 1) return { ...result, failure: "ambiguous" };
+    matches = Array.from(nodes).filter(visible);
+  }
   catch { return { ...result, failure: "selector" }; }
   let checked: BrowserCheckedState | undefined;
   if (semantic) {
@@ -528,17 +533,24 @@ async function inspectPage(
     if (element.matches("input,textarea,select,[contenteditable=true]")) return { ...result, failure: "private" };
     return { ...result, text: textOf(element).trim().slice(0, 8_000) };
   }
-  element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  if (boundInput) {
+    const { left, top, right, bottom } = element.getBoundingClientRect();
+    const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+    if (left < 0 || top < 0 || right > innerWidth || bottom > innerHeight || !hit || !element.contains(hit)
+      || element.closest("[aria-disabled=true]")) return { ...result, failure: "covered" };
+  } else element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   if (!(element instanceof HTMLElement) || element.matches(":disabled")) return { ...result, failure: "missing" };
   if (action.type === "fill") {
     const editable = element.matches("input:not([type=file]):not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]),textarea,[contenteditable=true]");
     if (!editable || element.matches("[readonly]")) return { ...result, failure: "editable" };
     element.focus();
+    if (boundInput && document.activeElement !== element) return { ...result, failure: "focus" };
     if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) element.select();
     return result;
   }
   if (action.type === "press") {
     element.focus();
+    if (boundInput && document.activeElement !== element) return { ...result, failure: "focus" };
     return result;
   }
   const rect = element.getBoundingClientRect();
@@ -678,8 +690,11 @@ async function dragPath(chrome: ChromeSession, sessionId: string, action: Extrac
 export async function browserPageAction(
   chrome: ChromeSession, sessionId: string, action: PageAction, origins?: readonly string[],
   scale = 1, allowChallenge = false, humanInspection = false, checkDocument?: BrowserDocumentCheck,
+  beforeInput?: (phase: "prepare" | "dispatch") => void,
 ): Promise<BrowserActionResult> {
   checkPageAction(action);
+  if (beforeInput && (!checkDocument || !["click", "fill", "press"].includes(action.type)
+    || !("selector" in action) || !action.selector)) throw invalidInput();
   if (["clickAt", "drag", "captchaOpen", "captchaCommit", "captchaFill"].includes(action.type) && !allowChallenge) {
     throw new FactoryError("BROWSER_TAB_BUSY", "验证码操作需要验证码租约");
   }
@@ -774,26 +789,79 @@ export async function browserPageAction(
   }
 
   const expression = `(${inspectPage.toString()})(${JSON.stringify(action)}, `
-    + `${JSON.stringify(origins)}, (${scanCaptchaInPage.toString()}), ${JSON.stringify(CAPTCHA_PATTERNS)}, 0, ${JSON.stringify(allowChallenge)}, ${JSON.stringify(CAPTCHA_GATE_TEXTS)})`;
+    + `${JSON.stringify(origins)}, (${scanCaptchaInPage.toString()}), ${JSON.stringify(CAPTCHA_PATTERNS)}, 0, ${JSON.stringify(allowChallenge)}, ${JSON.stringify(CAPTCHA_GATE_TEXTS)}, ${!!beforeInput})`;
+  beforeInput?.("prepare");
   const response = await evaluate(expression);
   if (checkDocument && response.url !== frameTree.frame.url + (frameTree.frame.urlFragment ?? "")) {
     await checkDocument({ url: response.url, loaderId: frameTree.frame.loaderId });
   }
   const captcha = response.captcha ? caption(response.captcha) : undefined;
-  if (response.failure === "captcha") throw humanVerification(captcha);
+  // Reject every failed lookup before Backspace, typing, or keyboard events.
+  if (response.failure) return finish(response, captcha);
+  const recheck = async () => {
+    const { frameTree: latest } = await chrome.send<{ frameTree: typeof frameTree }>("Page.getFrameTree", {}, sessionId);
+    if (latest.frame.loaderId !== frameTree.frame.loaderId || latest.frame.id !== frameTree.frame.id ||
+        latest.frame.url + (latest.frame.urlFragment ?? "") !== response.url) {
+      throw elementFailure("目标文档已变更");
+    }
+    await checkDocument!(latest.frame);
+  };
+  const checkFocus = async (selector: string) => {
+    // Recheck after the asynchronous document lookup, before any destructive
+    // key press, and again after Backspace handlers may have shifted focus.
+    const focused = await evaluate(`(() => {
+      const nodes = document.querySelectorAll(${JSON.stringify(selector)});
+      const target = nodes[0];
+      const rect = target?.getBoundingClientRect();
+      const ready = nodes.length === 1 && document.activeElement === target &&
+        !target.matches(":disabled,[readonly]") && !target.closest("[aria-disabled=true]") &&
+        rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.top >= 0 &&
+        rect.right <= innerWidth && rect.bottom <= innerHeight &&
+        target.contains(document.elementFromPoint((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2));
+      return {url:location.href,title:"",matches:ready};
+    })()`);
+    if (focused.matches !== true || focused.url !== response.url) throw elementFailure("目标焦点已变更");
+  };
+  if (beforeInput) await recheck();
   if ((action.type === "click" || action.type === "cardControl" && action.activate) && response.point) {
-    await clickPoint(chrome, sessionId, response.point, scale);
+    if (beforeInput) {
+      beforeInput("prepare");
+      await browserInput(chrome, sessionId, { type: "mouse", action: "move", ...response.point }, scale);
+      await sleep(40);
+      // Hover may replace a control or raise an overlay. Re-run the bounded
+      // lookup in the same isolated world and require the identical hit point.
+      const hit = await evaluate(expression);
+      if (hit.failure) return finish(hit, caption(hit.captcha));
+      if (!hit.point || hit.point.x !== response.point.x || hit.point.y !== response.point.y)
+        throw elementFailure("目标位置已变更");
+      await recheck();
+      beforeInput("dispatch");
+      await browserInput(chrome, sessionId, { type: "mouse", action: "down", ...hit.point }, scale);
+      // Always balance our acknowledged down, even if ownership changes.
+      await browserInput(chrome, sessionId, { type: "mouse", action: "up", ...hit.point }, scale);
+    } else await clickPoint(chrome, sessionId, response.point, scale);
   }
   if (action.type === "fill") {
+    if (beforeInput) await checkFocus(action.selector);
+    beforeInput?.("dispatch");
     await keyInput(chrome, sessionId, { type: "key", action: "down", key: "Backspace" });
     await keyInput(chrome, sessionId, { type: "key", action: "up", key: "Backspace" });
-    if (action.text) await browserInput(chrome, sessionId, { type: "text", text: action.text });
+    if (action.text) {
+      if (beforeInput) {
+        await recheck();
+        await checkFocus(action.selector);
+      }
+      beforeInput?.("dispatch");
+      await browserInput(chrome, sessionId, { type: "text", text: action.text });
+    }
   }
   if (action.type === "press") {
     const combination = action.key.split("+");
     const key = combination.pop() ?? "";
     if (!key || combination.some(modifier => !Object.hasOwn(modifierFlags, modifier))) throw invalidInput();
     const modifiers = combination.reduce((mask, modifier) => mask | modifierFlags[modifier], 0);
+    if (beforeInput) await checkFocus(action.selector!);
+    beforeInput?.("dispatch");
     await keyInput(chrome, sessionId, { type: "key", action: "down", key, modifiers });
     await keyInput(chrome, sessionId, { type: "key", action: "up", key, modifiers });
   }

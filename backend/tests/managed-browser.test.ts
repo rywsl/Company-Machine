@@ -16,7 +16,7 @@ import type { SecretProvider } from "../src/providers";
 import { FakeClock, SystemClock } from "../src/legacy/foundation";
 import type { BrowserAuthorizations } from "../src/browser-authorization";
 import { ManagedBrowser } from "../src/managed-browser";
-import { browserAddress } from "../src/managed-browser-page";
+import { browserAddress, browserPageAction } from "../src/managed-browser-page";
 import { chromeFullVersion, locateChrome, pinnedChromeMajor } from "../src/chrome-locate";
 
 function chromeFixture() {
@@ -62,6 +62,45 @@ function compressedChromeZip(binary: string, bytes: Buffer) {
   end.writeUInt32LE(local.length + name.length + compressed.length, 16);
   return Buffer.concat([local, name, compressed, central, name, end]);
 }
+
+test("bound browser actions recheck authority and document after asynchronous lookup before dispatch", async () => {
+  const url = "https://example.invalid/form";
+  const calls: string[] = [];
+  let loaderId = "initial", revoke = false, focused = true, failure: string | undefined;
+  const chrome = { async send(method: string, params: { type?: string }) {
+    if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "frame", loaderId, url } } };
+    if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+    if (method === "Runtime.evaluate") return { result: { value: { title: "", url, point: { x: 8, y: 8 }, matches: focused, failure } } };
+    calls.push(params.type ?? method);
+    if (params.type === "mouseMoved") loaderId = "changed";
+    if (params.type === "keyUp") revoke = true;
+    return {};
+  } };
+  const check = async () => {};
+  const fence = (phase: "prepare" | "dispatch") => {
+    if (phase === "dispatch" && revoke) throw Error("revoked");
+  };
+  const send = (action: Parameters<typeof browserPageAction>[2]) =>
+    browserPageAction(chrome as never, "tab", action, ["https://example.invalid"], 1, false, false, check, fence);
+  await expect(send({ type: "press", key: "Enter" })).rejects.toMatchObject({ code: "BROWSER_INPUT_INVALID" });
+  await expect(send({ type: "click", selector: "#go" })).rejects.toMatchObject({ code: "BROWSER_ELEMENT_UNAVAILABLE" });
+  expect(calls).toEqual(["mouseMoved"]);
+  calls.length = 0;
+  failure = "missing";
+  await expect(send({ type: "fill", selector: "#form", text: "value" })).rejects.toMatchObject({ code: "BROWSER_ELEMENT_UNAVAILABLE" });
+  failure = undefined;
+  focused = false;
+  await expect(send({ type: "fill", selector: "#form", text: "value" })).rejects.toMatchObject({ code: "BROWSER_ELEMENT_UNAVAILABLE" });
+  await expect(send({ type: "press", selector: "#go", key: "Enter" })).rejects.toMatchObject({ code: "BROWSER_ELEMENT_UNAVAILABLE" });
+  expect(calls).toEqual([]);
+  focused = true;
+  revoke = true;
+  await expect(send({ type: "press", selector: "#go", key: "Enter" })).rejects.toThrow("revoked");
+  expect(calls).toEqual([]);
+  revoke = false;
+  await expect(send({ type: "fill", selector: "#form", text: "value" })).rejects.toThrow("revoked");
+  expect(calls).toEqual(["rawKeyDown", "keyUp"]);
+});
 
 test("managed Chrome starts disabled and saves distinct named accounts", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-browser-state-"));
