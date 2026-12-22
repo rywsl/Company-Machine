@@ -8,6 +8,13 @@ export type PerceptionChange = Readonly<{
   text?: Readonly<{ verified: boolean; before: string; after: string }>;
   box?: readonly number[];
   role?: string;
+  ref?: string;
+  sources?: readonly number[];
+  name?: string;
+  purpose?: string;
+  group?: number;
+  inferred?: boolean;
+  interacted?: boolean;
 }>;
 export type PerceptionContextInput = Readonly<{
   frame: number;
@@ -102,6 +109,48 @@ function initialStructure(structure: unknown): PerceptionChange[] {
   });
 }
 
+function currentRef(ref: unknown, frame: number, revision?: number): ref is string {
+  return typeof ref === "string" && ref.length <= 61 && Number.isSafeInteger(frame) && frame > 0 &&
+    Number.isSafeInteger(revision) && revision! >= 0 && ref.startsWith("r_6_" + frame + "_" + revision + "_") &&
+    /^r_6_[1-9]\d*_\d+_(?:0_[1-9]\d*|1_[1-9]\d*_(?:[0-9]|1[0-5]))$/.test(ref);
+}
+
+// A delta must point back to the current read-only desktop row. Names and
+// purposes are annotations supported by that workspace's active revisions,
+// never OCR, DOM labels, or evidence of identity across captures.
+function annotation(change: PerceptionChange, input: PerceptionContextInput) {
+  const { ref, sources, name, purpose, group, inferred, interacted } = change;
+  if (change.type === "removed" || !currentRef(ref, input.frame, input.revision)) return;
+  const page = input.structure as { frame?: number; revision?: number; active?: number[];
+    objects?: Array<Partial<PerceptionChange> & { source?: string; can_act?: boolean }> } | undefined;
+  const row = page?.objects?.[change.index];
+  if (!row || page?.frame !== input.frame || page.revision !== input.revision || !Array.isArray(page.active) ||
+      row.source !== "vision" || row.can_act !== false || row.ref !== ref || !geometry(change).box ||
+      !Array.isArray(row.box) || row.box.length !== 4 || !change.box!.every((v, i) => v === row.box![i])) return;
+  const taught = Array.isArray(sources) && sources.length > 0 && sources.length <= 256 &&
+    Array.isArray(row.sources) && sources.length === row.sources.length && Array.from(sources).every((k, i) =>
+      Number.isSafeInteger(k) && k > 0 && k <= input.revision! && k === row.sources![i] && page.active!.includes(k));
+  return { ref, ...(typeof group === "number" && Number.isSafeInteger(group) && group > 0 && group === row.group && { group }),
+    ...(typeof inferred === "boolean" && inferred === row.inferred && { inferred }),
+    ...(typeof interacted === "boolean" && interacted === row.interacted && { interacted }),
+    ...(taught && { sources: [...sources],
+      ...(typeof name === "string" && name && name === row.name && { name }),
+      ...(typeof purpose === "string" && purpose && purpose === row.purpose && { purpose }),
+    }) };
+}
+
+/** Only the bounded, serialized tail is a delivery receipt. Page expansion
+ * and the final decision budget are checked separately by the runtime. */
+export function deliveredPerceptionRefs(summary: PerceptionSummary): readonly string[] {
+  if (!summary.tail || summary.overBudget) return [];
+  const { frame, revision, changes } = JSON.parse(summary.tail);
+  const refs = new Set<string>();
+  for (const { type, ref } of changes) {
+    if (["added", "changed", "text_changed"].includes(type) && currentRef(ref, frame, revision)) refs.add(ref);
+  }
+  return [...refs];
+}
+
 function project(change: PerceptionChange) {
   const identity = change.identity;
   const object = identity?.verified === true && typeof identity.objectId === "string" && identity.objectId.trim()
@@ -115,6 +164,9 @@ function project(change: PerceptionChange) {
   }
   return { ...base, type: change.type === "added" || change.type === "removed" ? change.type : "changed" };
 }
+
+type PublishedChange = Omit<ReturnType<typeof project>, "priority"> &
+  Partial<Pick<PerceptionChange, "priority" | "ref" | "sources" | "name" | "purpose" | "group" | "inferred" | "interacted">>;
 
 /** Receives host-selected relevance and evidence, never guest-supplied identity.
  * The caller retains the authoritative event queue. An omitted event is not an
@@ -142,18 +194,21 @@ export function buildPerceptionContext(input: PerceptionContextInput): Perceptio
   const source = input.changes ?? (baseline ? initialStructure(input.structure) : []);
   const relevant = source.filter((change) => order.includes(change.priority));
   relevant.sort((a, b) => order.indexOf(a.priority) - order.indexOf(b.priority));
+  const annotated = relevant.map(change => annotation(change, input));
+  const teaching = annotated.some(Boolean);
   const body = {
     frame: count(input.frame),
-    previous: baseline || input.previous === undefined ? undefined : count(input.previous),
+    previous: baseline || input.previous === undefined || (revisionChanged && teaching) ? undefined : count(input.previous),
     ...(baseline && { baseline }),
     ...(baseline === "reset" && { continuityGap: true }),
+    ...((teaching || revisionChanged) && input.revision !== undefined && { revision: count(input.revision) }),
     ...(revisionChanged && { revisionChanged: true,
-      revision: input.revision === undefined ? undefined : count(input.revision),
       previousRevision: input.previousRevision === undefined ? undefined : count(input.previousRevision) }),
     ageMs: Math.ceil(input.ageMs),
-    unchangedObjects: baseline || input.unchangedObjects === undefined ? undefined : count(input.unchangedObjects),
+    unchangedObjects: baseline || input.unchangedObjects === undefined || (revisionChanged && teaching)
+      ? undefined : count(input.unchangedObjects),
     pendingEvents: events,
-    changes: [] as ReturnType<typeof project>[],
+    changes: [] as PublishedChange[],
   };
   let tail = events.length || baseline || revisionChanged ? JSON.stringify(body) : "";
   let added = tokens(tail);
@@ -164,7 +219,7 @@ export function buildPerceptionContext(input: PerceptionContextInput): Perceptio
       omitted: relevant.length + events.length, overBudget: true };
   }
   const seen = new Set<string>();
-  for (const change of relevant) {
+  for (const [i, change] of relevant.entries()) {
     if (body.changes.length >= maxChanges) break;
     // Large verified text can still fit as a visual delta. Preserve focus
     // before trying less important observations and never truncate a value.
@@ -173,7 +228,23 @@ export function buildPerceptionContext(input: PerceptionContextInput): Perceptio
     const current = baseline ? { ...change, type: "added" as const } : change;
     const item = project(current);
     const compact = { ...current, box: undefined, role: undefined };
-    const variants = [item];
+    const variants: PublishedChange[] = [];
+    const edit = annotated[i];
+    if (edit) {
+      // Preserve the current address and geometry under the 256-byte fallback.
+      // Drop whole optional fields, never a prefix of a name or a source list.
+      const { ref, sources, name, purpose, inferred, interacted } = edit;
+      variants.push({ ...item, ...edit });
+      const concise = { ...item, priority: undefined, ref };
+      variants.push({ ...concise, ...edit });
+      if (purpose) variants.push({ ...concise, sources, name, purpose });
+      if (name) variants.push({ ...concise, sources, name }, { ...concise, role: undefined, sources, name });
+      if (interacted !== undefined || inferred !== undefined)
+        variants.push({ ...concise, sources, inferred, interacted }, { ...concise, sources, interacted });
+      if (sources) variants.push({ ...concise, sources });
+      variants.push(concise, { ...concise, role: undefined });
+    }
+    variants.push(item);
     if (current.box && current.role) variants.push(project({ ...current, role: undefined }));
     if (current.box || current.role) variants.push(project(compact));
     if (item.type === "text_changed") variants.push(project({ ...compact, type: "changed" }));

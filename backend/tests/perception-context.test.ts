@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import {
-  appendPerceptionTail, buildPerceptionContext, compactPerceptionHistory, estimatePerceptionTokens,
+  appendPerceptionTail, buildPerceptionContext, compactPerceptionHistory, deliveredPerceptionRefs, estimatePerceptionTokens,
   type PerceptionHistoryEntry,
 } from "../src/perception-context";
 import {
@@ -65,6 +65,69 @@ test("summarizes initial geometry and verified deltas without returning a full p
     changes: [{ index: 1, type: "text_changed", before: "0", after: "3", object: "display", box: [4, 4, 50, 30] }],
   });
   expect(later.newTokens).toBeLessThanOrEqual(256);
+});
+
+test("delivers only budgeted desktop correction references and active teaching labels", () => {
+  const row = { source: "vision", can_act: false, role: "button", box: [150, 120, 220, 150],
+    ref: "r_6_42_3_1_3_0", sources: [3], name: "保存设置", purpose: "设置".repeat(80),
+    group: 1, inferred: false, interacted: true, publicLabel: "private" };
+  const other = { ...row, ref: "r_6_42_3_0_8", sources: [], name: "private", purpose: "private" };
+  const structure = { frame: 42, revision: 3, active: [3], objects: [row, other] };
+  const data = { ageMs: 14, frame: 42, revision: 3, structure, changes: [
+    { ...row, index: 0, priority: "unknown", type: "added" },
+    { ...other, index: 1, priority: "unknown", type: "added" },
+  ] } as const;
+  for (const extra of [{}, { previous: 42, previousRevision: 2, unchangedObjects: 18 }]) {
+    const summary = buildPerceptionContext({ ...data, ...extra });
+    const body = JSON.parse(summary.tail);
+    expect(body).toMatchObject({ frame: 42, revision: 3, changes: [
+      { index: 0, type: "added", ref: row.ref, box: row.box, name: row.name, sources: [3] },
+    ] });
+    expect(body.previousRevision === 2 ? body.revisionChanged : body.baseline === "initial").toBeTrue();
+    expect(summary.newTokens).toBeLessThanOrEqual(256);
+    expect(summary.tail).not.toMatch(/private|purpose|publicLabel|text_changed/);
+    expect(summary.omitted).toBe(1);
+    expect(deliveredPerceptionRefs(summary)).toEqual([row.ref]);
+    expect(deliveredPerceptionRefs({ ...summary, overBudget: true })).toEqual([]);
+  }
+  const expanded = buildPerceptionContext({ ...data, page: structure, maxSummaryTokens: 1200 });
+  expect(expanded.pageTokens).toBe(estimatePerceptionTokens(structure));
+  expect(expanded.newTokens).toBeLessThanOrEqual(2048);
+  expect(deliveredPerceptionRefs(expanded)).toEqual([row.ref, other.ref]);
+  expect(JSON.parse(expanded.tail).changes[0]).toMatchObject({ purpose: row.purpose,
+    group: 1, inferred: false, interacted: true });
+  expect(expanded.tail).not.toContain("private");
+  const state = buildPerceptionContext({ ...data, previous: 41, unchangedObjects: 1,
+    changes: [{ ...data.changes[1], type: "changed" }] });
+  expect(JSON.parse(state.tail).changes[0]).toMatchObject({ type: "changed", ref: other.ref, interacted: true });
+  expect(state.newTokens).toBeLessThanOrEqual(256);
+  const denied = buildPerceptionContext({ ...data, page: structure, maxTokens: expanded.pageTokens - 1 });
+  expect(denied.overBudget).toBeTrue();
+  expect(deliveredPerceptionRefs(denied)).toEqual([]);
+});
+
+test("rejects removed, stale, unbound and unverified desktop annotation evidence", () => {
+  const row = { source: "vision", can_act: false, ref: "r_6_42_3_0_1", box: [1, 2, 40, 20],
+    name: "private", purpose: "private", sources: [2] };
+  const structure = { frame: 42, revision: 3, active: [2], objects: [row] };
+  const change = { ...row, index: 0, priority: "focus", type: "changed" } as const;
+  const data = { ageMs: 1, frame: 42, previous: 41, revision: 3, structure, changes: [change] };
+  for (const patch of [{ frame: 43 }, { revision: 4 }, { structure: undefined },
+    { changes: [{ ...change, type: "removed" as const }] }, { changes: [{ ...change, index: 1 }] },
+    { changes: [{ ...change, ref: "v6:r1" }] }, { changes: [{ ...change, box: [2, 3, 4, 6] }] },
+    ...[{ can_act: true }, { source: "browser" }, { ref: "r_6_42_3_0_3" }].map(fields => ({
+      structure: { ...structure, objects: [{ ...row, ...fields }] },
+    }))]) {
+    const summary = buildPerceptionContext({ ...data, ...patch });
+    expect(summary.tail).not.toMatch(/private|sources|ref/);
+    expect(deliveredPerceptionRefs(summary)).toEqual([]);
+  }
+  for (const patch of [{ structure: { ...structure, active: [] } },
+    { changes: [{ ...change, sources: [1] }] }, { changes: [{ ...change, sources: [] }] }]) {
+    const summary = buildPerceptionContext({ ...data, ...patch });
+    expect(summary.tail).not.toMatch(/private|sources/);
+    expect(deliveredPerceptionRefs(summary)).toEqual([row.ref]);
+  }
 });
 
 test("resets broken continuity and preserves same-frame revisions and anomaly references", () => {
