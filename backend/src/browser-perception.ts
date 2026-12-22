@@ -249,6 +249,8 @@ function encode(rgb: Uint8Array, width: number, height: number) {
   ]);
 }
 
+export { encode as encodePerceptionPng };
+
 const shape = ({ page, document, layout }: Observation) =>
   JSON.stringify([document, page.url, page.viewport, layout, page.elements, page.captcha?.found]);
 const layoutDigest = (observation: Observation) => digestBytes(new TextEncoder().encode(shape(observation)));
