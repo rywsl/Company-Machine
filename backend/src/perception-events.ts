@@ -40,6 +40,7 @@ export type Awaitable<T> = T | Promise<T>;
 export interface PerceptionEventStore {
   bind(scope: PerceptionEventScope, sourceGeneration: string, createdAt: number): Awaitable<PerceptionEventSubscription>;
   append(subscriptionId: string, event: NewPerceptionEvent, maxBufferedEvents: number): Awaitable<PerceptionEvent>;
+  demoteCompletion?(event: PerceptionEvent): Awaitable<PerceptionEvent>;
   read(subscriptionId: string, afterSequence: number, limit: number): Awaitable<PerceptionEventRead>;
   ack(subscriptionId: string, throughSequence: number): Awaitable<PerceptionEventAck>;
   hasBlockingEvents(subscriptionId: string): Awaitable<boolean>;
@@ -51,6 +52,20 @@ const priorityRank: Record<PerceptionPriority, number> = { P0: 0, P1: 1, P2: 2, 
 // acknowledgement. Its priority must never make it eligible for eviction.
 const critical = (e: Pick<PerceptionEvent, "priority" | "requiresAck">) => e.priority === "P0" || e.priority === "P1" || e.requiresAck;
 const asJson = (value: unknown) => canonicalJson(value);
+/** Only a still-pending, byte-identical completion may be corrected. Never
+ * reinsert deleted history or move a consumer's acknowledgement backwards. */
+async function demoteCompletion(db: StateDatabase | AsyncStateDatabase, event: PerceptionEvent) {
+  if (event.type !== "VERIFIED" || !event.requiresAck) throw Error("PERCEPTION_EVENT_PERSISTENCE_FAILED");
+  const next = { ...event, type: "COMPLETION_CANDIDATE" };
+  const result = await db.query(`UPDATE perception_events SET type=?,payload_json=?
+    WHERE subscription_id=? AND sequence=? AND event_id=? AND type='VERIFIED'
+      AND requires_ack=1 AND payload_json=? AND EXISTS (
+        SELECT 1 FROM perception_event_subscriptions WHERE subscription_id=? AND acknowledged_through<?)`)
+    .run(next.type, asJson(next), event.subscriptionId, event.sequence, event.eventId, asJson(event),
+      event.subscriptionId, event.sequence);
+  if (result.changes !== 1) throw Error("PERCEPTION_EVENT_PERSISTENCE_FAILED");
+  return next;
+}
 const parseEvent = (row: Record<string, unknown>): PerceptionEvent => {
   const e = JSON.parse(String(row.payload_json)) as PerceptionEvent;
   return { ...e, subscriptionId: String(row.subscription_id), sequence: Number(row.sequence), eventId: String(row.event_id) };
@@ -64,6 +79,7 @@ const subFromRow = (row: Record<string, unknown>): PerceptionEventSubscription =
 /** Synchronous StateDatabase adapter. Call migration before constructing it. */
 export class SyncPerceptionEventStore implements PerceptionEventStore {
   constructor(private readonly db: StateDatabase) { migratePerceptionEvents(db); }
+  demoteCompletion(event: PerceptionEvent) { return demoteCompletion(this.db, event); }
   bind(scope: PerceptionEventScope, sourceGeneration: string, createdAt: number) {
     const scopeJson = asJson(scope);
     const existing = this.db.query("SELECT * FROM perception_event_subscriptions WHERE scope_json=? AND source_generation=? AND status='active' ORDER BY created_at DESC LIMIT 1").get(scopeJson, sourceGeneration);
@@ -150,6 +166,7 @@ export class SyncPerceptionEventStore implements PerceptionEventStore {
 /** Promise-based adapter for Bun.SQL storage providers. */
 export class AsyncPerceptionEventStore implements PerceptionEventStore {
   constructor(private readonly db: AsyncStateDatabase) {}
+  demoteCompletion(event: PerceptionEvent) { return demoteCompletion(this.db, event); }
   async initialize() { await migratePerceptionEventsAsync(this.db); }
   async bind(scope: PerceptionEventScope, sourceGeneration: string, createdAt: number) {
     const scopeJson = asJson(scope);
@@ -239,14 +256,37 @@ export class AsyncPerceptionEventStore implements PerceptionEventStore {
 }
 
 export class PerceptionEventService {
+  private readonly completions = new Map<string, Promise<boolean>>();
   constructor(readonly store: PerceptionEventStore, private readonly options: { maxBufferedEvents?: number; maxReadEvents?: number } = {}) {}
   bind(scope: PerceptionEventScope, sourceGeneration: string, createdAt = perceptionWallMs()) { return this.store.bind(scope, sourceGeneration, createdAt); }
   append(subscriptionId: string, event: NewPerceptionEvent) {
     if (!event.type || event.type.length > 255 || !event.sourceGeneration || event.sourceGeneration.length > 256 || event.actionId !== undefined && event.actionId.length > 128 || event.frameId !== undefined && !Number.isSafeInteger(event.frameId) || !Number.isSafeInteger(event.observedAt) || !Array.isArray(event.evidenceRefs) || event.evidenceRefs.some(ref => typeof ref !== "string") || !["P0","P1","P2","P3","P4"].includes(event.priority)) throw new Error("PERCEPTION_EVENT_INVALID");
     return this.store.append(subscriptionId, event, this.options.maxBufferedEvents ?? 1024);
   }
+  demoteCompletion(event: PerceptionEvent) {
+    if (!this.store.demoteCompletion) throw Error("PERCEPTION_EVENT_PERSISTENCE_FAILED");
+    return this.store.demoteCompletion(event);
+  }
+  /** A concurrent wake probe must not consume a provisional receipt while
+   * its writer is still deciding whether a blocking event overtook it. */
+  beginCompletion(subscriptionId: string) {
+    if (this.completions.has(subscriptionId)) throw Error("PERCEPTION_EVENT_PERSISTENCE_FAILED");
+    let finish!: (success: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { finish = resolve; });
+    this.completions.set(subscriptionId, pending);
+    return (success: boolean) => {
+      if (this.completions.get(subscriptionId) !== pending) return;
+      this.completions.delete(subscriptionId);
+      finish(success);
+    };
+  }
   read(subscriptionId: string, afterSequence = 0, limit = this.options.maxReadEvents ?? 256) {
     if (!Number.isSafeInteger(afterSequence) || afterSequence < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 4096) throw new Error("PERCEPTION_EVENT_CURSOR_INVALID");
+    const pending = this.completions.get(subscriptionId);
+    if (pending) return pending.then(success => {
+      if (!success) throw Error("PERCEPTION_EVENT_PERSISTENCE_FAILED");
+      return this.store.read(subscriptionId, afterSequence, limit);
+    });
     return this.store.read(subscriptionId, afterSequence, limit);
   }
   ack(subscriptionId: string, throughSequence: number) { return this.store.ack(subscriptionId, throughSequence); }

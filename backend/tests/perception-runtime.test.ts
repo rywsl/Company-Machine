@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { ManagedDatabase } from "../src/sqlite";
 import { PerceptionEventService, SyncPerceptionEventStore } from "../src/perception-events";
 import { executionCapabilities } from "../src/execution-capabilities";
+import { ExecutionAuthority } from "../src/execution-authority";
 import { PerceptionWakeScheduler } from "../src/perception-wake";
 import { PerceptionRuntime, type PerceptionRuntimeGrant, type PerceptionRuntimeOptions,
   type PerceptionRuntimeSession, type PerceptionRuntimeEvent } from "../src/perception-runtime";
@@ -943,4 +944,274 @@ test("perception runtime releases a wake reservation after storage failure or ca
     await register();
     expect(await wake.binding(scope)).toMatchObject({ leaseId });
   } finally { resume.release(); f.close(); db.close(); }
+});
+
+function correctionFixture(options: PerceptionRuntimeOptions = {}) {
+  const f = fixture(options);
+  const edits: Args[] = [];
+  const grants = { ...approved, permissions: { ...approved.permissions, annotate: true } };
+  f.grant(grants);
+  let revision = 0, frame = 3;
+  const active = new Set<number>();
+  const observe = f.session.observe;
+  const visible = () => "r_6_" + frame + "_" + revision + "_0_1";
+  const hidden = () => "r_6_" + frame + "_" + revision + "_0_2";
+  const issued: string[][] = [];
+  f.session.observe = async (args, control) => {
+    const original = (await observe(args, control)).snapshot!;
+    const target = { ref: visible(), box: [1, 1, 6, 6], role: "button", source: "vision", can_act: false };
+    const page = { frame, revision, width: 24, height: 16, active: [...active], suspended: [],
+      objects: [target, { ...target, ref: hidden(), box: [8, 1, 12, 6] }] };
+    const changes = [{ index: 0, type: "added" as const, priority: "focus" as const, ...target }];
+    control.deferIssuance?.(refs => { issued.push([...(refs ?? [])]); });
+    return { status: "ok", snapshot: { ...original, structureRevision: revision,
+      value: { ...original.value, page, changes } } };
+  };
+  f.session.correct = async (request, control) => {
+    expect(await control.active()).toBe(true);
+    expect(request).toMatchObject({ frame, structureRevision: revision });
+    const change = request.change as Args;
+    edits.push(change);
+    revision++;
+    if (change.op === "revoke") active.delete(Number(change.revision));
+    else active.add(revision);
+    return { status: "ok", structureRevision: revision, hidden: "private" };
+  };
+  const correct = (leaseId: unknown, change: Args) => ({ op: "correct", leaseId, frame, structureRevision: revision, change });
+  return { ...f, grants, edits, issued, visible, hidden, correct, advance() { frame++; } };
+}
+const addRegion = { op: "add", box: [1, 1, 5, 5], kind: "button", name: "确认", layer: "ui" };
+
+test("desktop corrections require an annotated lease and a successfully delivered current observation", async () => {
+  const f = correctionFixture();
+  try {
+    f.grant(approved);
+    const denied = await f.observe();
+    await expect(f.call(f.correct(denied.leaseId, addRegion))).rejects.toMatchObject({ code: "PERCEPTION_LEASE_DENIED" });
+    await f.call({ op: "stop", leaseId: denied.leaseId });
+    f.grant({ ...f.grants, permissions: { ...f.grants.permissions, input: false, execute: false, persist: false } });
+    const { leaseId } = await f.call(start);
+    const request = f.correct(leaseId, addRegion);
+    await expect(f.call(request)).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    await f.call({ op: "observe", leaseId });
+    await expect(f.call({ ...request, leaseId: denied.leaseId })).rejects.toMatchObject({ code: "PERCEPTION_LEASE_DENIED" });
+    await expect(f.call({ ...request, kind: "browser" })).rejects.toMatchObject({ code: "PERCEPTION_INVALID" });
+    await expect(f.call({ ...request, frame: 1 })).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    await expect(f.call({ ...request, structureRevision: 2 })).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    for (const change of [{ ...addRegion, authority: "forged" }, { ...addRegion, box: [5, 1, 4, 2] },
+      { op: "update", target: f.visible() }, { op: "revoke", revision: 0 }, { op: "anchor", box: addRegion.box }]) {
+      await expect(f.call(f.correct(leaseId, change))).rejects.toMatchObject({ code: "PERCEPTION_INVALID" });
+    }
+    expect(await f.call(request)).toEqual({ status: "ok", structureRevision: 1 });
+    expect(f.counts.executed).toBe(0);
+    expect(f.edits).toEqual([addRegion]);
+  } finally { f.close(); }
+});
+
+test("desktop corrections bind summary refs, consume old plans and revoke only issued revisions", async () => {
+  const f = correctionFixture();
+  try {
+    const { leaseId } = await f.call(start);
+    const initial = await f.call({ op: "observe", leaseId });
+    expect(f.issued.at(-1)).toEqual([f.visible()]);
+    await expect(f.call(f.correct(leaseId, { op: "hallucination", target: f.hidden() })))
+      .rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    const edit = f.correct(leaseId, { op: "update", target: f.visible(), kind: "checkbox" });
+    expect(await f.call(edit)).toEqual({ status: "ok", structureRevision: 1 });
+    await expect(f.call(edit)).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    await expect(f.call({ op: "execute", leaseId, plan: plan(initial) })).rejects.toMatchObject({ code: "EXECUTION_INVALID" });
+    await expect(f.call(f.correct(leaseId, { op: "revoke", revision: 1 }))).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    expect((await f.call({ op: "observe", leaseId, consistency: "latest" })).blocked).toBe(true);
+    f.runtime.beginDecision(scope, "after-edit");
+    await f.call({ op: "observe", leaseId, includePage: true });
+    expect(f.issued.at(-1)).toEqual([f.visible(), f.hidden()]);
+    const remove = f.correct(leaseId, { op: "hallucination", target: f.hidden() });
+    expect(await f.call(remove)).toMatchObject({ structureRevision: 2 });
+    await f.call({ op: "observe", leaseId });
+    await expect(f.call(f.correct(leaseId, { op: "revoke", revision: 99 }))).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    expect(await f.call(f.correct(leaseId, { op: "revoke", revision: 2 }))).toMatchObject({ structureRevision: 3 });
+    f.runtime.beginDecision(scope, "after-revoke");
+    await f.call({ op: "observe", leaseId });
+    await expect(f.call(f.correct(leaseId, { op: "revoke", revision: 2 }))).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    expect(f.edits).toHaveLength(3);
+  } finally { f.close(); }
+});
+
+test("desktop corrections serialize against execution and stop on control takeover", async () => {
+  const f = correctionFixture();
+  const entered = gate(), resume = gate();
+  try {
+    const first = await f.observe();
+    const { leaseId } = first;
+    f.session.execute = async () => { entered.release(); await resume.pending; return { status: "completed" }; };
+    const running = f.call({ op: "execute", leaseId, plan: plan(first) });
+    await entered.pending;
+    await expect(f.call(f.correct(leaseId, addRegion))).rejects.toMatchObject({ code: "EXECUTION_CONTROL_BUSY" });
+    resume.release();
+    await running;
+    await f.call({ op: "observe", leaseId });
+    const correcting = gate(), respond = gate();
+    f.session.correct = async (_request, control) => {
+      correcting.release();
+      await respond.pending;
+      expect(control.signal.aborted).toBe(true);
+      expect(await control.active()).toBe(false);
+      return { status: "revoked" };
+    };
+    const request = f.correct(leaseId, addRegion);
+    const changing = f.call(request);
+    await correcting.pending;
+    expect(await f.call({ op: "observe", leaseId })).toMatchObject({ status: "busy" });
+    await expect(f.call(request)).rejects.toMatchObject({ code: "EXECUTION_CONTROL_BUSY" });
+    f.emit({ type: "takeover", priority: "P0" });
+    respond.release();
+    await expect(changing).rejects.toMatchObject({ code: "PERCEPTION_REVOKED" });
+    expect(f.edits).toHaveLength(0);
+  } finally { resume.release(); f.close(); }
+});
+
+test("desktop corrections reject a replaced background frame and exhausted decision budget before mutation", async () => {
+  const f = correctionFixture();
+  try {
+    const { leaseId } = await f.call({ ...start, mode: "interactive" });
+    const next = gate();
+    const original = f.session.observe;
+    f.session.observe = async (args, control) => {
+      if (control.background) { f.advance(); next.release(); }
+      return original(args, control);
+    };
+    await f.call({ op: "observe", leaseId });
+    const edit = f.correct(leaseId, addRegion);
+    await next.pending;
+    await expect(f.call(edit)).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    expect(f.edits).toHaveLength(0);
+    const { leaseId: other } = await f.call({ ...start, kind: "browser" });
+    await f.call({ op: "observe", leaseId: other, kind: "browser" });
+    await expect(f.call({ ...edit, leaseId: other })).rejects.toMatchObject({ code: "PERCEPTION_LEASE_DENIED" });
+  } finally { f.close(); }
+  const sample = correctionFixture();
+  let cost: number;
+  try {
+    const { leaseId } = await sample.call(start);
+    const frame = await sample.call({ op: "observe", leaseId });
+    cost = Buffer.byteLength(JSON.stringify(frame));
+  } finally { sample.close(); }
+  const denied = correctionFixture();
+  try {
+    denied.grant({ ...denied.grants, budget: { ...denied.grants.budget, maxNewTokensPerDecision: cost + 2 } });
+    const { leaseId } = await denied.call(start);
+    await denied.call({ op: "observe", leaseId });
+    await expect(denied.call(denied.correct(leaseId, addRegion))).rejects.toMatchObject({ code: "PERCEPTION_BUDGET" });
+    expect(denied.edits).toHaveLength(0);
+  } finally { denied.close(); }
+});
+
+test("desktop corrections cannot cross a shared control fence or revive a revoked epoch", async () => {
+  let approvals = 0;
+  const authority = new ExecutionAuthority({ approve: async () => { approvals++; return true; } });
+  const f = correctionFixture({ authority });
+  try {
+    const { leaseId } = await f.call(start);
+    await f.call({ op: "observe", leaseId });
+    const other = { ...scope, surfaceId: "alias", kind: "desktop" as const, attempt: 2 };
+    const permit = await authority.reserve(other, { basis: { taskRevision: 3, authorityEpoch: 1,
+      surfaceGeneration: "source" } }, approved, async () => true);
+    try {
+      await expect(f.call(f.correct(leaseId, addRegion))).rejects.toMatchObject({ code: "EXECUTION_CONTROL_BUSY" });
+      expect(await permit.active()).toBe(true);
+    } finally { permit.release(); }
+    authority.takeover(approved.controlDomain, approved.authorityEpoch);
+    await expect(f.call(f.correct(leaseId, addRegion))).rejects.toMatchObject({ code: "EXECUTION_AUTHORITY_DENIED" });
+    expect(f.edits).toHaveLength(0);
+    await f.call({ op: "stop", leaseId });
+    f.grant({ ...f.grants, authorityEpoch: 2 });
+    const next = await f.observe();
+    expect(await f.call(f.correct(next.leaseId, addRegion))).toEqual({ status: "ok", structureRevision: 1 });
+    expect(approvals).toBe(1);
+  } finally { f.close(); }
+});
+
+function completedWatch(f: ReturnType<typeof fixture>) {
+  const original = f.session.observe;
+  f.session.observe = async (args, control) => {
+    const snapshot = (await original(args, control)).snapshot!;
+    const watch = { completed: true, artifactVerified: true, evidenceRefs: ["artifact"] };
+    return { status: "ok", snapshot: { ...snapshot, value: { ...snapshot.value, watch } } };
+  };
+}
+
+test("perception runtime keeps a completion provisional when a blocker arrives during persistence", async () => {
+  const db = new ManagedDatabase(":memory:");
+  const store = new SyncPerceptionEventStore(db);
+  const events = new PerceptionEventService(store);
+  const wake = new PerceptionWakeScheduler(db, events);
+  const f = fixture({ events, wake });
+  const persisted = gate(), release = gate();
+  try {
+    completedWatch(f);
+    const { leaseId } = await f.call(start);
+    await f.call({ op: "watch", leaseId, waitForWake: true, watch: { timeoutMs: 5000 } });
+    const append = events.append.bind(events);
+    let receipt!: Awaited<ReturnType<typeof append>>;
+    events.append = async (sub, input) => {
+      const saved = await append(sub, input);
+      if (input.type === "VERIFIED") { receipt = saved; persisted.release(); await release.pending; }
+      return saved;
+    };
+    const control = { active: () => true, sessionId: "official", signal: new AbortController().signal };
+    const waiting = f.runtime.waitForWake(scope, control);
+    const observing = f.call({ op: "observe", leaseId });
+    await persisted.pending;
+    const probe = events.read(receipt.subscriptionId, 0);
+    f.emit({ priority: "P1", type: "dialog" });
+    release.release();
+    await observing;
+    expect((await probe).events[0].type).toBe("COMPLETION_CANDIDATE");
+    expect(await waiting).toMatchObject({ eventTypes: ["COMPLETION_CANDIDATE", "dialog"], through: 2 });
+    expect((await f.call({ op: "status", leaseId })).watch).toMatchObject({ state: "COMPLETION_CANDIDATE", terminal: false });
+    const expected = { ...receipt, type: "COMPLETION_CANDIDATE" };
+    expect(store.read(receipt.subscriptionId, 0, 32).events[0]).toEqual(expected);
+    expect(await f.call({ op: "events", leaseId })).toMatchObject({ blocked: true, events: [
+      expected, { type: "dialog", priority: "P1", sequence: 2, requiresAck: true },
+    ] });
+    await f.call({ op: "ack", leaseId, through: 2 });
+    await expect(events.demoteCompletion(receipt)).rejects.toThrow("PERCEPTION_EVENT_PERSISTENCE_FAILED");
+    expect(store.read(receipt.subscriptionId, 0, 32)).toMatchObject({ events: [], acknowledgedThrough: 2 });
+    f.runtime.beginDecision(scope, "after-dialog");
+    await f.call({ op: "observe", leaseId, consistency: "latest" });
+    expect((await f.call({ op: "status", leaseId })).watch).toMatchObject({ state: "COMPLETION_CANDIDATE" });
+    await f.call({ op: "observe", leaseId, consistency: "fresh" });
+    expect((await f.call({ op: "events", leaseId })).events).toMatchObject([{ type: "VERIFIED", sequence: 3 }]);
+  } finally { release.release(); f.close(); db.close(); }
+});
+
+test("perception runtime does not restore a verified terminal past a later unacknowledged blocker", async () => {
+  const db = new ManagedDatabase(":memory:");
+  const events = new PerceptionEventService(new SyncPerceptionEventStore(db));
+  const wake = new PerceptionWakeScheduler(db, events);
+  const f = fixture({ events, wake });
+  let next: ReturnType<typeof fixture> | undefined;
+  try {
+    completedWatch(f);
+    const control = { active: () => true, sessionId: "official", signal: new AbortController().signal };
+    const { leaseId } = await f.call(start);
+    await f.call({ op: "watch", leaseId, waitForWake: true, watch: { timeoutMs: 5000 } });
+    await f.call({ op: "observe", leaseId });
+    expect(await f.runtime.waitForWake(scope, control)).toMatchObject({ eventTypes: ["VERIFIED"], through: 1 });
+    const { subscriptionId } = (await wake.binding(scope))!;
+    f.runtime.close();
+    await events.append(subscriptionId, { type: "dialog", priority: "P1", sourceGeneration: "source",
+      requiresAck: true, evidenceRefs: [], observedAt: Date.now() });
+    for (let restart = 0; restart < 2; restart++) {
+      next = fixture({ events, wake: new PerceptionWakeScheduler(db, events) });
+      const resume = await next.runtime.restoreWait(scope, control);
+      expect(resume).toMatchObject({ eventTypes: ["COMPLETION_CANDIDATE", "dialog"], through: 2 });
+      expect((await next.call({ op: "status", leaseId: resume!.leaseId })).watch)
+        .toMatchObject({ state: "COMPLETION_CANDIDATE", terminal: false });
+      expect(next.counts.observed).toBe(0);
+      expect((await events.read(subscriptionId, 0)).events.map(e => e.sequence)).toEqual([1, 2]);
+      next.close();
+      next = undefined;
+    }
+  } finally { next?.close(); f.close(); db.close(); }
 });

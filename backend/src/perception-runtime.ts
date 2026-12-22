@@ -6,7 +6,7 @@ import type { ExecutionCapabilities } from "./execution-capabilities";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, canonicalJson, digestBytes, randomUuid } from "./legacy/foundation";
 import { PerceptionBudgetLedger } from "./perception-budget";
-import { buildPerceptionContext, estimatePerceptionTokens, type PerceptionChange } from "./perception-context";
+import { buildPerceptionContext, deliveredPerceptionRefs, estimatePerceptionTokens, type PerceptionChange } from "./perception-context";
 import type { NewPerceptionEvent, PerceptionEventService, PerceptionPriority } from "./perception-events";
 import { createPerceptionHarnessScheduler, type PerceptionEvent, type PerceptionWakeBoundary } from "./perception-harness";
 import { PerceptionImageDelivery, type PerceptionImageHost, type PerceptionImageRequest } from "./perception-images";
@@ -41,7 +41,8 @@ export type PerceptionRuntimeControl = Readonly<{
   previousFrame?: number;
   previousRevision?: number;
   previousCaptureSequence?: number;
-  deferIssuance?(commit: () => void): void;
+  includePage?: boolean;
+  deferIssuance?(commit: (refs?: readonly string[]) => void): void;
   experts?: readonly string[];
   focus?: readonly string[];
   global?: boolean;
@@ -81,6 +82,8 @@ export interface PerceptionRuntimeSession {
   readonly metered?: boolean;
   readonly capabilities?: ExecutionCapabilities;
   observe(request: Args, control: PerceptionRuntimeControl): Promise<{status:string; snapshot?: PerceptionRuntimeSnapshot; evidence?: object}>;
+  correct?(request: { frame: number; structureRevision: number; change: unknown },
+    control: PerceptionRuntimeControl): Promise<{ status: string; structureRevision?: number }>;
   execute(plan: unknown, control: PerceptionRuntimeControl): Promise<{status:string}>;
   recover(request: {segmentId:string}, control: PerceptionRuntimeControl): Promise<{status:string}>;
   close(): Promise<void>;
@@ -134,6 +137,15 @@ type Binding = {
   watchDeadline?: ReturnType<typeof setTimeout>;
   sampling: boolean;
   observing?: Promise<void>;
+  correcting?: boolean;
+  correction?: {
+    frame: number;
+    revision: number;
+    decisionRevision: number;
+    refs: Set<string>;
+    prior: Set<number>;
+  };
+  written: Set<number>;
   anomaly: boolean;
   needsFresh: boolean;
   stable: number;
@@ -160,6 +172,7 @@ const operations: Record<string, string[]> = {
   watch: ["watch", "waitForWake"], events: ["after"], ack: ["through"], execute: ["plan", "async", "perception"],
   executeAsync: ["plan", "perception"], executionStatus: ["executionId"], interrupt: ["executionId"],
   recover: ["recovery"], experience: ["experience"],
+  correct: ["frame", "structureRevision", "change"],
 };
 
 function requireValue(value: unknown, code = "PERCEPTION_INVALID"): asserts value {
@@ -174,12 +187,39 @@ function id(value: unknown): value is string {
 function count(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
+function validateCorrection(args: Args) {
+  requireValue(args.kind !== "browser" && count(args.frame) && count(args.structureRevision));
+  const { change } = args;
+  const mutable = ["box", "parent", "layer", "kind", "name", "purpose"];
+  fields(change, ["op", "target", "revision", "replace", ...mutable]);
+  const { op, box, target, parent, layer, replace, revision } = change;
+  const prior = op === "revoke" ? revision : replace;
+  if (op === "revoke" || prior !== undefined) requireValue(count(prior) && prior > 0 && prior <= 0x7fffffff);
+  if (op === "revoke") return fields(change, ["op", "revision"]);
+  requireValue(op === "add" || op === "update" || op === "hallucination");
+  if (op !== "add") requireValue(id(target));
+  if (op === "hallucination") return fields(change, ["op", "target", "replace"]);
+  fields(change, ["op", "replace", ...mutable, ...(op === "update" ? ["target"] : [])]);
+  if (op === "update") requireValue(mutable.some(key => Object.hasOwn(change, key)));
+  if (op === "add" || box !== undefined) {
+    requireValue(Array.isArray(box) && box.length === 4 && box.every(x => count(x) && x <= 8192) &&
+      box[0] < box[2] && box[1] < box[3]);
+  }
+  if (parent != null) requireValue(id(parent));
+  if (layer !== undefined) requireValue(typeof layer === "string" && ["unknown", "ui", "overlay", "content"].includes(layer));
+  for (const [key, limit] of Object.entries({ kind: 64, name: 256, purpose: 1024 })) {
+    const value = change[key];
+    if (value !== undefined) requireValue(typeof value === "string" && Buffer.byteLength(value) <= limit &&
+      !/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(value));
+  }
+}
 function validate(args: Args) {
   const op = args.op;
   requireValue(typeof op === "string" && Object.hasOwn(operations, op) && id(args.surfaceId));
   fields(args, ["op", "surfaceId", "kind", ...(op === "start" ? [] : ["leaseId"]), ...operations[op]]);
   requireValue(args.kind === undefined || args.kind === "desktop" || args.kind === "browser");
   if (op !== "start") requireValue(args.perception === undefined ? id(args.leaseId) : args.leaseId === undefined);
+  if (op === "correct") validateCorrection(args);
   const options = args.perception ?? args;
   if (args.perception !== undefined) fields(args.perception, intent);
   if (op === "start" || op === "update" || args.perception !== undefined) {
@@ -286,6 +326,7 @@ export class PerceptionRuntime {
     clearTimeout(entry.timer);
     clearTimeout(entry.watchDeadline);
     entry.controller.abort();
+    entry.correction = undefined;
     entry.execution.invalidate();
     this.scheduler.cancel(entry.id);
     this.sharing.revoke(entry.id);
@@ -345,7 +386,7 @@ export class PerceptionRuntime {
   }
 
   private async canAct(entry: Binding) {
-    const ready = () => !entry.failure && !entry.blockingWrites && this.entries.has(entry.id) &&
+    const ready = () => !entry.failure && !entry.blockingWrites && !entry.correcting && this.entries.has(entry.id) &&
       entry.manager.status(entry.id)?.status === "active" && entry.manager.status(entry.id)?.mode !== "off";
     if (!ready() || !await this.live(entry)) return false;
     const { permissions } = entry.grant;
@@ -408,23 +449,39 @@ export class PerceptionRuntime {
     if (entry.draining) return;
     entry.draining = true;
     entry.pending = Promise.resolve().then(async () => {
+      let finishCompletion: ((success: boolean) => void) | undefined;
       while (entry.queue.length) {
         const { event: next, confirm, terminalWatch } = entry.queue.shift()!;
         try {
           if (confirm && (await this.options.events!.hasBlockingEvents(entry.subscription) ||
             entry.blockingWrites !== 1 || entry.failure || !this.entries.has(entry.id))) continue;
-          const saved = await this.options.events!.append(entry.subscription, next);
+          const service = this.options.events!;
+          if (confirm) finishCompletion = service.beginCompletion(entry.subscription);
+          let saved = await service.append(entry.subscription, next);
           entry.cursor = Math.max(entry.cursor, saved.sequence);
-          if (confirm && !entry.failure && entry.blockingWrites === 1) confirm();
+          if (confirm) {
+            if (!entry.failure && entry.blockingWrites === 1 && this.entries.has(entry.id) &&
+                terminalWatch && entry.watch === terminalWatch) confirm();
+            if (!terminalWatch?.sample.terminal || terminalWatch.sample.state !== "VERIFIED")
+              saved = await service.demoteCompletion(saved);
+          }
           if (terminalWatch && entry.watch === terminalWatch && terminalWatch.sample.terminal &&
             terminalWatch.sample.state === saved.type) terminalWatch.terminalThrough = saved.sequence;
+          // Keep readers behind the fence until the overtaking blocker is visible.
+          if (confirm && saved.type !== "VERIFIED" && entry.queue.some(item => item.event.requiresAck && !item.confirm))
+            continue;
+          finishCompletion?.(true);
+          finishCompletion = undefined;
           if (entry.waiting) await this.options.wake?.event(entry.scope, entry.subscription, saved);
         } catch {
+          finishCompletion?.(false);
+          finishCompletion = undefined;
           this.failEvents(entry);
         } finally {
           if (next.requiresAck) entry.blockingWrites--;
         }
       }
+      finishCompletion?.(false);
       entry.draining = false;
     });
   }
@@ -501,6 +558,7 @@ export class PerceptionRuntime {
       this.budgets.set(sharedBudgetKey, { scope: sharedBudgetScope, ledger: budget, decisionId });
       const created: Binding = {
         scope, active, grant, leaseScope, manager, budget, decisionId, session, id: lease.leaseId, subscription, execution,
+        written: new Set(),
         harness: createPerceptionHarnessScheduler({
           store: events, sourceGeneration: grant.sourceGeneration, subscriptionId: subscription,
           initialCursor, usageRecorder: this.tracing?.recorder(scope) ?? this.options.trace?.(scope),
@@ -608,11 +666,68 @@ export class PerceptionRuntime {
     }
   }
 
-  private async observe(entry: Binding, args: Args, background = false): Promise<Args> {
+  private async correct(entry: Binding, args: Args, decisionId: string): Promise<Args> {
+    const { session, manager, grant, execution, scope } = entry;
+    manager.assert(entry.id, entry.leaseScope, "annotate");
+    requireValue(scope.kind === "desktop" && session.correct, "PERCEPTION_CORRECTION_UNSUPPORTED");
+    requireValue(!execution.running && !entry.correcting, "EXECUTION_CONTROL_BUSY");
+    const shown = entry.correction;
+    const { frame, structureRevision, change } = args as { frame: number; structureRevision: number; change: Args };
+    const prior = (change.op === "revoke" ? change.revision : change.replace) as number | undefined;
+    const stale = "PERCEPTION_CORRECTION_STALE";
+    requireValue(shown && shown.frame === frame && shown.revision === structureRevision &&
+      (prior === undefined || shown.prior.has(prior)), stale);
+    for (const ref of [change.target, change.parent]) if (ref != null) requireValue(shown.refs.has(String(ref)), stale);
+    const controller = entry.controller;
+    const fresh = () => !entry.needsFresh && entry.correction === shown && entry.frame === frame &&
+      entry.structure === structureRevision && shown.decisionRevision === execution.decisionRevision;
+    requireValue(fresh(), stale);
+    entry.correcting = true;
+    try {
+      return await this.scheduler.run({
+        leaseId: entry.id, priority: "revalidate", timeoutMs: 10_000, signal: controller.signal,
+        memoryBytes: grant.memoryBytes, gpuBytes: grant.gpuBytes, budget: grant.budget,
+      }, async (_remaining, cancel) => {
+        requireValue(fresh(), stale);
+        let revision = execution.decisionRevision;
+        const ready = () => !cancel.aborted && !controller.signal.aborted && !entry.failure && !entry.blockingWrites &&
+          entry.decisionId === decisionId && !execution.running && execution.decisionRevision === revision;
+        const active = async () => ready() && await this.live(entry) &&
+          !await this.options.events!.hasBlockingEvents(entry.subscription) && ready();
+        const permit = await this.authority.reserveCorrection(scope, grant, active);
+        try {
+          requireValue(await permit.active() && fresh(), stale);
+          // Reserve the full bounded receipt before authorizing a native edit.
+          // A rejected or ambiguous write never restores old input decisions.
+          const usage = { newTokens: estimatePerceptionTokens({ status: "ok", structureRevision: 0x7fffffff }) };
+          requireValue(entry.budget.charge(usage, decisionId) && manager.charge(entry.id, usage, decisionId), "PERCEPTION_BUDGET");
+          const signal = AbortSignal.any([controller.signal, cancel, permit.signal]);
+          const control = this.control(entry, signal, permit.active);
+          if (!session.metered) requireValue(control.charge!("capture"), "PERCEPTION_BUDGET");
+          execution.invalidate();
+          revision = execution.decisionRevision;
+          entry.correction = undefined;
+          entry.needsFresh = true;
+          entry.images.clear();
+          const result = await session.correct!({ frame, structureRevision, change }, control);
+          requireValue(await permit.active(), "PERCEPTION_REVOKED");
+          if (result.status === "stale" || result.status === "source_changed") throw new FactoryError(stale, "请重新观察当前页面");
+          requireValue(result.status === "ok" && count(result.structureRevision) &&
+            result.structureRevision > structureRevision && result.structureRevision <= 0x7fffffff, "PERCEPTION_CORRECTION_FAILED");
+          if (prior !== undefined) entry.written.delete(prior);
+          if (change.op !== "revoke") entry.written.add(result.structureRevision);
+          return { status: "ok", structureRevision: result.structureRevision };
+        } finally { permit.release(); }
+      });
+    } finally { entry.correcting = false; }
+  }
+
+  private async observe(entry: Binding, args: Args, background = false,
+    deferDelivery?: (publish: () => void) => void): Promise<Args> {
     const { manager, grant } = entry;
     const decisionId = entry.decisionId;
     const lease = manager.status(entry.id)!;
-    if (entry.execution.running) return { status: "busy" };
+    if (entry.execution.running || entry.correcting) return { status: "busy" };
     const plan = this.scheduler.plan(lease, { foreground: !background, changed: !background || !entry.stable, stableFrames: entry.stable,
       anomaly: entry.anomaly, unknown: entry.frame === undefined, deadlineMs: args.timeoutMs as number | undefined });
     requireValue(plan.intervalMs !== null, "PERCEPTION_BUDGET");
@@ -629,16 +744,17 @@ export class PerceptionRuntime {
     }, async (remaining, cancel) => {
       const active = async () => !cancel.aborted && !signal.aborted && await this.live(entry) && !cancel.aborted && !signal.aborted;
       requireValue(await active(), "PERCEPTION_REVOKED");
-      if (entry.execution.running) return { status: "busy" };
+      if (entry.execution.running || entry.correcting) return { status: "busy" };
       entry.anomaly = false;
       requireValue(manager.charge(entry.id, { gpuMemoryBytes: grant.gpuBytes, retainedEvidenceBytes: grant.memoryBytes }), "PERCEPTION_BUDGET");
       const experts = this.scheduler.claimExperts(entry.id, entry.frame ?? 0, plan.experts);
-      let commit: (() => void) | undefined;
+      let commit: ((refs?: readonly string[]) => void) | undefined;
       const control = {
         ...this.control(entry, cancel, active), experts, focus: plan.focus, global: plan.global,
         background, forceCapture: entry.needsFresh, previousFrame: entry.delivered, previousRevision: entry.deliveredRevision,
         previousCaptureSequence: entry.deliveredCaptureSequence,
-        deferIssuance: (issue: () => void) => { commit = issue; },
+        includePage: args.includePage === true,
+        deferIssuance: (issue: (refs?: readonly string[]) => void) => { commit = issue; },
         shareable: background && ["continuous", "watch"].includes(lease.mode) && grant.sharingPolicy === "capture",
         watch: entry.watch?.request,
       };
@@ -654,6 +770,7 @@ export class PerceptionRuntime {
       if (result.status === "busy") return { status: "busy" };
       const snapshot = result.snapshot;
       if (result.status !== "ok" || !snapshot) {
+        entry.correction = undefined;
         this.sampleWatch(entry, { observationAvailable: false });
         if (result.status === "revoked" || result.status === "source_changed") this.dispose(entry);
         return { status: result.status };
@@ -668,6 +785,8 @@ export class PerceptionRuntime {
         owner.agentId === lease.agentId && owner.taskId === lease.taskId && id(owner.scopeId), "PERCEPTION_SOURCE_CHANGED");
       const frame = (page as Args).frame;
       requireValue(count(frame) && count(snapshot.observationSeq) && count(snapshot.captureSequence), "PERCEPTION_INVALID_SNAPSHOT");
+      if (entry.correction && (entry.correction.frame !== frame || entry.correction.revision !== structureRevision ||
+        snapshot.pendingChanges || snapshot.continuityGap || value.continuityGap)) entry.correction = undefined;
       entry.stable = entry.structure === structureRevision ? entry.stable + 1 : 0;
       entry.structure = structureRevision;
       entry.frame = frame;
@@ -691,10 +810,12 @@ export class PerceptionRuntime {
       // advance the event consumer for a hint, including a blocking one.
       const hints = [...events.events].sort((a, b) => Number(b.requiresAck) - Number(a.requiresAck)).slice(0, 3);
       let summary = buildPerceptionContext(context);
+      const baselineRefs = deliveredPerceptionRefs(summary);
       let included = 0;
       for (let n = 1; n <= hints.length; n++) {
         const next = buildPerceptionContext({ ...context, pendingEvents: hints.slice(0, n).map(e => e.eventId) });
-        if (next.overBudget || next.omitted > summary.omitted) break;
+        const refs = deliveredPerceptionRefs(next);
+        if (next.overBudget || next.omitted > summary.omitted || baselineRefs.some(ref => !refs.includes(ref))) break;
         summary = next;
         included = n;
       }
@@ -724,15 +845,39 @@ export class PerceptionRuntime {
         manager.charge(entry.id, { newTokens: estimatePerceptionTokens(response) }, decisionId), "PERCEPTION_BUDGET");
       if (entry.execution.decisionRevision !== revision ||
         (entry.needsFresh && (request.consistency === "latest" || acknowledged !== entry.harness.cursor))) response.blocked = true;
-      if (!response.blocked && !snapshot.continuityGap && !value.continuityGap && !snapshot.pendingChanges) {
-        commit?.();
-        entry.needsFresh = false;
-        entry.execution.publish(scope, decision);
-      }
-      entry.delivered = frame;
-      entry.deliveredRevision = structureRevision;
-      entry.deliveredCaptureSequence = snapshot.captureSequence;
-      this.scheduler.mark(entry.id, "delivery");
+      deferDelivery?.(() => {
+        requireValue(!signal.aborted && !cancel.aborted && this.entries.has(entry.id) &&
+          entry.decisionId === decisionId && entry.manager.status(entry.id)?.status === "active", "PERCEPTION_REVOKED");
+        if (!response.blocked && !snapshot.continuityGap && !value.continuityGap && !snapshot.pendingChanges &&
+            entry.execution.decisionRevision === revision && !entry.correcting && !entry.execution.running) {
+          const previous = entry.correction;
+          const { objects, active, suspended } = page as Args;
+          const available = new Set<string>();
+          if (Array.isArray(objects)) for (const row of objects) {
+            if (row?.source === "vision" && row.can_act === false && id(row.ref) &&
+              row.ref.startsWith(`r_6_${frame}_${structureRevision}_`) &&
+              /^r_6_[1-9]\d*_\d+_(?:0_[1-9]\d*|1_[1-9]\d*_(?:[0-9]|1[0-5]))$/.test(row.ref)) available.add(row.ref);
+          }
+          const refs = new Set(args.includePage ? available : deliveredPerceptionRefs(summary).filter(ref => available.has(ref)));
+          if (previous?.frame === frame && previous.revision === structureRevision && previous.decisionRevision === revision) {
+            for (const ref of previous.refs) if (available.has(ref)) refs.add(ref);
+          }
+          commit?.([...refs]);
+          entry.needsFresh = false;
+          entry.execution.publish(scope, decision);
+          if (entry.grant.permissions.annotate && entry.session.correct && entry.scope.kind === "desktop") {
+            const prior = new Set<number>();
+            for (const revisions of [active, suspended]) if (Array.isArray(revisions)) {
+              for (const n of revisions) if (entry.written.has(n)) prior.add(n);
+            }
+            entry.correction = { frame, revision: structureRevision, decisionRevision: revision, refs, prior };
+          }
+        }
+        entry.delivered = frame;
+        entry.deliveredRevision = structureRevision;
+        entry.deliveredCaptureSequence = snapshot.captureSequence;
+        this.scheduler.mark(entry.id, "delivery");
+      });
       return response;
     });
   }
@@ -841,21 +986,34 @@ export class PerceptionRuntime {
     // timer. Otherwise the first frame after restart can complete it twice.
     let after = entry.harness.cursor;
     const through = entry.cursor;
+    const pending: PerceptionEvent[] = [];
     while (after < through) {
       const page = await this.options.events!.read(entry.subscription, after, 4096);
-      if (page.gap || !page.events.length) break;
+      if (page.gap || !page.events.length || page.lastSequence <= after) return { request, sample };
       for (const event of page.events) {
-        const state = event.type;
-        if (event.sequence > through || !event.requiresAck || event.observedAt < startedAt ||
-            event.sourceGeneration !== entry.grant.sourceGeneration ||
-            (state !== "VERIFIED" && state !== "FAILED" && state !== "TIMEOUT" && state !== "CANCELLED")) continue;
+        if (event.sequence <= through && event.requiresAck && event.sourceGeneration === entry.grant.sourceGeneration)
+          pending.push(event);
+      }
+      after = page.lastSequence;
+    }
+    // A legacy journal may have recorded VERIFIED before an interruption
+    // reached the writer. Scan all pages before treating success as terminal.
+    let candidate: PerceptionEvent | undefined;
+    for (const event of pending) {
+      const state = event.type;
+      if (event.observedAt < startedAt) continue;
+      if (state === "VERIFIED" && (pending.length > 1 || entry.blockingWrites || entry.failure)) {
+        candidate = await this.options.events!.demoteCompletion(event);
+      } else if (state === "COMPLETION_CANDIDATE") candidate = event;
+      else if (state === "VERIFIED" || state === "FAILED" || state === "TIMEOUT" || state === "CANCELLED") {
         return { request, terminalThrough: event.sequence, sample: { ...sample, state, terminal: true,
           since: event.observedAt, lastObservedAt: event.observedAt, evidenceRefs: event.evidenceRefs,
           notify: request.notify?.includes(state) ?? false, reason: "restored_terminal_receipt" } };
       }
-      if (page.lastSequence <= after) break;
-      after = page.lastSequence;
     }
+    if (candidate) return { request, sample: { ...sample, state: "COMPLETION_CANDIDATE",
+      since: candidate.observedAt, lastObservedAt: candidate.observedAt, evidenceRefs: candidate.evidenceRefs,
+      reason: "awaiting_reliable_completion" } };
     return { request, sample };
   }
 
@@ -1048,7 +1206,8 @@ export class PerceptionRuntime {
       if (op === "update") return this.status(entry, decisionId);
     }
     requireValue(manager.status(leaseId)?.mode !== "off", "PERCEPTION_DISABLED");
-    if (op === "observe" || op === "experience") requireValue(entry.decisionId === decisionId, "PERCEPTION_BUDGET");
+    if (op === "observe" || op === "experience" || op === "correct") requireValue(entry.decisionId === decisionId, "PERCEPTION_BUDGET");
+    if (op === "correct") return this.correct(entry, args, decisionId);
     if (op === "watch") {
       manager.assert(leaseId, entry.leaseScope, "continuous");
       const request = args.watch as PerceptionWatchRequest;
@@ -1095,7 +1254,7 @@ export class PerceptionRuntime {
         manager.charge(leaseId, { newTokens: estimatePerceptionTokens(output) }, decisionId), "PERCEPTION_BUDGET");
       return output;
     }
-    if (op === "observe") return { leaseId, ...await this.observe(entry, args) };
+    if (op === "observe") return { leaseId, ...await this.observe(entry, args, false, deferDelivery) };
     requireValue(op === "execute" || op === "executeAsync" || op === "recover");
     requireValue(!entry.failure, "PERCEPTION_EVENT_PERSISTENCE_FAILED");
     requireValue(await this.canAct(entry), "PERCEPTION_INPUT_DENIED");

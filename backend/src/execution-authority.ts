@@ -81,8 +81,18 @@ export class ExecutionAuthority {
     return { ...control, recovery: request };
   }
 
+  /** A topology correction shares the physical control fence, but carries no
+   * plan or recovery capability. Only the trusted host can grant annotation. */
+  async reserveCorrection(scope: VerifiedExecutionScope, grant: ExecutionGrant & {
+    permissions: Readonly<{ observe: boolean; annotate: boolean }>;
+  }, active: () => Promise<boolean>) {
+    check(scope.kind === "desktop" && grant.permissions.observe === true && grant.permissions.annotate === true);
+    const permit = await this.acquire("correction", scope, {}, grant, active);
+    return { active: permit.active, signal: permit.signal, release: permit.release };
+  }
+
   private async acquire(
-    purpose: "dispatch" | "reconcile", caller: VerifiedExecutionScope, value: unknown,
+    purpose: "dispatch" | "reconcile" | "correction", caller: VerifiedExecutionScope, value: unknown,
     grant: ExecutionGrant, liveGrant: () => Promise<boolean>,
   ) {
     const scope = Object.freeze({ ...caller });
@@ -105,7 +115,7 @@ export class ExecutionAuthority {
     }
     const digest = digestBytes(canonicalBytes({ purpose, scope, binding, request }));
     const authorize = purpose === "dispatch" ? this.approval.approve : this.approval.approveRecovery;
-    check(typeof authorize === "function");
+    if (purpose !== "correction") check(typeof authorize === "function");
     if (this.pending.has(controlDomain))
       throw new FactoryError("EXECUTION_CONTROL_BUSY", "同一输入控制范围仍有待核实的执行段");
     const fence = { owner: id, epoch: authorityEpoch, controller: new AbortController() };
@@ -140,8 +150,10 @@ export class ExecutionAuthority {
     };
     try {
       check(await active());
-      check(await authorized(authorize.call(this.approval, scope, request, digest, binding)));
-      check(await active());
+      if (purpose !== "correction") {
+        check(await authorized(authorize!.call(this.approval, scope, request, digest, binding)));
+        check(await active());
+      }
       return Object.freeze({ request, digest, active, signal, release });
     } catch (error) {
       release();
