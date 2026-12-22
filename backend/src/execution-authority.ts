@@ -116,16 +116,31 @@ export class ExecutionAuthority {
       fence.controller.abort();
       if (this.pending.get(controlDomain) === fence) this.pending.delete(controlDomain);
     };
+    // Revocation must also wake an approval or grant check that never
+    // resolves. The late result cannot re-enter the dispatch path.
+    const authorized = async (pending: Promise<boolean>) => {
+      let cancel!: () => void;
+      const interrupted = new Promise<boolean>((resolve) => {
+        cancel = () => resolve(false);
+        signal.addEventListener("abort", cancel, { once: true });
+        if (signal.aborted) cancel();
+      });
+      try {
+        return await Promise.race([pending, interrupted]) === true && current();
+      } finally {
+        signal.removeEventListener("abort", cancel);
+      }
+    };
     const active = async () => {
       try {
-        if (current() && (await liveGrant()) === true && current()) return true;
+        if (current() && await authorized(liveGrant())) return true;
       } catch { /* Lost contact with the authorization service. */ }
       fence.controller.abort();
       return false;
     };
     try {
       check(await active());
-      check((await authorize.call(this.approval, scope, request, digest, binding)) === true);
+      check(await authorized(authorize.call(this.approval, scope, request, digest, binding)));
       check(await active());
       return Object.freeze({ request, digest, active, signal, release });
     } catch (error) {

@@ -47,8 +47,9 @@ test("takeover fences pending approvals and stale input epochs across surface al
   await started;
   await expect(authority.reserve({ ...scope, surfaceId: "alias" }, request(), grant, live)).rejects.toThrow();
   authority.takeover(grant.controlDomain);
-  resume(true);
+  // No response from the approver is needed to stop the reservation.
   await expect(initial).rejects.toThrow();
+  resume(true);
   await expect(authority.reserve(scope, request(), grant, live)).rejects.toThrow();
   const next = request();
   next.basis.authorityEpoch++;
