@@ -1,0 +1,984 @@
+import { DesktopExecution } from "./desktop-execution";
+import { ExecutionAuthority, type ExecutionApproval, type ExecutionGrant, type VerifiedExecutionScope } from "./execution-authority";
+import type { BoundExecutionExperience, ExecutionExperienceRef } from "./execution-experience";
+import type { ExecutionCapabilities } from "./execution-capabilities";
+import { FactoryError } from "./legacy/errors";
+import { canonicalBytes, canonicalJson, digestBytes, randomUuid } from "./legacy/foundation";
+import { PerceptionBudgetLedger } from "./perception-budget";
+import { buildPerceptionContext, estimatePerceptionTokens, type PerceptionChange } from "./perception-context";
+import type { NewPerceptionEvent, PerceptionEventService, PerceptionPriority } from "./perception-events";
+import { createPerceptionHarnessScheduler, type PerceptionEvent, type PerceptionWakeBoundary } from "./perception-harness";
+import { PerceptionImageDelivery, type PerceptionImageHost, type PerceptionImageRequest } from "./perception-images";
+import { PerceptionLeaseManager, type PerceptionLeaseGrant, type PerceptionLeaseScope, type PerceptionMode } from "./perception-lease";
+import { PerceptionScheduler } from "./perception-scheduler";
+import { PerceptionSharing } from "./perception-sharing";
+import type { PerceptionTrace } from "./perception-trace";
+import { traceTool, PerceptionTraceAdapter, type MarkAction } from "./perception-trace-adapter";
+import { samplePerceptionWatch, type PerceptionWatchObservation, type PerceptionWatchRequest, type PerceptionWatchSnapshot } from "./perception-watch";
+import type { PerceptionWakeScheduler } from "./perception-wake";
+
+type Args = Record<string, unknown>;
+export type PerceptionRuntimeScope = Omit<VerifiedExecutionScope, "kind" | "surfaceId">;
+export type PerceptionRuntimeGrant = PerceptionLeaseGrant & ExecutionGrant & Readonly<{
+  isolationDomain: string;
+  memoryBytes?: number;
+  gpuBytes?: number;
+}>;
+export type PerceptionRuntimeControl = Readonly<{
+  signal: AbortSignal;
+  active(): Promise<boolean>;
+  charge?(kind: "capture" | "inference"): boolean;
+  markAction?: MarkAction;
+  checkpoint?(proof: unknown): Promise<void>;
+  leaseId: string;
+  taskRevision: number;
+  authorityEpoch: number;
+  eventCursor: number;
+  shareable?: boolean;
+  background?: boolean;
+  forceCapture?: boolean;
+  previousFrame?: number;
+  previousRevision?: number;
+  previousCaptureSequence?: number;
+  deferIssuance?(commit: () => void): void;
+  experts?: readonly string[];
+  focus?: readonly string[];
+  global?: boolean;
+  watch?: PerceptionWatchRequest;
+}>;
+export type PerceptionRuntimeSnapshot = Readonly<{
+  frameId: string;
+  observationSeq: number;
+  sourceSequence?: number | null;
+  captureSequence: number;
+  structureRevision: number;
+  sourceGeneration: string;
+  freshness: object;
+  pendingChanges?: boolean;
+  continuityGap?: boolean;
+  reusedStructure?: boolean;
+  value: Readonly<{
+    page: object;
+    scope: object;
+    decision: object;
+    changes?: readonly PerceptionChange[];
+    unchangedObjects?: number;
+    baseline?: "initial" | "reset";
+    revisionChanged?: boolean;
+    continuityGap?: boolean;
+    watch?: Omit<PerceptionWatchObservation, "observedAt">;
+  }>;
+}>;
+export type PerceptionRuntimeEvent = Readonly<{
+  type: string;
+  actionId?: string;
+  priority: PerceptionPriority;
+  evidenceRefs?: readonly string[];
+  requiresAck?: boolean;
+}>;
+export interface PerceptionRuntimeSession {
+  readonly metered?: boolean;
+  readonly capabilities?: ExecutionCapabilities;
+  observe(request: Args, control: PerceptionRuntimeControl): Promise<{status:string; snapshot?: PerceptionRuntimeSnapshot; evidence?: object}>;
+  execute(plan: unknown, control: PerceptionRuntimeControl): Promise<{status:string}>;
+  recover(request: {segmentId:string}, control: PerceptionRuntimeControl): Promise<{status:string}>;
+  close(): Promise<void>;
+  onEvent?(listener: (event: PerceptionRuntimeEvent) => void): () => void;
+}
+export interface PerceptionRuntimeHost {
+  open(scope: VerifiedExecutionScope, generation: string, binding: {
+    leaseId: string; grant: PerceptionRuntimeGrant; sharing: PerceptionSharing;
+  }): Promise<PerceptionRuntimeSession>;
+}
+export type PerceptionRuntimeOptions = Readonly<{
+  host?: PerceptionRuntimeHost;
+  authorize?(scope: VerifiedExecutionScope): Promise<PerceptionRuntimeGrant | undefined>;
+  approval?: ExecutionApproval;
+  authority?: ExecutionAuthority;
+  events?: PerceptionEventService;
+  wake?: PerceptionWakeScheduler;
+  clock?: () => number;
+  scheduler?: PerceptionScheduler;
+  sharing?: PerceptionSharing;
+  images?(scope: VerifiedExecutionScope, snapshot: PerceptionRuntimeSnapshot): PerceptionImageHost<unknown> | undefined;
+  experience?: {
+    checkpoint?(scope: VerifiedExecutionScope, proof: unknown): Promise<unknown>;
+    rebind(scope: VerifiedExecutionScope, ref: ExecutionExperienceRef, published: {scope: object; basis: object}):
+      Promise<BoundExecutionExperience | {experience: BoundExecutionExperience; planSuggestion: object} | undefined>;
+  };
+  trace?(scope: VerifiedExecutionScope): PerceptionTrace;
+  tracing?: PerceptionTraceAdapter;
+  onEvent?(scope: VerifiedExecutionScope, event: PerceptionEvent): Promise<void> | void;
+}>;
+
+type Live = () => boolean | Promise<boolean>;
+type Binding = {
+  scope: VerifiedExecutionScope;
+  active: Live;
+  grant: PerceptionRuntimeGrant;
+  manager: PerceptionLeaseManager;
+  budget: PerceptionBudgetLedger;
+  decisionId: string;
+  leaseScope: PerceptionLeaseScope;
+  id: string;
+  session: PerceptionRuntimeSession;
+  subscription: string;
+  harness: ReturnType<typeof createPerceptionHarnessScheduler>;
+  execution: DesktopExecution;
+  images: PerceptionImageDelivery;
+  controller: AbortController;
+  unsubscribe?: () => void;
+  timer?: ReturnType<typeof setTimeout>;
+  expiry?: ReturnType<typeof setTimeout>;
+  watchDeadline?: ReturnType<typeof setTimeout>;
+  sampling: boolean;
+  observing?: Promise<void>;
+  anomaly: boolean;
+  needsFresh: boolean;
+  stable: number;
+  structure?: number;
+  frame?: number;
+  delivered?: number;
+  deliveredRevision?: number;
+  deliveredCaptureSequence?: number;
+  cursor: number;
+  pending: Promise<void>;
+  queue: { event: NewPerceptionEvent; confirm?: () => void }[];
+  draining: boolean;
+  blockingWrites: number;
+  failure: boolean;
+  watch?: { request: PerceptionWatchRequest; sample: PerceptionWatchSnapshot };
+  waiting?: boolean;
+  wakeThrough?: number;
+};
+
+const intent = ["mode", "purpose", "focus", "durationMs"];
+const operations: Record<string, string[]> = {
+  start: intent, update: intent, pause: [], resume: [], status: [], stop: [],
+  observe: ["consistency", "freshness", "timeoutMs", "actionId", "require", "image", "targetId", "perception", "includePage"],
+  watch: ["watch", "waitForWake"], events: ["after"], ack: ["through"], execute: ["plan", "async", "perception"],
+  executeAsync: ["plan", "perception"], executionStatus: ["executionId"], interrupt: ["executionId"],
+  recover: ["recovery"], experience: ["experience"],
+};
+
+function requireValue(value: unknown, code = "PERCEPTION_INVALID"): asserts value {
+  if (!value) throw new FactoryError(code, "感知请求无效或授权已失效");
+}
+function fields(value: unknown, allowed: string[]): asserts value is Args {
+  requireValue(value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(k => allowed.includes(k)));
+}
+function id(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= 512;
+}
+function count(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function validate(args: Args) {
+  const op = args.op;
+  requireValue(typeof op === "string" && Object.hasOwn(operations, op) && id(args.surfaceId));
+  fields(args, ["op", "surfaceId", "kind", ...(op === "start" ? [] : ["leaseId"]), ...operations[op]]);
+  requireValue(args.kind === undefined || args.kind === "desktop" || args.kind === "browser");
+  if (op !== "start") requireValue(args.perception === undefined ? id(args.leaseId) : args.leaseId === undefined);
+  const options = args.perception ?? args;
+  if (args.perception !== undefined) fields(args.perception, intent);
+  if (op === "start" || op === "update" || args.perception !== undefined) {
+    const { mode, purpose, focus, durationMs } = options as Args;
+    if (op !== "update" || mode !== undefined) requireValue(id(mode));
+    if (op !== "update" || purpose !== undefined) requireValue(id(purpose));
+    if (focus !== undefined) requireValue(Array.isArray(focus) && focus.length <= 64 && focus.every(id));
+    if (durationMs !== undefined) requireValue(count(durationMs) && durationMs > 0);
+  }
+  if (op === "observe") {
+    if (args.includePage !== undefined) requireValue(typeof args.includePage === "boolean");
+    if (args.consistency !== undefined) requireValue(typeof args.consistency === "string" && ["latest","fresh","afterAction"].includes(args.consistency));
+    if (args.timeoutMs !== undefined) requireValue(count(args.timeoutMs) && args.timeoutMs > 0 && args.timeoutMs <= 2 ** 31 - 1);
+    if (args.targetId !== undefined) requireValue(id(args.targetId));
+    if (args.consistency === "afterAction") {
+      requireValue(id(args.actionId));
+      if (args.require !== undefined) requireValue(Array.isArray(args.require) && args.require.every(k =>
+        ["captured_after_dispatch","source_confirmed","effect_observed","business_verified"].includes(k)));
+    } else requireValue(args.actionId === undefined && args.require === undefined);
+    if (args.freshness !== undefined) {
+      fields(args.freshness, ["maxPixelAgeMs", "maxEncodingAgeMs", "maxStructureAgeMs", "maxTargetValidationAgeMs"]);
+      requireValue(Object.values(args.freshness).every(count));
+    }
+    if (args.image !== undefined) {
+      fields(args.image, ["level","relevant","mosaic","regions"]);
+      const { level, relevant, regions, mosaic } = args.image;
+      requireValue(count(level) && level <= 5 && typeof relevant === "boolean" && (mosaic === undefined || typeof mosaic === "boolean"));
+      if (regions !== undefined) {
+        requireValue(Array.isArray(regions) && regions.length <= 16);
+        for (const region of regions) {
+          fields(region, ["box","ref"]);
+          requireValue(id(region.ref) && Array.isArray(region.box) && region.box.length === 4 && region.box.every(count));
+        }
+      }
+    }
+  }
+  if (op === "watch") {
+    if (args.waitForWake !== undefined) requireValue(typeof args.waitForWake === "boolean");
+    fields(args.watch, ["timeoutMs", "stallTimeoutMs", "completion", "notify"]);
+    const { completion, notify, timeoutMs, stallTimeoutMs } = args.watch;
+    requireValue(count(timeoutMs) && timeoutMs > 0 && timeoutMs <= 86_400_000);
+    if (stallTimeoutMs !== undefined) requireValue(count(stallTimeoutMs) && stallTimeoutMs > 0 && stallTimeoutMs <= 86_400_000);
+    if (notify !== undefined) requireValue(Array.isArray(notify) && notify.every(id));
+    if (completion !== undefined) {
+      fields(completion, ["onTargetClosed", "expectedArtifact"]);
+      if (completion.onTargetClosed !== undefined) requireValue(completion.onTargetClosed === "verify-output");
+      if (completion.expectedArtifact !== undefined) requireValue(id(completion.expectedArtifact) && /^[\w.:-]+$/.test(completion.expectedArtifact));
+    }
+  }
+  if (op === "experience") {
+    fields(args.experience, ["experienceId","version"]);
+    requireValue(id(args.experience.experienceId) && count(args.experience.version));
+  }
+  if (op === "executionStatus" || op === "interrupt") requireValue(id(args.executionId));
+  if (op === "ack") requireValue(count(args.through));
+  if (args.after !== undefined) requireValue(count(args.after));
+  if (args.async !== undefined) requireValue(typeof args.async === "boolean");
+}
+
+function matches(scope: Partial<VerifiedExecutionScope>, partial: Partial<VerifiedExecutionScope>) {
+  return Object.entries(partial).every(([key, value]) => scope[key as keyof VerifiedExecutionScope] === value);
+}
+function attemptScope(scope: PerceptionRuntimeScope): PerceptionRuntimeScope {
+  // Decision, minute and task budgets follow the execution attempt across
+  // surfaces, sources, and leases. Those are authorization dimensions only.
+  return Object.freeze({
+    businessSystemId: scope.businessSystemId, projectId: scope.projectId, unitId: scope.unitId,
+    runId: scope.runId, unitRunId: scope.unitRunId, attempt: scope.attempt,
+  });
+}
+function budgetKey(scope: PerceptionRuntimeScope) { return canonicalJson(attemptScope(scope)); }
+function timer(delay: number, callback: () => void) {
+  const handle = setTimeout(callback, Math.max(1, delay));
+  (handle as unknown as { unref?(): void }).unref?.();
+  return handle;
+}
+
+export class PerceptionRuntime {
+  private readonly entries = new Map<string, Binding>();
+  private readonly opening = new Map<string, VerifiedExecutionScope>();
+  private readonly pendingCalls = new Set<VerifiedExecutionScope>();
+  private readonly interruptedWaits = new Map<string, PerceptionRuntimeScope>();
+  private readonly budgets = new Map<string, { scope: PerceptionRuntimeScope; ledger?: PerceptionBudgetLedger; decisionId: string }>();
+  private readonly authority: ExecutionAuthority;
+  private readonly scheduler: PerceptionScheduler;
+  private readonly sharing: PerceptionSharing;
+  private readonly now: () => number;
+  readonly tracing?: PerceptionTraceAdapter;
+  private closed = false;
+  private turnSequence = 0;
+
+  get supportsWake() { return !!this.options.wake && !this.closed; }
+
+  constructor(private readonly options: PerceptionRuntimeOptions = {}) {
+    this.authority = options.authority ?? new ExecutionAuthority(options.approval ?? { approve: async () => false });
+    this.scheduler = options.scheduler ?? new PerceptionScheduler();
+    this.sharing = options.sharing ?? new PerceptionSharing();
+    this.now = options.clock ?? Date.now;
+    this.tracing = options.tracing ?? (options.trace ? undefined : new PerceptionTraceAdapter());
+  }
+
+  private reset(entry: Binding) {
+    clearTimeout(entry.timer);
+    clearTimeout(entry.watchDeadline);
+    entry.controller.abort();
+    entry.execution.invalidate();
+    this.scheduler.cancel(entry.id);
+    this.sharing.revoke(entry.id);
+    entry.images.clear();
+  }
+
+  private dispose(entry: Binding, cancelled = false) {
+    if (!this.entries.delete(entry.id)) return;
+    clearTimeout(entry.expiry);
+    if (entry.waiting && !cancelled && !this.closed) {
+      this.interruptedWaits.set(budgetKey(entry.scope), attemptScope(entry.scope));
+    }
+    if ((entry.waiting || entry.wakeThrough !== undefined) && !this.closed) {
+      void this.options.wake?.release(attemptScope(entry.scope)).catch(() => {});
+    }
+    entry.manager.close();
+    this.reset(entry);
+    try { entry.unsubscribe?.(); } catch { /* Already detached. */ }
+    void Promise.resolve().then(() => entry.session.close()).catch(() => {});
+  }
+
+  release(scope: Partial<VerifiedExecutionScope>, options: { retainBudget?: boolean } = {}) {
+    for (const call of this.pendingCalls) if (matches(call, scope)) this.pendingCalls.delete(call);
+    for (const [key, value] of this.opening) if (matches(value, scope)) this.opening.delete(key);
+    for (const entry of this.entries.values()) if (matches(entry.scope, scope)) this.dispose(entry, true);
+    for (const [key, value] of this.interruptedWaits) if (matches(value, scope)) this.interruptedWaits.delete(key);
+    if (!options.retainBudget && !scope.surfaceId && !scope.kind) {
+      for (const [key, value] of this.budgets) if (matches(value.scope, scope)) this.budgets.delete(key);
+    }
+  }
+
+  close() {
+    this.closed = true;
+    this.options.wake?.close();
+    this.release({});
+  }
+
+  private async live(entry: Binding, paused = false) {
+    const present = () => this.entries.get(entry.id) === entry;
+    if (!present()) return false;
+    try {
+      const grant = await this.options.authorize!(entry.scope);
+      if (await entry.active() !== true || !grant || canonicalJson(grant) !== canonicalJson(entry.grant)) {
+        this.dispose(entry);
+        return false;
+      }
+    } catch {
+      this.dispose(entry);
+      return false;
+    }
+    if (!present()) return false;
+    const lease = entry.manager.status(entry.id)!;
+    if (lease.status === "expired") this.dispose(entry);
+    if (lease.status === "active" && entry.watch && !entry.watch.sample.terminal &&
+      this.now() >= entry.watch.sample.startedAt + entry.watch.request.timeoutMs) this.sampleWatch(entry);
+    return lease.status === "active" || paused && lease.status === "paused";
+  }
+
+  private async canAct(entry: Binding) {
+    const ready = () => !entry.failure && !entry.blockingWrites && this.entries.has(entry.id) &&
+      entry.manager.status(entry.id)?.status === "active" && entry.manager.status(entry.id)?.mode !== "off";
+    if (!ready() || !await this.live(entry)) return false;
+    const { permissions } = entry.grant;
+    if (!(permissions.execute && permissions.input && permissions.persist)) return false;
+    return !await this.options.events!.hasBlockingEvents(entry.subscription) && ready();
+  }
+
+  private control(entry: Binding, signal: AbortSignal, active: () => Promise<boolean>): PerceptionRuntimeControl {
+    const { taskRevision, authorityEpoch } = entry.grant;
+    const charge = (kind: "capture" | "inference") => {
+      const usage = kind === "capture" ? { captureRate: 1 } : { inferenceRate: 1 };
+      if (signal.aborted || !entry.budget.charge(usage) || !entry.manager.charge(entry.id, usage)) return false;
+      this.scheduler.mark(entry.id, kind);
+      if (kind === "capture") this.scheduler.mark(entry.id, "change");
+      return true;
+    };
+    return { leaseId: entry.id, taskRevision, authorityEpoch, signal, active, eventCursor: entry.cursor, charge };
+  }
+
+  private failEvents(entry: Binding) {
+    entry.failure = true;
+    clearTimeout(entry.timer);
+    if (entry.waiting) void this.options.wake?.release(attemptScope(entry.scope)).catch(() => {});
+    entry.execution.invalidate();
+    this.authority.takeover(entry.grant.controlDomain, entry.grant.authorityEpoch);
+  }
+
+  private publish(entry: Binding, event: PerceptionRuntimeEvent, confirm?: () => void) {
+    if (!this.entries.has(entry.id)) return;
+    const blocking = event.priority === "P0" || event.priority === "P1" || event.requiresAck === true;
+    if (blocking) {
+      entry.anomaly = true;
+      entry.needsFresh = true;
+      entry.blockingWrites++;
+      entry.execution.invalidate();
+      if (event.priority === "P0") this.authority.takeover(entry.grant.controlDomain, entry.grant.authorityEpoch);
+    }
+    const input: NewPerceptionEvent = {
+      type: event.type === "VERIFIED" && !confirm ? "COMPLETION_CANDIDATE" : event.type,
+      priority: event.priority, requiresAck: blocking, observedAt: this.now(),
+      ...(id(event.actionId) && { actionId: event.actionId }),
+      sourceGeneration: entry.grant.sourceGeneration,
+      evidenceRefs: entry.grant.permissions.persist ? [...(event.evidenceRefs ?? [])] : [],
+    };
+    // Reserve the final slots for urgent messages. One outstanding database
+    // write per binding keeps a slow provider from building a promise chain.
+    const limit = blocking ? 128 : 96;
+    if (entry.queue.length >= limit || !id(input.type) || input.evidenceRefs.length > 64 || !input.evidenceRefs.every(id)) {
+      if (!entry.failure && entry.queue.length < 128) {
+        entry.blockingWrites++;
+        entry.queue.unshift({ event: { ...input, type: "EVENT_GAP", priority: "P1", requiresAck: true, evidenceRefs: [] } });
+      }
+      this.failEvents(entry);
+      if (blocking) entry.blockingWrites--;
+    } else {
+      const position = entry.queue.findIndex(({ event: other }) => (blocking && !other.requiresAck) ||
+        blocking === other.requiresAck && input.priority < other.priority);
+      entry.queue.splice(position < 0 ? entry.queue.length : position, 0, { event: input, confirm });
+    }
+    if (entry.draining) return;
+    entry.draining = true;
+    entry.pending = Promise.resolve().then(async () => {
+      while (entry.queue.length) {
+        const { event: next, confirm } = entry.queue.shift()!;
+        try {
+          if (confirm && (await this.options.events!.hasBlockingEvents(entry.subscription) ||
+            entry.blockingWrites !== 1 || entry.failure || !this.entries.has(entry.id))) continue;
+          const saved = await this.options.events!.append(entry.subscription, next);
+          entry.cursor = Math.max(entry.cursor, saved.sequence);
+          if (confirm && !entry.failure && entry.blockingWrites === 1) confirm();
+          if (entry.waiting) await this.options.wake?.event(entry.scope, entry.subscription, saved);
+        } catch {
+          this.failEvents(entry);
+        } finally {
+          if (next.requiresAck) entry.blockingWrites--;
+        }
+      }
+      entry.draining = false;
+    });
+  }
+
+  private async open(scope: VerifiedExecutionScope, args: Args, active: Live,
+    restore?: {sourceGeneration: string; grantDigest?: string; subscriptionId?: string}) {
+    const { host, authorize, events } = this.options;
+    requireValue(host && authorize && events, "PERCEPTION_DISABLED");
+    const key = canonicalJson(scope);
+    requireValue(!this.opening.has(key) && ![...this.entries.values()].some(e => matches(e.scope, scope)), "PERCEPTION_LEASE_EXISTS");
+    this.opening.set(key, scope);
+    const opening = () => this.opening.get(key) === scope;
+    let session: PerceptionRuntimeSession | undefined;
+    let entry: Binding | undefined;
+    try {
+      const initial = await authorize(scope);
+      requireValue(initial && id(initial.sourceGeneration) && id(initial.isolationDomain) && id(initial.controlDomain) &&
+        count(initial.authorityEpoch) && count(initial.taskRevision) && await active() === true && opening(), "PERCEPTION_DENIED");
+      const grant: PerceptionRuntimeGrant = JSON.parse(canonicalJson(initial));
+      requireValue(!restore || grant.sourceGeneration === restore.sourceGeneration &&
+        (!restore.grantDigest || restore.grantDigest === digestBytes(canonicalBytes(grant))), "PERCEPTION_SOURCE_CHANGED");
+      const leaseScope = {
+        businessId: scope.businessSystemId, projectId: scope.projectId, agentId: scope.unitId,
+        taskId: scope.unitRunId, runId: scope.runId, attemptId: String(scope.attempt), surfaceId: scope.surfaceId,
+        sourceGeneration: grant.sourceGeneration, isolationDomain: grant.isolationDomain,
+      };
+      const manager = new PerceptionLeaseManager({
+        clock: { now: () => new Date(this.now()), monotonic: () => this.now() / 1000,
+          sleep: seconds => new Promise(resolve => setTimeout(resolve, seconds * 1000)) },
+        authorize: async () => {
+          const current = await authorize(scope);
+          return current && canonicalJson(current) === canonicalJson(grant) && await active() === true ? grant : undefined;
+        },
+      });
+      const lease = await manager.start({
+        scope: leaseScope, mode: args.mode as PerceptionMode, purpose: args.purpose as string,
+        focus: (args.focus ?? []) as string[], durationMs: args.durationMs as number | undefined,
+      });
+      requireValue(opening(), "PERCEPTION_REVOKED");
+      const subscription = (await events.bind({ ...scope, attempt: String(scope.attempt), isolationDomain: grant.isolationDomain },
+        grant.sourceGeneration, this.now())).subscriptionId;
+      requireValue(!restore?.subscriptionId || subscription === restore.subscriptionId, "PERCEPTION_SOURCE_CHANGED");
+      const page = await events.read(subscription, 0, 1);
+      const initialCursor = page.acknowledgedThrough;
+      requireValue(await active() === true && opening(), "PERCEPTION_REVOKED");
+      session = await host.open(scope, grant.sourceGeneration, {
+        leaseId: lease.leaseId, grant: structuredClone(grant), sharing: this.sharing,
+      });
+      requireValue(opening(), "PERCEPTION_REVOKED");
+      const execution = new DesktopExecution({
+        scope, grant, session, authority: this.authority, active: () => this.canAct(created),
+        waitForObservation: async () => { await created.observing; },
+        control: (signal, live) => ({
+          ...this.control(created, signal, live),
+          ...(grant.permissions.experience && grant.permissions.persist && this.options.experience?.checkpoint && {
+            checkpoint: async (proof: unknown) => {
+              // The host submits an index into its committed journal. The
+              // experience service independently verifies the business result.
+              if (signal.aborted || !await this.live(created) || created.failure || created.blockingWrites) return;
+              try { await this.options.experience!.checkpoint!(scope, proof); }
+              catch { this.publish(created, { type: "experience_unavailable", priority: "P3" }); }
+            },
+          }),
+        }),
+      });
+      // All sources of an attempt debit one ledger, even across lease restarts.
+      const sharedBudgetScope = attemptScope(scope);
+      const sharedBudgetKey = budgetKey(scope);
+      const budget = this.budgets.get(sharedBudgetKey)?.ledger ?? new PerceptionBudgetLedger(grant.budget, this.now);
+      budget.restrictBudget(grant.budget);
+      const decisionId = this.budgets.get(sharedBudgetKey)?.decisionId ?? "initial";
+      budget.beginDecision(decisionId);
+      manager.beginDecision(lease.leaseId, decisionId);
+      this.budgets.set(sharedBudgetKey, { scope: sharedBudgetScope, ledger: budget, decisionId });
+      const created: Binding = {
+        scope, active, grant, leaseScope, manager, budget, decisionId, session, id: lease.leaseId, subscription, execution,
+        harness: createPerceptionHarnessScheduler({
+          store: events, sourceGeneration: grant.sourceGeneration, subscriptionId: subscription,
+          initialCursor, usageRecorder: this.tracing?.recorder(scope) ?? this.options.trace?.(scope),
+          onEvent: this.options.onEvent ? event => this.options.onEvent!(scope, event) : undefined,
+        }),
+        controller: new AbortController(), sampling: false, anomaly: false, needsFresh: page.blocked || page.acknowledgedThrough > 0,
+        stable: 0, cursor: page.highWatermark,
+        images: new PerceptionImageDelivery(), pending: Promise.resolve(), queue: [], draining: false, blockingWrites: 0, failure: false,
+      };
+      entry = created;
+      this.entries.set(lease.leaseId, created);
+      created.unsubscribe = session.onEvent?.(event => this.publish(created, event));
+      requireValue(await this.live(created), "PERCEPTION_REVOKED");
+      this.schedule(created);
+      return created;
+    } catch (error) {
+      if (entry) this.dispose(entry);
+      else if (session) await session.close().catch(() => {});
+      throw error;
+    } finally {
+      if (opening()) this.opening.delete(key);
+    }
+  }
+
+  private schedule(entry: Binding) {
+    clearTimeout(entry.timer);
+    clearTimeout(entry.expiry);
+    clearTimeout(entry.watchDeadline);
+    if (!this.entries.has(entry.id)) return;
+    const lease = entry.manager.status(entry.id)!;
+    if (lease.status === "expired") return this.dispose(entry);
+    const expire = () => {
+      if (!this.entries.has(entry.id)) return;
+      const left = lease.expiresAt - this.now();
+      if (left > 0) entry.expiry = timer(left, expire);
+      else this.dispose(entry);
+    };
+    entry.expiry = timer(lease.expiresAt - this.now(), expire);
+    if (entry.watch && !entry.watch.sample.terminal && lease.status === "active") {
+      const due = entry.watch.sample.startedAt + entry.watch.request.timeoutMs;
+      const timeout = () => {
+        if (!this.entries.has(entry.id) || entry.watch?.sample.terminal) return;
+        const left = due - this.now();
+        if (left > 0) entry.watchDeadline = timer(left, timeout);
+        else this.sampleWatch(entry);
+      };
+      entry.watchDeadline = timer(due - this.now(), timeout);
+    }
+    if (entry.sampling || entry.failure || (lease.mode === "watch" && entry.watch?.sample.terminal)) return;
+    const { intervalMs } = this.scheduler.plan(lease, { stableFrames: entry.stable, changed: !entry.stable,
+      anomaly: entry.anomaly && !entry.execution.running });
+    if (intervalMs === null) return;
+    entry.timer = timer(intervalMs, () => {
+      entry.sampling = true;
+      const previous = entry.controller;
+      void this.observe(entry, {}, true).catch(error => {
+        if (previous.signal.aborted || !this.entries.has(entry.id)) return;
+        this.sampleWatch(entry, { observationAvailable: false });
+        if (error instanceof FactoryError && error.code === "PERCEPTION_BUDGET") {
+          entry.manager.pause(entry.id);
+          this.reset(entry);
+          this.publish(entry, { type: "budget_exhausted", priority: "P2", requiresAck: true });
+        }
+      }).finally(() => {
+        entry.sampling = false;
+        this.schedule(entry);
+      });
+    });
+  }
+
+  private sampleWatch(entry: Binding, observation?: Omit<PerceptionWatchObservation, "observedAt">, allowVerification = false) {
+    const watch = entry.watch;
+    if (!watch || watch.sample.terminal) return;
+    const previous = watch.sample;
+    const sample = samplePerceptionWatch(previous, { ...observation, observedAt: this.now() }, watch.request);
+    if (sample.state === "VERIFIED") {
+      // A positive frame is provisional until the event store is clear and
+      // our own acknowledgement-required completion has been persisted.
+      const candidate: PerceptionWatchSnapshot = { ...sample, state: "COMPLETION_CANDIDATE",
+        terminal: false, reason: "awaiting_reliable_completion" };
+      watch.sample = candidate;
+      if (allowVerification && !entry.failure && !entry.blockingWrites) {
+        this.publish(entry, { type: "VERIFIED", priority: "P2", requiresAck: true, evidenceRefs: sample.evidenceRefs }, () => {
+          if (entry.watch !== watch || watch.sample !== candidate || entry.controller.signal.aborted) return;
+          watch.sample = sample;
+          clearTimeout(entry.watchDeadline);
+          clearTimeout(entry.timer);
+        });
+        return entry.pending;
+      }
+      return;
+    }
+    watch.sample = sample;
+    if (sample.terminal) {
+      clearTimeout(entry.watchDeadline);
+      clearTimeout(entry.timer);
+    }
+    if (sample.state !== previous.state && (sample.notify || sample.terminal ||
+      ["OBSERVATION_LOST", "STALLED", "TARGET_CLOSED", "COMPLETION_CANDIDATE"].includes(sample.state))) {
+      const urgent = sample.terminal || sample.state === "OBSERVATION_LOST" ||
+        (sample.state === "STALLED" && (!watch.request.notify || sample.notify));
+      const priority = sample.state === "FAILED" ? "P1" : urgent ? "P2" : "P3";
+      this.publish(entry, { type: sample.state, priority, requiresAck: urgent, evidenceRefs: sample.evidenceRefs });
+    }
+  }
+
+  private async observe(entry: Binding, args: Args, background = false): Promise<Args> {
+    const { manager, grant } = entry;
+    const decisionId = entry.decisionId;
+    const lease = manager.status(entry.id)!;
+    if (entry.execution.running) return { status: "busy" };
+    const plan = this.scheduler.plan(lease, { foreground: !background, changed: !background || !entry.stable, stableFrames: entry.stable,
+      anomaly: entry.anomaly, unknown: entry.frame === undefined, deadlineMs: args.timeoutMs as number | undefined });
+    requireValue(plan.intervalMs !== null, "PERCEPTION_BUDGET");
+    const image = args.image as PerceptionImageRequest | undefined;
+    if (image?.relevant && image.level) requireValue(grant.permissions.pixels && this.options.images, "PERCEPTION_PIXELS_DENIED");
+    const request: Args = { consistency: args.consistency ?? "fresh" };
+    for (const field of ["freshness","actionId","require","targetId"]) if (args[field] !== undefined) request[field] = args[field];
+    const signal = entry.controller.signal;
+    const timeoutMs = Math.min(Number(args.timeoutMs ?? 10_000), lease.expiresAt - this.now());
+    requireValue(timeoutMs > 0, "PERCEPTION_REVOKED");
+    return this.scheduler.run({
+      leaseId: entry.id, priority: args.actionId ? "verify" : plan.priority,
+      timeoutMs, memoryBytes: grant.memoryBytes, gpuBytes: grant.gpuBytes, budget: lease.budget, signal,
+    }, async (remaining, cancel) => {
+      const active = async () => !cancel.aborted && !signal.aborted && await this.live(entry) && !cancel.aborted && !signal.aborted;
+      requireValue(await active(), "PERCEPTION_REVOKED");
+      if (entry.execution.running) return { status: "busy" };
+      entry.anomaly = false;
+      requireValue(manager.charge(entry.id, { gpuMemoryBytes: grant.gpuBytes, retainedEvidenceBytes: grant.memoryBytes }), "PERCEPTION_BUDGET");
+      const experts = this.scheduler.claimExperts(entry.id, entry.frame ?? 0, plan.experts);
+      let commit: (() => void) | undefined;
+      const control = {
+        ...this.control(entry, cancel, active), experts, focus: plan.focus, global: plan.global,
+        background, forceCapture: entry.needsFresh, previousFrame: entry.delivered, previousRevision: entry.deliveredRevision,
+        previousCaptureSequence: entry.deliveredCaptureSequence,
+        deferIssuance: (issue: () => void) => { commit = issue; },
+        shareable: background && ["continuous", "watch"].includes(lease.mode) && grant.sharingPolicy === "capture",
+        watch: entry.watch?.request,
+      };
+      const revision = entry.execution.decisionRevision;
+      const acknowledged = entry.harness.cursor;
+      if (!entry.session.metered) {
+        requireValue(control.charge!("capture") && (!plan.inference || control.charge!("inference")), "PERCEPTION_BUDGET");
+      }
+      const read = entry.session.observe({ ...request, timeoutMs: Math.ceil(remaining()) }, control);
+      entry.observing = read.then(() => {}, () => {});
+      const result = await read;
+      requireValue(await active(), "PERCEPTION_REVOKED");
+      if (result.status === "busy") return { status: "busy" };
+      const snapshot = result.snapshot;
+      if (result.status !== "ok" || !snapshot) {
+        this.sampleWatch(entry, { observationAvailable: false });
+        if (result.status === "revoked" || result.status === "source_changed") this.dispose(entry);
+        return { status: result.status };
+      }
+      const { value, freshness, structureRevision } = snapshot;
+      const { decision, page, scope } = value;
+      const basis = decision as Args;
+      const owner = scope as Args;
+      requireValue(snapshot.sourceGeneration === grant.sourceGeneration && basis.surfaceGeneration === grant.sourceGeneration &&
+        basis.taskRevision === grant.taskRevision && basis.authorityEpoch === grant.authorityEpoch &&
+        basis.eventCursor === control.eventCursor && owner.leaseId === entry.id && owner.surfaceId === lease.surfaceId &&
+        owner.agentId === lease.agentId && owner.taskId === lease.taskId && id(owner.scopeId), "PERCEPTION_SOURCE_CHANGED");
+      const frame = (page as Args).frame;
+      requireValue(count(frame) && count(snapshot.observationSeq) && count(snapshot.captureSequence), "PERCEPTION_INVALID_SNAPSHOT");
+      entry.stable = entry.structure === structureRevision ? entry.stable + 1 : 0;
+      entry.structure = structureRevision;
+      entry.frame = frame;
+      if (entry.watch && control.watch === entry.watch.request) {
+        await this.sampleWatch(entry, value.watch, request.consistency !== "latest" &&
+          !snapshot.continuityGap && !snapshot.pendingChanges && entry.execution.decisionRevision === revision &&
+          acknowledged === entry.harness.cursor);
+        requireValue(await active(), "PERCEPTION_REVOKED");
+      }
+      if (background) return { status: result.status };
+      const events = await this.options.events!.read(entry.subscription, entry.harness.cursor, 32);
+      requireValue(await active(), "PERCEPTION_REVOKED");
+      const summary = buildPerceptionContext({
+        page: args.includePage ? page : undefined, frame, previous: entry.delivered, changes: value.changes, ageMs: Number((freshness as Args).structureAgeMs ?? 0),
+        structure: page, revision: structureRevision, previousRevision: entry.deliveredRevision,
+        baseline: value.baseline, unchangedObjects: value.unchangedObjects, revisionChanged: value.revisionChanged,
+        continuityGap: snapshot.continuityGap || value.continuityGap,
+        pendingEvents: events.events.map(e => e.eventId), maxTokens: lease.budget.maxNewTokensPerDecision,
+      });
+      requireValue(!summary.overBudget, "PERCEPTION_BUDGET");
+      const response: Args = {
+        leaseId: entry.id, status: result.status, ...(args.includePage === true && { page }), decision, scope, freshness,
+        ...(args.perception !== undefined && { capabilities: entry.execution.capabilities }),
+        summary: { ...summary, frame, objectCount: Array.isArray((page as Args).objects) ? (page as { objects: unknown[] }).objects.length : 0 }, frameId: snapshot.frameId,
+        observationSeq: snapshot.observationSeq, sourceSequence: snapshot.sourceSequence ?? null, captureSequence: snapshot.captureSequence,
+        sourceGeneration: snapshot.sourceGeneration, structureRevision, blocked: events.blocked || entry.failure || !!entry.blockingWrites,
+      };
+      for (const key of ["continuityGap","reusedStructure","pendingChanges"] as const) if (snapshot[key] !== undefined) response[key] = snapshot[key];
+      if (result.evidence) response.evidence = result.evidence;
+      if (image?.relevant && image.level) {
+        const host = this.options.images!(entry.scope, snapshot);
+        requireValue(host && host.leaseId === entry.id && host.scopeId === owner.scopeId && host.sourceGeneration === grant.sourceGeneration &&
+          host.frame === frame && host.structureVersion === structureRevision, "PERCEPTION_PIXELS_DENIED");
+        const delivered = entry.images.deliver(image, {
+          ...host, authorized: (box, ref) => !cancel.aborted && manager.assert(entry.id, entry.leaseScope, "pixels") && host.authorized(box, ref),
+          charge: usage => entry.budget.charge(usage, decisionId) && manager.charge(entry.id, usage, decisionId) && host.charge(usage),
+        });
+        if (delivered) response.image = delivered;
+      }
+      requireValue(entry.budget.charge({ newTokens: estimatePerceptionTokens(response) }, decisionId) &&
+        manager.charge(entry.id, { newTokens: estimatePerceptionTokens(response) }, decisionId), "PERCEPTION_BUDGET");
+      if (entry.execution.decisionRevision !== revision ||
+        (entry.needsFresh && (request.consistency === "latest" || acknowledged !== entry.harness.cursor))) response.blocked = true;
+      if (!response.blocked && !snapshot.continuityGap && !value.continuityGap && !snapshot.pendingChanges) {
+        commit?.();
+        entry.needsFresh = false;
+        entry.execution.publish(scope, decision);
+      }
+      entry.delivered = frame;
+      entry.deliveredRevision = structureRevision;
+      entry.deliveredCaptureSequence = snapshot.captureSequence;
+      this.scheduler.mark(entry.id, "delivery");
+      return response;
+    });
+  }
+
+  async beforeTurn(scope: PerceptionRuntimeScope): Promise<PerceptionWakeBoundary[]> {
+    const batches: PerceptionWakeBoundary[] = [];
+    for (const entry of this.entries.values()) {
+      if (!matches(entry.scope, scope) || !await this.live(entry, true)) continue;
+      await entry.pending;
+      const batch = await entry.harness.beforeTurn();
+      await this.finishWake(entry);
+      requireValue(await this.live(entry, true), "PERCEPTION_REVOKED");
+      batches.push(entry.failure ? { ...batch, inputBlocked: true, nextTurnWake: true } : batch);
+    }
+    return batches;
+  }
+
+  private async finishWake(entry: Binding) {
+    if (entry.wakeThrough === undefined || entry.harness.cursor < entry.wakeThrough) return;
+    await this.options.wake!.release(attemptScope(entry.scope));
+    entry.wakeThrough = undefined;
+  }
+
+  /** Finish the current official Harness session first. No model polling,
+   * input ownership, or guest-supplied resume cursor is involved here. */
+  async waitForWake(scope: PerceptionRuntimeScope, control: { sessionId?: string; active: Live; signal: AbortSignal }) {
+    const wake = this.options.wake;
+    if (!wake) return;
+    const entry = [...this.entries.values()].find(e => e.waiting && matches(e.scope, scope));
+    requireValue(!this.interruptedWaits.has(budgetKey(scope)), "PERCEPTION_WAKE_INTERRUPTED");
+    if (!entry) return;
+    requireValue(id(control.sessionId), "PERCEPTION_SESSION_UNAVAILABLE");
+    const active = async () => !control.signal.aborted && await control.active() === true && await this.live(entry);
+    requireValue(await active() && !entry.failure, "PERCEPTION_REVOKED");
+    const receipt = await wake.waitForWake(scope, { ...control, active });
+    requireValue(receipt && receipt.sessionId === control.sessionId && receipt.leaseId === entry.id &&
+      !entry.failure && await active(), "PERCEPTION_WAKE_INTERRUPTED");
+    entry.waiting = false;
+    entry.wakeThrough = receipt.through;
+    return { leaseId: entry.id, surfaceId: entry.scope.surfaceId, kind: entry.scope.kind,
+      eventTypes: [...receipt.eventTypes, ...(receipt.gap ? ["EVENT_GAP"] : [])], through: receipt.through };
+  }
+
+  /** Reopen against the original source and remaining duration. A new lease
+   * has no issued decisions, and can't continue an old input plan. */
+  async restoreWait(scope: PerceptionRuntimeScope, control: { active: Live; signal: AbortSignal }) {
+    const wake = this.options.wake;
+    if (!wake) return;
+    const binding = await wake.binding(scope);
+    if (!binding) return;
+    requireValue(id(binding.sessionId), "PERCEPTION_SESSION_UNAVAILABLE");
+    const active = async () => !control.signal.aborted && await control.active() === true && !control.signal.aborted;
+    requireValue(await active() && binding.expiresAt > this.now() && !this.closed, "PERCEPTION_WAKE_INTERRUPTED");
+    const request = binding.watch as PerceptionWatchRequest;
+    const owner = Object.freeze({ ...attemptScope(scope), surfaceId: binding.surfaceId, kind: binding.kind });
+    const entry = await this.open(owner, { mode: "watch", purpose: binding.purpose, focus: binding.focus,
+      durationMs: binding.expiresAt - this.now() }, active, binding);
+    try {
+      requireValue(entry.grant.permissions.persist, "PERCEPTION_DENIED");
+      entry.waiting = true;
+      entry.watch = { request, sample: samplePerceptionWatch(undefined, { observedAt: binding.startedAt }, request) };
+      this.schedule(entry);
+      const receipt = await wake.restoreWait(scope, { ...control, active: async () => await active() && await this.live(entry) });
+      requireValue(receipt && receipt.sessionId === binding.sessionId && receipt.leaseId === binding.leaseId &&
+        !entry.failure && await active() && await this.live(entry), "PERCEPTION_WAKE_INTERRUPTED");
+      entry.waiting = false;
+      entry.wakeThrough = receipt.through;
+      return { sessionId: receipt.sessionId, leaseId: entry.id, surfaceId: entry.scope.surfaceId, kind: entry.scope.kind,
+        eventTypes: [...receipt.eventTypes, ...(receipt.gap ? ["EVENT_GAP"] : [])], through: receipt.through };
+    } catch (error) {
+      this.dispose(entry);
+      throw error;
+    }
+  }
+
+  beginDecision(scope: PerceptionRuntimeScope, decisionId: string) {
+    requireValue(id(decisionId), "PERCEPTION_INVALID");
+    const key = budgetKey(scope);
+    const ledger = this.budgets.get(key)?.ledger;
+    ledger?.beginDecision(decisionId);
+    this.budgets.set(key, { scope: attemptScope(scope), ledger, decisionId });
+    for (const entry of this.entries.values()) {
+      if (!matches(entry.scope, scope)) continue;
+      entry.decisionId = decisionId;
+      if (entry.manager.status(entry.id)?.status === "active") entry.manager.beginDecision(entry.id, decisionId);
+    }
+  }
+
+  beginTurn(scope: PerceptionRuntimeScope) {
+    const ends: (() => void)[] = [];
+    const end = () => { for (const finish of ends.splice(0)) finish(); };
+    try {
+      if (this.options.wake) ends.push(this.options.wake.beginTurn(scope));
+      for (const entry of this.entries.values()) {
+        if (matches(entry.scope, scope)) ends.push(entry.harness.beginTurn());
+      }
+      this.beginDecision(scope, `turn:${++this.turnSequence}`);
+      return end;
+    } catch (error) { end(); throw error; }
+  }
+
+  private status(entry: Binding) {
+    const lease = entry.manager.status(entry.id)!;
+    const { leaseId, mode, purpose, focus, status, expiresAt } = lease;
+    return { leaseId, mode, purpose, focus, status, expiresAt, capabilities: entry.execution.capabilities, rates: this.scheduler.rates(entry.id),
+      ...(entry.watch && { watch: entry.watch.sample }), ...(entry.failure && { error: "PERCEPTION_EVENT_PERSISTENCE_FAILED" }) };
+  }
+
+  async invoke(caller: PerceptionRuntimeScope, request: Args, active: Live, callId?: string): Promise<Args> {
+    requireValue(this.options.host && this.options.authorize && this.options.events && !this.closed, "PERCEPTION_DISABLED");
+    const raw = canonicalJson(request);
+    requireValue(raw.length <= 1_048_576);
+    const args: Args = JSON.parse(raw);
+    validate(args);
+    const scope: VerifiedExecutionScope = Object.freeze({
+      businessSystemId: caller.businessSystemId, projectId: caller.projectId, unitId: caller.unitId,
+      runId: caller.runId, unitRunId: caller.unitRunId, attempt: caller.attempt,
+      surfaceId: args.surfaceId as string, kind: (args.kind ?? "desktop") as VerifiedExecutionScope["kind"],
+    });
+    requireValue(count(scope.attempt) && [scope.businessSystemId, scope.projectId, scope.unitId, scope.runId, scope.unitRunId].every(id));
+    const toolCallId = callId ?? randomUuid();
+    const decisionId = this.budgets.get(budgetKey(scope))?.decisionId ?? "initial";
+    const tool = this.tracing?.tool(scope, toolCallId) ?? traceTool(this.options.trace?.(scope), toolCallId);
+    this.pendingCalls.add(scope);
+    let status: string | undefined = "error";
+    try {
+      requireValue(await active() === true && this.pendingCalls.has(scope), "PERCEPTION_REVOKED");
+      const result = await this.dispatch(scope, args, active, decisionId, tool?.markAction, tool?.settled);
+      requireValue(await active() === true && this.pendingCalls.has(scope), "PERCEPTION_REVOKED");
+      status = args.op === "executionStatus" || args.op === "interrupt" ? "returned" :
+        result.status === "unknown" && result.reason === "authority_or_evidence_lost" ? result.reason :
+        typeof result.status === "string" ? result.status : undefined;
+      return result;
+    } catch (error) {
+      status = error instanceof FactoryError ? error.code : "error";
+      if (error instanceof FactoryError) throw error;
+      const code = error instanceof Error && /^PERCEPTION_[A-Z_]+$/.test(error.message) ? error.message : "PERCEPTION_FAILED";
+      throw new FactoryError(code, "感知操作未完成，请检查授权、租约与来源状态");
+    } finally {
+      this.pendingCalls.delete(scope);
+      tool?.finish(status, (args.op === "executeAsync" || args.async === true) && (status === "running" || status === "interrupting"));
+    }
+  }
+
+  private async dispatch(scope: VerifiedExecutionScope, args: Args, active: Live, decisionId: string, markAction?: MarkAction,
+    onSettled?: (status: string) => void): Promise<Args> {
+    const { op, perception } = args;
+    if (op === "start") return this.status(await this.open(scope, args, active));
+    let entry = perception ? [...this.entries.values()].find(e => matches(e.scope, scope)) : this.entries.get(args.leaseId as string);
+    if (!entry && perception) entry = await this.open(scope, perception as Args, active);
+    requireValue(entry && matches(entry.scope, scope), "PERCEPTION_LEASE_DENIED");
+    const { id: leaseId, manager, execution, subscription } = entry;
+    if (op === "stop") {
+      this.dispose(entry, true);
+      return { leaseId, status: "closed" };
+    }
+    if (op === "interrupt") return execution.interrupt(args.executionId as string);
+    requireValue(await this.live(entry, true), "PERCEPTION_REVOKED");
+    if (op === "status") return this.status(entry);
+    if (op === "executionStatus") return execution.status(args.executionId as string);
+    if (op === "events" || op === "ack") {
+      await entry.pending;
+      let result: Args;
+      if (op === "events") {
+        const batch = await entry.harness.read(args.after as number | undefined);
+        const usage = { newTokens: estimatePerceptionTokens(batch.events) };
+        const details = entry.budget.charge(usage, decisionId) && manager.charge(leaseId, usage, decisionId);
+        const events = details ? batch.events : batch.events.map(({ eventId, sequence, type, priority, requiresAck }) =>
+          ({ eventId, sequence, type, priority, requiresAck }));
+        result = { events, ...(!details && { detailsOmitted: true }), lastSequence: batch.readThrough ?? entry.harness.cursor, blocked: batch.inputBlocked,
+          ...(batch.eventGap && { gap: batch.eventGap }) };
+      } else {
+        await entry.harness.ackRequested(args.through as number);
+        await this.finishWake(entry);
+        result = { acknowledgedThrough: entry.harness.cursor, blocked: await this.options.events!.hasBlockingEvents(subscription) };
+      }
+      requireValue(await this.live(entry, true), "PERCEPTION_REVOKED");
+      return { ...result, ...(entry.failure && { blocked: true, error: "PERCEPTION_EVENT_PERSISTENCE_FAILED" }) };
+    }
+    if (op === "pause") {
+      if (entry.waiting) await this.options.wake!.release(attemptScope(scope));
+      entry.waiting = false;
+      manager.pause(leaseId);
+      this.reset(entry);
+      return this.status(entry);
+    }
+    if (op === "resume") {
+      await manager.resume(leaseId);
+      requireValue(await this.live(entry), "PERCEPTION_REVOKED");
+      manager.beginDecision(leaseId, entry.decisionId);
+      entry.controller = new AbortController();
+      this.schedule(entry);
+      return this.status(entry);
+    }
+    manager.assert(leaseId, entry.leaseScope, "observe");
+    if (op === "update" || perception) {
+      const change = (perception ?? args) as Args;
+      const options = Object.fromEntries(intent.filter(key => key in change).map(key => [key, change[key]]));
+      const old = manager.status(leaseId)!;
+      if (op === "update" || Object.keys(options).some(k => k !== "durationMs" && canonicalJson(options[k]) !== canonicalJson(old[k as keyof typeof old]))) {
+        await manager.update(leaseId, options);
+        requireValue(await this.live(entry), "PERCEPTION_REVOKED");
+        if (entry.waiting) await this.options.wake!.release(attemptScope(scope));
+        entry.waiting = false;
+        this.reset(entry);
+        entry.controller = new AbortController();
+        entry.watch = undefined;
+        this.schedule(entry);
+      }
+      if (op === "update") return this.status(entry);
+    }
+    requireValue(manager.status(leaseId)?.mode !== "off", "PERCEPTION_DISABLED");
+    if (op === "observe" || op === "experience") requireValue(entry.decisionId === decisionId, "PERCEPTION_BUDGET");
+    if (op === "watch") {
+      manager.assert(leaseId, entry.leaseScope, "continuous");
+      const request = args.watch as PerceptionWatchRequest;
+      if (args.waitForWake) {
+        requireValue(this.options.wake && entry.grant.permissions.persist, "PERCEPTION_WAKE_DISABLED");
+        requireValue(![...this.entries.values()].some(other => (other.wakeThrough !== undefined || other !== entry && other.waiting) &&
+          matches(other.scope, attemptScope(scope))), "PERCEPTION_WAIT_EXISTS");
+      }
+      if (manager.status(leaseId)?.mode !== "watch") await manager.update(leaseId, { mode: "watch" });
+      requireValue(await this.live(entry), "PERCEPTION_REVOKED");
+      const startedAt = this.now();
+      if (args.waitForWake) {
+        const lease = manager.status(leaseId)!;
+        const eventTypes = ["VERIFIED", "FAILED", "OBSERVATION_LOST", "CANCELLED", "TIMEOUT",
+          ...(request.notify ?? ["STALLED", "TARGET_CLOSED"])];
+        await this.options.wake!.watch(scope, subscription, { leaseId, surfaceId: scope.surfaceId, kind: scope.kind,
+          sourceGeneration: entry.grant.sourceGeneration, expiresAt: lease.expiresAt, startedAt, watch: request,
+          grantDigest: digestBytes(canonicalBytes(entry.grant)),
+          focus: lease.focus, purpose: lease.purpose, eventTypes });
+        if (!await this.live(entry)) {
+          await this.options.wake!.release(attemptScope(scope));
+          throw new FactoryError("PERCEPTION_REVOKED", "监听授权已失效");
+        }
+      } else if (entry.waiting) await this.options.wake!.release(attemptScope(scope));
+      entry.waiting = args.waitForWake === true;
+      if (entry.waiting) this.interruptedWaits.delete(budgetKey(scope));
+      entry.watch = { request, sample: samplePerceptionWatch(undefined, { observedAt: startedAt }, request) };
+      this.schedule(entry);
+      return this.status(entry);
+    }
+    if (op === "experience") {
+      manager.assert(leaseId, entry.leaseScope, "experience");
+      requireValue(this.options.experience, "PERCEPTION_EXPERIENCE_DISABLED");
+      const published = execution.latest();
+      requireValue(published && !execution.running, "PERCEPTION_OBSERVATION_REQUIRED");
+      const experience = await this.options.experience.rebind(scope, args.experience as ExecutionExperienceRef, published);
+      requireValue(await this.live(entry), "PERCEPTION_REVOKED");
+      const current = execution.latest();
+      if (!experience || !current || canonicalJson(current) !== canonicalJson(published)) return { status: "unavailable" };
+      const output = "planSuggestion" in experience ? experience : { experience };
+      requireValue(entry.budget.charge({ newTokens: estimatePerceptionTokens(output) }, decisionId) &&
+        manager.charge(leaseId, { newTokens: estimatePerceptionTokens(output) }, decisionId), "PERCEPTION_BUDGET");
+      return output;
+    }
+    if (op === "observe") return { leaseId, ...await this.observe(entry, args) };
+    requireValue(op === "execute" || op === "executeAsync" || op === "recover");
+    requireValue(!entry.failure, "PERCEPTION_EVENT_PERSISTENCE_FAILED");
+    requireValue(await this.canAct(entry), "PERCEPTION_INPUT_DENIED");
+    const output = await execution.run(op === "recover" ? args.recovery : args.plan, op === "recover",
+      op === "executeAsync" || args.async === true, markAction, onSettled);
+    requireValue(await this.live(entry), "PERCEPTION_REVOKED");
+    return { leaseId, ...output };
+  }
+}

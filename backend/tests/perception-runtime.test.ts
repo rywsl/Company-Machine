@@ -1,0 +1,751 @@
+import { expect, test } from "bun:test";
+import { ManagedDatabase } from "../src/sqlite";
+import { PerceptionEventService, SyncPerceptionEventStore } from "../src/perception-events";
+import { executionCapabilities } from "../src/execution-capabilities";
+import { PerceptionWakeScheduler } from "../src/perception-wake";
+import { PerceptionRuntime, type PerceptionRuntimeGrant, type PerceptionRuntimeOptions,
+  type PerceptionRuntimeSession, type PerceptionRuntimeEvent } from "../src/perception-runtime";
+
+const scope = { businessSystemId: "business", projectId: "project", runId: "run", unitId: "agent", unitRunId: "task", attempt: 1 };
+const intent = { mode: "on_demand", purpose: "research", durationMs: 10_000 };
+const start = { op: "start", ...intent };
+const approved: PerceptionRuntimeGrant = {
+  authorityEpoch: 1, taskRevision: 3, sourceGeneration: "source", controlDomain: "keyboard", isolationDomain: "private",
+  sharingPolicy: "private",
+  permissions: { observe: true, pixels: false, input: true, execute: true, persist: true, continuous: true, experience: false, annotate: false },
+  budget: {
+    maxNewTokensPerDecision: 4096, maxVisualTokensPerMinute: 512, maxImagesPerDecision: 1, maxImagesPerMinute: 3,
+    maxCaptureRate: 30, maxInferenceRate: 30, maxGpuMemoryBytes: 0, maxRetainedEvidenceBytes: 1024,
+    maxLeaseDurationMs: 60_000, maxTaskCost: 100,
+  },
+};
+function gate() {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  return { release, pending };
+}
+type Args = Record<string, unknown>;
+function plan(observation: Args) {
+  return {
+    planId: "demo", basis: observation.decision, scope: observation.scope, preconditions: [], invalidationConditions: [],
+    steps: [{ actionId: "act", kind: "observe", risk: "low", verify: { mode: "guard", conditions: [] } }],
+    maxSteps: 1, deadlineMs: 1000, deferredPolicy: { maxDeferredSteps: 1, maxDeferredDurationMs: 1, maxVerificationDistance: 1 },
+    onUnexpected: "pause",
+  };
+}
+function fixture(options: PerceptionRuntimeOptions = {}) {
+  const db = new ManagedDatabase(":memory:");
+  const events = new PerceptionEventService(new SyncPerceptionEventStore(db));
+  let grant: PerceptionRuntimeGrant | undefined = approved;
+  let listener: ((event: PerceptionRuntimeEvent) => void) | undefined;
+  const counts = { observed: 0, executed: 0, recovered: 0, closed: 0 };
+  const session: PerceptionRuntimeSession = {
+    capabilities: executionCapabilities({ supportedActions: ["observe"], supportedEvidence: ["source_confirmed"],
+      supportsAsync: true, supportsRecovery: true, supportsCheckpoint: false }),
+    async observe(_request, control) {
+      const n = ++counts.observed;
+      return { status: "ok", snapshot: {
+        frameId: "f" + n, observationSeq: n, captureSequence: n, structureRevision: 1, sourceGeneration: "source",
+        freshness: { structureAgeMs: 1 },
+        value: {
+          page: { frame: n, objects: [] },
+          scope: { scopeId: "id", agentId: scope.unitId, taskId: scope.unitRunId, surfaceId: "surface", leaseId: control.leaseId },
+          decision: { taskRevision: control.taskRevision, authorityEpoch: control.authorityEpoch, eventCursor: control.eventCursor,
+            decisionId: "d" + n, topologyRevision: 1, objectDependencies: [], regionDependencies: [], createdAt: Date.now(),
+            surfaceGeneration: "source" },
+        },
+      } };
+    },
+    async execute() { counts.executed++; return { status: "completed", privateValue: "do not expose" }; },
+    async recover() { counts.recovered++; return { status: "unresolved" }; },
+    async close() { counts.closed++; },
+    onEvent(fn) { listener = fn; return () => { listener = undefined; }; },
+  };
+  const runtime = new PerceptionRuntime({
+    events, host: { async open() { return session; } }, authorize: async () => grant,
+    approval: { approve: async () => true, approveRecovery: async () => true }, ...options,
+  });
+  const call = (args: Args, owner = scope) => runtime.invoke(owner, { surfaceId: "surface", ...args }, () => true);
+  const observe = () => call({ op: "observe", perception: intent });
+  return {
+    runtime, events, counts, session, call, observe, emit: (event: PerceptionRuntimeEvent) => listener?.(event),
+    grant(next?: PerceptionRuntimeGrant) { grant = next; },
+    close() { runtime.close(); db.close(); },
+  };
+}
+
+test("perception runtime requires a trusted host and rejects guest grants and cross-attempt leases", async () => {
+  await expect(new PerceptionRuntime().invoke(scope, start, () => true)).rejects.toMatchObject({ code: "PERCEPTION_DISABLED" });
+  const f = fixture();
+  try {
+    await expect(f.call({ ...start, authorityEpoch: 99 })).rejects.toMatchObject({ code: "PERCEPTION_INVALID" });
+    await expect(f.call({ op: "observe", perception: { ...intent, budget: {} } })).rejects.toMatchObject({ code: "PERCEPTION_INVALID" });
+    const { leaseId } = await f.call(start);
+    await expect(f.call({ op: "observe", leaseId }, { ...scope, attempt: 2 })).rejects.toMatchObject({ code: "PERCEPTION_LEASE_DENIED" });
+    await expect(f.call({ op: "observe", leaseId, surfaceId: "other" })).rejects.toMatchObject({ code: "PERCEPTION_LEASE_DENIED" });
+    f.runtime.release({ attempt: 2 });
+    expect(await f.call({ op: "status", leaseId })).toMatchObject({ status: "active" });
+    f.runtime.release({ attempt: 1 });
+    await expect(f.call({ op: "status", leaseId })).rejects.toMatchObject({ code: "PERCEPTION_LEASE_DENIED" });
+    expect(f.counts.closed).toBe(1);
+  } finally { f.close(); }
+});
+
+test("perception runtime discards late frames after revoked grants and closes pending sessions", async () => {
+  const f = fixture();
+  try {
+    const original = f.session.observe, started = gate(), resume = gate();
+    f.session.observe = async (args, control) => { started.release(); await resume.pending; return original(args, control); };
+    const frame = f.observe();
+    await started.pending;
+    f.grant();
+    resume.release();
+    await expect(frame).rejects.toBeDefined();
+    expect(f.counts.closed).toBe(1);
+  } finally { f.close(); }
+});
+
+test("perception runtime accepts only published decisions and approved frozen requests", async () => {
+  const f = fixture({ approval: { approve: async (_scope, request) => Object.isFrozen(request) } });
+  try {
+    const frame = await f.observe();
+    expect(frame.summary).toMatchObject({ images: 0, overBudget: false });
+    const request = { op: "execute", leaseId: frame.leaseId, plan: plan(frame) };
+    await expect(f.call({ ...request, plan: { ...request.plan, scope: { leaseId: frame.leaseId } } })).rejects.toMatchObject({ code: "EXECUTION_INVALID" });
+    await expect(f.call({ ...request, plan: { ...request.plan, approved: true } })).rejects.toMatchObject({ code: "EXECUTION_INVALID" });
+    const task = f.call(request);
+    request.plan.steps[0].kind = "click";
+    const result = await task;
+    expect(result.status).toBe("completed");
+    expect(result.privateValue).toBeUndefined();
+    await expect(f.call(request)).rejects.toMatchObject({ code: "EXECUTION_INVALID" });
+    expect(f.counts.executed).toBe(1);
+  } finally { f.close(); }
+});
+
+test("perception runtime rechecks grants after approval and denies input without persistent receipts", async () => {
+  let change!: () => void;
+  const f = fixture({ approval: { approve: async () => { change(); return true; } } });
+  change = () => f.grant({ ...approved, authorityEpoch: 2 });
+  try {
+    const frame = await f.observe();
+    await expect(f.call({ op: "execute", leaseId: frame.leaseId, plan: plan(frame) })).rejects.toBeDefined();
+    f.grant({ ...approved, permissions: { ...approved.permissions, persist: false } });
+    const second = await f.observe();
+    await expect(f.call({ op: "execute", leaseId: second.leaseId, plan: plan(second) })).rejects.toMatchObject({ code: "PERCEPTION_INPUT_DENIED" });
+    expect(f.counts.executed).toBe(0);
+  } finally { f.close(); }
+});
+
+test("perception runtime interrupts asynchronous work and recovers without replay", async () => {
+  const f = fixture();
+  try {
+    const started = gate(), stopped = gate();
+    f.session.execute = async (_plan, control) => {
+      f.counts.executed++;
+      started.release();
+      await new Promise<void>(resolve => control.signal.addEventListener("abort", () => resolve(), { once: true }));
+      stopped.release();
+      return { status: "interrupted" };
+    };
+    const frame = await f.observe();
+    const { leaseId } = frame;
+    const { executionId } = await f.call({ op: "executeAsync", leaseId, plan: plan(frame) });
+    await started.pending;
+    expect(await f.call({ op: "executionStatus", leaseId, executionId })).toMatchObject({ status: "running" });
+    await f.call({ op: "interrupt", leaseId, executionId });
+    await stopped.pending;
+    expect(await f.call({ op: "executionStatus", leaseId, executionId })).toMatchObject({ status: "unknown" });
+    await expect(f.call({ op: "recover", leaseId, recovery: { segmentId: "pending", evidence: true } })).rejects.toBeDefined();
+    expect(await f.call({ op: "recover", leaseId, recovery: { segmentId: "pending" } })).toMatchObject({ status: "unresolved" });
+    expect(f.counts).toMatchObject({ executed: 1, recovered: 1 });
+  } finally { f.close(); }
+});
+
+test("perception runtime bounds full observation text, gates pixels and forwards afterAction evidence", async () => {
+  const f = fixture();
+  try {
+    const original = f.session.observe;
+    const requests: Args[] = [];
+    f.session.observe = async (args, control) => {
+      requests.push(args);
+      const result = await original(args, control);
+      const snapshot = result.snapshot!;
+      const page = { ...snapshot.value.page, objects: [{ label: "x".repeat(5000) }] };
+      return { ...result, snapshot: { ...snapshot, value: { ...snapshot.value, page } } };
+    };
+    const frame = await f.observe();
+    expect(frame.page).toBeUndefined();
+    expect(frame.summary).toMatchObject({ objectCount: 1 });
+    const { leaseId } = frame;
+    await expect(f.call({ op: "observe", leaseId, includePage: true })).rejects.toMatchObject({ code: "PERCEPTION_BUDGET" });
+    await expect(f.call({ op: "observe", leaseId, image: { relevant: true, level: 2 } })).rejects.toMatchObject({ code: "PERCEPTION_PIXELS_DENIED" });
+    const after = { consistency: "afterAction", actionId: "act", require: ["source_confirmed"], targetId: "obj" };
+    await f.call({ op: "observe", leaseId, ...after });
+    expect(requests.at(-1)).toMatchObject(after);
+    f.session.observe = original;
+    expect((await f.call({ op: "observe", leaseId, includePage: true })).page).toMatchObject({ objects: [] });
+    f.session.observe = async (args, control) => {
+      const result = await original(args, control);
+      const snapshot = result.snapshot!;
+      const decision = { ...snapshot.value.decision, objectDependencies: [{ objectId: "x".repeat(5000), objectRevision: 1 }] };
+      return { ...result, snapshot: { ...snapshot, value: { ...snapshot.value, decision } } };
+    };
+    await expect(f.call({ op: "observe", leaseId })).rejects.toMatchObject({ code: "PERCEPTION_BUDGET" });
+  } finally { f.close(); }
+});
+
+test("perception runtime ties image attachments to the current lease and charges once per digest", async () => {
+  let attached = 0;
+  const f = fixture({
+    images(_scope, snapshot) {
+      const { scopeId, leaseId } = snapshot.value.scope as {scopeId:string;leaseId:string};
+      return {
+        scopeId, leaseId, frame: snapshot.captureSequence, sourceGeneration: "source", structureVersion: 1,
+        width: 2, height: 2, expiresAt: Date.now() + 2000, now: Date.now,
+        authorized: () => true, read: () => new Uint8Array(12), charge: () => true, estimate: () => 20,
+        attach() { attached++; return { ref: "attachment" }; },
+      };
+    },
+  });
+  f.grant({ ...approved, permissions: { ...approved.permissions, pixels: true } });
+  try {
+    const { leaseId } = await f.call(start);
+    const args = { op: "observe", leaseId, image: { level: 1, relevant: true } };
+    const frame = await f.call(args);
+    expect(frame.image).toMatchObject({ metadata: { inputAllowed: false }, attachment: { ref: "attachment" } });
+    expect((await f.call(args)).image).toBeUndefined();
+    expect(attached).toBe(1);
+  } finally { f.close(); }
+});
+
+test("perception runtime blocks stale decisions until reliable events are read and acknowledged", async () => {
+  const f = fixture();
+  try {
+    const first = await f.observe();
+    const { leaseId } = first;
+    const end = f.runtime.beginTurn(scope);
+    f.emit({ type: "dialog", priority: "P1" });
+    const execute = { op: "execute", leaseId, plan: plan(first) };
+    await expect(f.call(execute)).rejects.toMatchObject({ code: "PERCEPTION_INPUT_DENIED" });
+    await expect(f.call({ op: "ack", leaseId, through: 1 })).rejects.toBeDefined();
+    const page = await f.call({ op: "events", leaseId });
+    expect(page).toMatchObject({ blocked: true, lastSequence: 1, events: [{ type: "dialog" }] });
+    await f.call({ op: "ack", leaseId, through: 1 });
+    end();
+    expect((await f.runtime.beforeTurn(scope))[0].inputBlocked).toBe(false);
+    await expect(f.call(execute)).rejects.toMatchObject({ code: "EXECUTION_INVALID" });
+    const second = await f.observe();
+    expect((await f.call({ ...execute, plan: plan(second) })).status).toBe("completed");
+    f.emit({ type: "takeover", priority: "P0" });
+    await f.call({ op: "events", leaseId });
+    await f.call({ op: "ack", leaseId, through: 2 });
+    const third = await f.observe();
+    await expect(f.call({ ...execute, plan: plan(third) })).rejects.toMatchObject({ code: "EXECUTION_AUTHORITY_DENIED" });
+  } finally { f.close(); }
+});
+
+test("perception runtime fails closed on event persistence loss and bounds event backlog", async () => {
+  const f = fixture();
+  try {
+    const frame = await f.observe();
+    const { leaseId } = frame;
+    const original = f.events.append.bind(f.events);
+    let writes = 0;
+    f.events.append = (sub, event) => {
+      writes++;
+      if (event.type === "critical") throw new Error("storage unavailable");
+      return original(sub, event);
+    };
+    for (let i = 0; i < 1000; i++) f.emit({ type: "noise", priority: "P4" });
+    f.emit({ type: "critical", priority: "P1" });
+    const page = await f.call({ op: "events", leaseId });
+    expect(page).toMatchObject({ blocked: true, error: "PERCEPTION_EVENT_PERSISTENCE_FAILED" });
+    expect((page.events as Args[])[0].type).toBe("EVENT_GAP");
+    expect(writes).toBeLessThanOrEqual(128);
+    await expect(f.call({ op: "execute", leaseId, plan: plan(frame) })).rejects.toMatchObject({ code: "PERCEPTION_EVENT_PERSISTENCE_FAILED" });
+  } finally { f.close(); }
+});
+
+test("perception runtime cancels a pending open on attempt release and expires live leases", async () => {
+  const entered = gate(), resume = gate();
+  const f = fixture({ host: { async open() { entered.release(); await resume.pending; return f.session; } } });
+  try {
+    const pending = f.call(start);
+    await entered.pending;
+    f.runtime.release(scope);
+    resume.release();
+    await expect(pending).rejects.toMatchObject({ code: "PERCEPTION_REVOKED" });
+    expect(f.counts.closed).toBe(1);
+    const { leaseId } = await f.call({ ...start, durationMs: 20 });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    await expect(f.call({ op: "status", leaseId })).rejects.toBeDefined();
+    expect(f.counts.closed).toBe(2);
+  } finally { f.close(); }
+});
+
+test("perception runtime serializes continuous capture and verifies watch output only from the host", async () => {
+  const f = fixture();
+  const entered = gate(), resume = gate();
+  try {
+    const original = f.session.observe;
+    let calls = 0;
+    f.session.observe = async (args, control) => {
+      calls++;
+      entered.release();
+      await resume.pending;
+      const result = await original(args, control);
+      const snapshot = result.snapshot!;
+      return { ...result, snapshot: { ...snapshot, value: { ...snapshot.value,
+        watch: { targetClosed: true, completed: true, artifactVerified: calls > 2 } } } };
+    };
+    const { leaseId } = await f.call({ ...start, mode: "interactive" });
+    await entered.pending;
+    await new Promise(resolve => setTimeout(resolve, 80));
+    expect(calls).toBe(1);
+    resume.release();
+    await f.call({ op: "pause", leaseId });
+    expect((await f.call({ op: "status", leaseId })).status).toBe("paused");
+    await f.call({ op: "resume", leaseId });
+    await expect(f.call({ op: "watch", leaseId, watch: { timeoutMs: 5000, completed: true } })).rejects.toBeDefined();
+    await f.call({ op: "watch", leaseId, watch: { timeoutMs: 5000 } });
+    await f.call({ op: "observe", leaseId });
+    expect((await f.call({ op: "status", leaseId })).watch).toMatchObject({ state: "COMPLETION_CANDIDATE" });
+    await f.call({ op: "observe", leaseId });
+    expect((await f.call({ op: "status", leaseId })).watch).toMatchObject({ state: "VERIFIED" });
+  } finally { resume.release(); f.close(); }
+});
+
+test("perception runtime resumes a fully acknowledged subscription without resetting capture rates", async () => {
+  const f = fixture();
+  f.grant({ ...approved, budget: { ...approved.budget, maxCaptureRate: 1 / 60 } });
+  try {
+    const first = await f.observe();
+    f.emit({ type: "warning", priority: "P1" });
+    await f.call({ op: "events", leaseId: first.leaseId });
+    await f.call({ op: "ack", leaseId: first.leaseId, through: 1 });
+    await f.call({ op: "stop", leaseId: first.leaseId });
+    const { leaseId } = await f.call(start);
+    f.emit({ type: "second", priority: "P1" });
+    const result = await f.call({ op: "events", leaseId });
+    expect(result).toMatchObject({ blocked: true, events: [{ sequence: 2, type: "second" }] });
+    await f.call({ op: "ack", leaseId, through: 2 });
+    await expect(f.call({ op: "observe", leaseId })).rejects.toMatchObject({ code: "PERCEPTION_BUDGET" });
+    expect(f.counts.observed).toBe(1);
+  } finally { f.close(); }
+});
+
+test("perception runtime records only metered captures, defers execution for reads and skips competing observations", async () => {
+  const f = fixture();
+  const started = gate(), captured = gate(), executing = gate(), finish = gate();
+  try {
+    Object.assign(f.session, { metered: true });
+    const original = f.session.observe;
+    f.session.observe = async (args, control) => {
+      if (args.consistency !== "latest") {
+        expect(control.charge?.("capture")).toBe(true);
+        expect(control.charge?.("inference")).toBe(true);
+      }
+      if (args.consistency === "latest") {
+        started.release();
+        await captured.pending;
+      }
+      return original(args, control);
+    };
+    f.session.execute = async () => {
+      f.counts.executed++;
+      executing.release();
+      await finish.pending;
+      return { status: "completed" };
+    };
+    const frame = await f.observe();
+    const { leaseId } = frame;
+    const read = f.call({ op: "observe", leaseId, consistency: "latest" });
+    await started.pending;
+    const exec = await f.call({ op: "executeAsync", leaseId, plan: plan(frame) });
+    expect(exec.status).toBe("running");
+    expect(f.counts.executed).toBe(0);
+    captured.release();
+    await read;
+    await executing.pending;
+    expect(await f.call({ op: "observe", leaseId })).toMatchObject({ status: "busy" });
+    const result = await f.call({ op: "status", leaseId });
+    expect(result.rates).toMatchObject({ capture: { count: 1 }, inference: { count: 1 } });
+  } finally { captured.release(); finish.release(); f.close(); }
+});
+
+test("perception runtime records the real tool and action identities without inferring missing observations", async () => {
+  const f = fixture();
+  try {
+    f.session.execute = async (_plan, control) => {
+      control.markAction?.("T4", "act", { atMs: 15, clockDomain: "test-driver" });
+      return { status: "completed" };
+    };
+    const frame = await f.observe();
+    await f.runtime.invoke(scope, {
+      op: "execute", surfaceId: "surface", leaseId: frame.leaseId, plan: plan(frame),
+    }, () => true, "tool-123");
+    const trace = f.runtime.tracing!.report(scope)!;
+    const action = trace.actions.find(a => a.actionId === "act");
+    expect(action).toMatchObject({ toolCallId: "tool-123", times: { T4: { atMs: 15, clockDomain: "test-driver" } } });
+    expect(action!.times.T5).toBeUndefined();
+    expect(trace.tools.find(item => item.toolCallId === "tool-123")!.times.T7).toBeDefined();
+  } finally { f.close(); }
+});
+
+test("perception runtime rebinds advisory experience to a published frame and still requires approval", async () => {
+  const f = fixture({
+    experience: {
+      async rebind(_scope, ref, published) {
+        return {
+          experience: { ...ref, summary: "observe", canAct: false, plan: {
+            preconditions: [], steps: [{ action: "observe", target: "view" }],
+            expectedEffects: [], failureConditions: [], recovery: "pause",
+          } },
+          planSuggestion: plan({ decision: published.basis, scope: published.scope }),
+        };
+      },
+    },
+    approval: { approve: async () => false },
+  });
+  try {
+    f.grant({ ...approved, permissions: { ...approved.permissions, experience: true } });
+    const { leaseId } = await f.call(start);
+    const args = { op: "experience", leaseId, experience: { experienceId: "history", version: 1 } };
+    await expect(f.call(args)).rejects.toMatchObject({ code: "PERCEPTION_OBSERVATION_REQUIRED" });
+    const frame = await f.observe();
+    const suggestion = await f.call(args);
+    expect(suggestion.experience).toMatchObject({ canAct: false });
+    expect(suggestion.planSuggestion).toMatchObject({ basis: frame.decision, scope: frame.scope });
+    await expect(f.call({ op: "execute", leaseId, plan: suggestion.planSuggestion })).rejects.toMatchObject({ code: "EXECUTION_AUTHORITY_DENIED" });
+    expect(f.counts.executed).toBe(0);
+  } finally { f.close(); }
+});
+
+test("perception runtime times out a short watch without waiting for a capture or model turn", async () => {
+  const f = fixture();
+  try {
+    const { leaseId } = await f.call(start);
+    await f.call({ op: "watch", leaseId, watch: { timeoutMs: 15 } });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect((await f.call({ op: "status", leaseId })).watch).toMatchObject({ state: "TIMEOUT", terminal: true });
+    expect(await f.call({ op: "events", leaseId })).toMatchObject({ blocked: true, events: [{ type: "TIMEOUT" }] });
+    expect(f.counts.observed).toBe(0);
+  } finally { f.close(); }
+});
+
+test("perception runtime accepts candidate evidence only from the authorized execution checkpoint", async () => {
+  const seen: unknown[] = [];
+  const f = fixture({ experience: {
+    rebind: async () => undefined,
+    async checkpoint(owner, proof) { seen.push({ owner, proof }); },
+  } });
+  try {
+    const proof = { planId: "demo", segmentId: "done", receiptDigest: "host-index", sourceGeneration: "source" };
+    f.session.execute = async (_plan, control) => { await control.checkpoint?.(proof); return { status: "completed" }; };
+    f.session.recover = async (_request, control) => { expect(control.checkpoint).toBeUndefined(); return { status: "unresolved" }; };
+    const frame = await f.observe();
+    await f.call({ op: "execute", leaseId: frame.leaseId, plan: plan(frame) });
+    expect(seen).toHaveLength(0);
+    await f.call({ op: "stop", leaseId: frame.leaseId });
+    f.grant({ ...approved, permissions: { ...approved.permissions, experience: true } });
+    const next = await f.observe();
+    await expect(f.call({ op: "execute", leaseId: next.leaseId, plan: plan(next), checkpoint: proof })).rejects.toBeDefined();
+    await f.call({ op: "execute", leaseId: next.leaseId, plan: plan(next) });
+    expect(seen).toMatchObject([{ owner: scope, proof }]);
+    await f.call({ op: "recover", leaseId: next.leaseId, recovery: { segmentId: "done" } });
+    expect(seen).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test("perception runtime checks elapsed watch deadlines before concurrent calls can dispatch", async () => {
+  let now = 1000;
+  const f = fixture({ clock: () => now });
+  try {
+    const frame = await f.observe();
+    const { leaseId } = frame;
+    await f.call({ op: "watch", leaseId, watch: { timeoutMs: 100 } });
+    // Move the trusted clock without yielding to the timer queue. A delayed
+    // timer cannot allow even one operation after the watch deadline.
+    now += 100;
+    const execute = f.call({ op: "execute", leaseId, plan: plan(frame) });
+    const statuses = await Promise.all(Array.from({ length: 64 }, () => f.call({ op: "status", leaseId })));
+    await expect(execute).rejects.toMatchObject({ code: "PERCEPTION_INPUT_DENIED" });
+    expect(statuses.every(status => (status.watch as Args).state === "TIMEOUT")).toBe(true);
+    const events = await f.call({ op: "events", leaseId });
+    expect(events.events).toHaveLength(1);
+    expect(f.counts.executed).toBe(0);
+  } finally { f.close(); }
+});
+
+test("perception runtime needs a new verified frame after a critical event or observation loss", async () => {
+  const f = fixture();
+  const waiting = gate(), resume = gate();
+  try {
+    let state: "closed" | "lost" | "verified" = "closed";
+    const observe = f.session.observe;
+    f.session.observe = async (args, control) => {
+      if (state === "lost") return { status: "capture_failed" };
+      const snapshot = (await observe(args, control)).snapshot!;
+      const watch = state === "closed" ? { targetClosed: true } : { completed: true, artifactVerified: true };
+      return { status: "ok", snapshot: { ...snapshot, value: { ...snapshot.value, watch } } };
+    };
+    const { leaseId } = await f.call(start);
+    const status = async () => (await f.call({ op: "status", leaseId })).watch;
+    const read = async () => (await f.call({ op: "events", leaseId })).events as Args[];
+    const sample = async (consistency = "fresh") => f.call({ op: "observe", leaseId, consistency });
+    await f.call({ op: "watch", leaseId, watch: { timeoutMs: 5000 } });
+    await sample();
+    expect(await status()).toMatchObject({ state: "TARGET_CLOSED" });
+    state = "lost";
+    await sample();
+    expect(await status()).toMatchObject({ state: "OBSERVATION_LOST" });
+    state = "verified";
+    await sample();
+    expect(await status()).toMatchObject({ state: "COMPLETION_CANDIDATE", terminal: false });
+    const loss = await read();
+    expect(loss.map(event => event.type)).toEqual(["TARGET_CLOSED", "OBSERVATION_LOST"]);
+    await f.call({ op: "ack", leaseId, through: loss.at(-1)!.sequence });
+    f.runtime.beginDecision(scope, "after-loss");
+    const append = f.events.append.bind(f.events);
+    f.events.append = async (sub, input) => {
+      if (input.priority === "P1") { waiting.release(); await resume.pending; }
+      return append(sub, input);
+    };
+    f.emit({ type: "dialog", priority: "P1" });
+    await waiting.pending;
+    await sample();
+    expect(await status()).toMatchObject({ state: "COMPLETION_CANDIDATE" });
+    resume.release();
+    const critical = await read();
+    await sample();
+    expect(await status()).toMatchObject({ state: "COMPLETION_CANDIDATE" });
+    expect((await read()).map(event => event.type)).toEqual(["dialog"]);
+    await f.call({ op: "ack", leaseId, through: critical.at(-1)!.sequence });
+    f.runtime.beginDecision(scope, "after-dialog");
+    await sample("latest");
+    expect(await status()).toMatchObject({ state: "COMPLETION_CANDIDATE" });
+    await sample();
+    expect(await status()).toMatchObject({ state: "VERIFIED", terminal: true });
+    expect(await read()).toMatchObject([{ type: "VERIFIED", priority: "P2", requiresAck: true }]);
+  } finally { resume.release(); f.close(); }
+});
+
+test("perception runtime keeps completion provisional when its durable receipt cannot be written", async () => {
+  const f = fixture();
+  try {
+    const observe = f.session.observe;
+    f.session.observe = async (args, control) => {
+      const snapshot = (await observe(args, control)).snapshot!;
+      const watch = { completed: true, artifactVerified: true };
+      return { status: "ok", snapshot: { ...snapshot, value: { ...snapshot.value, watch } } };
+    };
+    const { leaseId } = await f.call(start);
+    await f.call({ op: "watch", leaseId, watch: { timeoutMs: 5000 } });
+    let attempts = 0;
+    f.events.append = () => { attempts++; throw new Error("storage unavailable"); };
+    await f.call({ op: "observe", leaseId });
+    await f.call({ op: "observe", leaseId });
+    expect(attempts).toBe(1);
+    expect(await f.call({ op: "status", leaseId })).toMatchObject({
+      error: "PERCEPTION_EVENT_PERSISTENCE_FAILED", watch: { state: "COMPLETION_CANDIDATE", terminal: false },
+    });
+    expect(await f.call({ op: "events", leaseId })).toMatchObject({ events: [], blocked: true });
+  } finally { f.close(); }
+});
+
+test("perception runtime shares one decision budget across five requests, sources and renewed leases", async () => {
+  const f = fixture();
+  f.grant({ ...approved, budget: { ...approved.budget, maxNewTokensPerDecision: 2048 } });
+  try {
+    f.runtime.beginDecision(scope, "harness-decision");
+    const first = await f.call(start);
+    const second = await f.call({ ...start, kind: "browser" });
+    const reads = [
+      { op: "observe", leaseId: first.leaseId },
+      { op: "observe", kind: "browser", leaseId: second.leaseId },
+    ];
+    const outcomes = await Promise.allSettled(Array.from({length: 5}, (_, i) => f.call(reads[i % 2])));
+    const successful = outcomes.filter(result => result.status === "fulfilled");
+    expect(successful.length).toBeGreaterThan(0);
+    expect(successful.length).toBeLessThan(5);
+    expect(successful.reduce((n, result) => n + Buffer.byteLength(JSON.stringify(result.value)), 0)).toBeLessThanOrEqual(2048);
+    for (const result of outcomes) if (result.status === "rejected") expect(result.reason.code).toBe("PERCEPTION_BUDGET");
+    f.runtime.beginDecision(scope, "harness-decision");
+    await expect(f.call(reads[0])).rejects.toMatchObject({ code: "PERCEPTION_BUDGET" });
+    await f.call({ op: "stop", leaseId: first.leaseId });
+    const { leaseId } = await f.call(start);
+    await expect(f.call({ op: "observe", leaseId })).rejects.toMatchObject({ code: "PERCEPTION_BUDGET" });
+    await expect(f.call({ op: "observe", leaseId, decisionId: "guest" })).rejects.toMatchObject({ code: "PERCEPTION_INVALID" });
+    const end = f.runtime.beginTurn(scope);
+    expect(await f.call({ op: "observe", leaseId })).toMatchObject({ status: "ok" });
+    end();
+  } finally { f.close(); }
+});
+
+test("perception runtime neither charges a later decision nor commits an undelivered observation", async () => {
+  const f = fixture();
+  const entered = gate(), resume = gate();
+  let commits = 0;
+  try {
+    f.runtime.beginDecision(scope, "old");
+    const { leaseId } = await f.call(start);
+    const original = f.session.observe;
+    f.session.observe = async (args, control) => {
+      control.deferIssuance?.(() => { commits++; });
+      entered.release();
+      await resume.pending;
+      return original(args, control);
+    };
+    const pending = f.call({ op: "observe", leaseId });
+    await entered.pending;
+    f.runtime.beginDecision(scope, "new");
+    resume.release();
+    await expect(pending).rejects.toMatchObject({ code: "PERCEPTION_BUDGET" });
+    expect(commits).toBe(0);
+    expect(await f.call({ op: "observe", leaseId })).toMatchObject({ status: "ok" });
+    expect(commits).toBe(1);
+  } finally { resume.release(); f.close(); }
+});
+
+test("perception runtime shares the image allowance across browser and desktop sources", async () => {
+  const f = fixture({ images(_scope, snapshot) {
+    const { scopeId, leaseId } = snapshot.value.scope as {scopeId:string;leaseId:string};
+    return {
+      scopeId, leaseId, frame: snapshot.captureSequence, sourceGeneration: "source", structureVersion: 1,
+      width: 2, height: 2, expiresAt: Date.now() + 2000, now: Date.now,
+      authorized: () => true, read: () => new Uint8Array(12), charge: () => true, estimate: () => 20,
+      attach() { return { ref: "attachment" }; },
+    };
+  } });
+  try {
+    f.grant({ ...approved, permissions: { ...approved.permissions, pixels: true } });
+    const first = await f.call(start);
+    const second = await f.call({ ...start, kind: "browser" });
+    const args = { op: "observe", image: { level: 1, relevant: true } };
+    const browser = { ...args, kind: "browser", leaseId: second.leaseId };
+    expect((await f.call({ ...args, leaseId: first.leaseId })).image).toBeDefined();
+    expect((await f.call(browser)).image).toBeUndefined();
+    f.runtime.beginDecision(scope, "next");
+    expect((await f.call(browser)).image).toBeDefined();
+  } finally { f.close(); }
+});
+
+test("perception runtime preserves a pending watch across restart and resumes the original session once", async () => {
+  const db = new ManagedDatabase(":memory:");
+  const events = new PerceptionEventService(new SyncPerceptionEventStore(db));
+  const wake = new PerceptionWakeScheduler(db, events);
+  const f = fixture({ wake, events });
+  const active = () => true;
+  const control = { active, signal: new AbortController().signal };
+  let next: ReturnType<typeof fixture> | undefined;
+  try {
+    const { leaseId } = await f.call(start);
+    await f.call({ op: "watch", leaseId, waitForWake: true, watch: { timeoutMs: 5000 } });
+    const pending = f.runtime.waitForWake(scope, { ...control, sessionId: "official-session" });
+    for (let i = 0; i < 100 && !(await wake.binding(scope))?.sessionId; i++) await Promise.resolve();
+    expect((await wake.binding(scope))?.sessionId).toBe("official-session");
+    f.runtime.close();
+    await expect(pending).rejects.toBeDefined();
+    const restored = new PerceptionWakeScheduler(db, events);
+    next = fixture({ wake: restored, events });
+    const original = next.session.observe;
+    next.session.observe = async (args, context) => {
+      const snapshot = (await original(args, context)).snapshot!;
+      return { status: "ok", snapshot: { ...snapshot, value: { ...snapshot.value, watch: { completed: true, artifactVerified: true } } } };
+    };
+    const receipt = await next.runtime.restoreWait(scope, control);
+    expect(receipt).toMatchObject({ sessionId: "official-session", eventTypes: ["VERIFIED"], through: 1 });
+    expect(receipt!.leaseId).not.toBe(leaseId);
+    expect(await next.runtime.waitForWake(scope, { ...control, sessionId: "official-session" })).toBeUndefined();
+    expect((await restored.binding(scope))?.sessionId).toBe("official-session");
+    const page = await next.call({ op: "events", leaseId: receipt!.leaseId });
+    expect(page).toMatchObject({ blocked: true, events: [{ type: "VERIFIED", requiresAck: true }] });
+    next.close();
+    const unacknowledged = new PerceptionWakeScheduler(db, events);
+    next = fixture({ wake: unacknowledged, events });
+    const replay = await next.runtime.restoreWait(scope, control);
+    expect(replay).toMatchObject({ sessionId: "official-session", eventTypes: ["VERIFIED"], through: 1 });
+    expect(next.counts.observed).toBe(0);
+    await next.call({ op: "events", leaseId: replay!.leaseId });
+    await next.call({ op: "ack", leaseId: replay!.leaseId, through: replay!.through });
+    expect(await unacknowledged.binding(scope)).toBeUndefined();
+  } finally { next?.close(); f.close(); db.close(); }
+});
+
+test("perception runtime binds visible deltas to the last delivered capture and reports effective limits", async () => {
+  const f = fixture();
+  try {
+    const { capabilities, leaseId } = await f.call(start);
+    expect(capabilities).toMatchObject({ supportedActions: ["observe"], maxSteps: 64,
+      maxDurationMs: 60_000, maxIssuedObservations: 32, supportsAsync: true });
+    const original = f.session.observe;
+    const captures: (number | undefined)[] = [];
+    f.session.observe = async (args, control) => {
+      captures.push(control.previousCaptureSequence);
+      const snapshot = (await original(args, control)).snapshot!;
+      const n = snapshot.captureSequence;
+      const page = { frame: 1, objects: [{ role: "display", box: [2, 2, 6, 5], privateLabel: "secret" }] };
+      const changes = n !== 2 ? undefined : [{ index: 0, type: "text_changed" as const, priority: "focus" as const,
+        identity: { verified: true, objectId: "d" }, text: { verified: true, before: "0", after: "3" } }];
+      return { status: "ok", snapshot: { ...snapshot, structureRevision: n === 3 ? 2 : 1, continuityGap: n === 4,
+        value: { ...snapshot.value, page, changes } } };
+    };
+    const read = async () => {
+      const frame = await f.call({ op: "observe", leaseId });
+      expect(frame.page).toBeUndefined();
+      const tail = (frame.summary as Args).tail as string;
+      expect(tail.includes("secret")).toBe(false);
+      return JSON.parse(tail);
+    };
+    expect(await read()).toMatchObject({ baseline: "initial", changes: [{ role: "display", type: "added" }] });
+    expect(await read()).toMatchObject({ previous: 1, changes: [{ type: "text_changed", before: "0", after: "3" }] });
+    f.runtime.beginDecision(scope, "second-inspection");
+    expect(await read()).toMatchObject({ revisionChanged: true, previousRevision: 1, revision: 2 });
+    expect(await read()).toMatchObject({ baseline: "reset", continuityGap: true });
+    expect(captures).toEqual([undefined, 1, 2, 3]);
+  } finally { f.close(); }
+});
+
+test("perception runtime promotes requested stalls and terminal failures to reliable delivery", async () => {
+  let now = 100;
+  const f = fixture({ clock: () => now });
+  try {
+    const { leaseId } = await f.call(start);
+    await f.call({ op: "watch", leaseId, watch: { stallTimeoutMs: 20, timeoutMs: 1000, notify: ["STALLED"] } });
+    now += 25;
+    await f.call({ op: "observe", leaseId });
+    const original = f.session.observe;
+    f.session.observe = async (args, control) => {
+      const snapshot = (await original(args, control)).snapshot!;
+      return { status: "ok", snapshot: { ...snapshot, value: { ...snapshot.value, watch: { failed: true } } } };
+    };
+    await f.call({ op: "observe", leaseId });
+    expect((await f.call({ op: "events", leaseId })).events).toMatchObject([
+      { type: "STALLED", priority: "P2", requiresAck: true },
+      { type: "FAILED", priority: "P1", requiresAck: true },
+    ]);
+  } finally { f.close(); }
+});
+
+test("perception runtime declines unsupported wake sessions and cancels revoked waits", async () => {
+  const db = new ManagedDatabase(":memory:");
+  const events = new PerceptionEventService(new SyncPerceptionEventStore(db));
+  const wake = new PerceptionWakeScheduler(db, events);
+  const f = fixture({ wake, events });
+  try {
+    const control = { active: () => true, signal: new AbortController().signal };
+    const { leaseId } = await f.call(start);
+    await f.call({ op: "watch", leaseId, waitForWake: true, watch: { timeoutMs: 5000 } });
+    await expect(f.runtime.waitForWake(scope, control)).rejects.toMatchObject({ code: "PERCEPTION_SESSION_UNAVAILABLE" });
+    const pending = f.runtime.waitForWake(scope, { ...control, sessionId: "official" });
+    for (let i = 0; i < 100 && !(await wake.binding(scope))?.sessionId; i++) await Promise.resolve();
+    f.grant();
+    const rejection = expect(pending).rejects.toMatchObject({ code: "PERCEPTION_WAKE_INTERRUPTED" });
+    await expect(f.call({ op: "status", leaseId })).rejects.toMatchObject({ code: "PERCEPTION_REVOKED" });
+    await rejection;
+    expect(await wake.binding(scope)).toBeUndefined();
+    await expect(f.runtime.waitForWake(scope, { ...control, sessionId: "official" }))
+      .rejects.toMatchObject({ code: "PERCEPTION_WAKE_INTERRUPTED" });
+  } finally { f.close(); db.close(); }
+});
