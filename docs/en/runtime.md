@@ -188,6 +188,31 @@ For a longer task, keep the lease open while doing the following.
 
 To reuse verified experience, obtain a valid observation while execution is idle and call `mcu.experience({...target, experience: {experienceId, version}})`. For `unavailable`, check the version and observe again. Review targets and conditions in any `planSuggestion`. Input still requires separate approval.
 
+### Correct a region within the current desktop lease
+
+V6.2.1 provides `mcu.correct` for desktop leases with both `observe` and `annotate`. Keep the lease open. You can use a current `ref` delivered in the default summary. To inspect the full structure, call `const view = await mcu.observe({...target, consistency: "fresh", includePage: true})`. Check the region and select its `ref` from that same `view.page.objects` array. This helper submits a single name correction.
+
+```js
+async function nameRegion(mcu, target, view, ref, name) {
+  if (view.status !== "ok" || view.blocked || view.continuityGap || view.pendingChanges) {
+    throw new Error("Observation unavailable")
+  }
+  const matches = view.page?.objects?.filter(row => row.ref === ref)
+  if (!ref || matches?.length !== 1) throw new Error("Check the region again")
+  return mcu.correct({
+    surfaceId: target.surfaceId, kind: "desktop", leaseId: target.leaseId,
+    frame: view.page.frame, structureRevision: view.structureRevision,
+    change: { op: "update", target: ref, name }
+  })
+}
+```
+
+Use `view.page.frame` or the `frame` from `JSON.parse(view.summary.tail)` with `view.structureRevision` from the same observation. Never substitute `frameId`, a slot number or screenshot coordinates for a reference. Save the `structureRevision` from a successful receipt. Request a `fresh` observation on the same lease to check the location, name and current revision. On `PERCEPTION_CORRECTION_STALE`, inspect a new observation before editing again.
+
+In `summary.tail` changes, `sources` identifies the revisions supporting a label. `name` and `purpose` describe the region. Check `active` and `suspended` in the expanded page to distinguish applied revisions from suspended ones. A summary may omit a name to fit the budget. Inspect the full structure before concluding that a label was lost. If the write outcome is uncertain, observe again before taking further action. Do not reuse the earlier plan or resend the correction.
+
+For a missing region use `add` and an original-image `box`. For a false positive use `hallucination` and a current `target`. To undo a correction, use the new observation’s frame and structure revision with `change: {op: "revoke", revision: savedRevision}`. Take `savedRevision` from the earlier correction receipt on this lease. Corrections grant no input rights. Use the existing `desktop.annotate` interface for control experience. See the [region correction contract](../../spec/system/perception-runtime.md#56-桌面区域纠正).
+
 ### Resume a session on an event
 
 Automatic wake requires a local Harness that can resume its original session. Register at most one automatic wait per attempt and only when the task reports `mcu.waitForWake: true`. A terminal event acknowledged during registration clears the wait. Script Operators can use ordinary watches. For an export already in progress, obtain a separate `watch` lease for `target` lasting longer than 11 minutes. The 60-second read-only example closes its lease. Set a stall timeout appropriate for the expected progress interval.

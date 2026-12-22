@@ -28,20 +28,30 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 - 实现：`backend/src/perception-sharing.ts#PerceptionSharing`
 - 实现：`backend/src/perception-runtime.ts#PerceptionRuntimeOptions`
 - 实现：`backend/src/perception-runtime.ts#PerceptionRuntimeSession`
+- 实现：`backend/src/perception-runtime.ts#validateCorrection`
+- 实现：`backend/src/perception-runtime.ts#correct`
+- 实现：`backend/src/perception-runtime.ts#invoke`
+- 实现：`backend/src/perception-runtime.ts#observe`
+- 实现：`backend/src/perception-runtime.ts#publish`
+- 实现：`backend/src/perception-runtime.ts#restoreWatch`
 - 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
 - 实现：`backend/src/execution-authority.ts#VerifiedExecutionScope`
 - 实现：`backend/src/execution-authority.ts#ExecutionAuthority`
+- 实现：`backend/src/execution-authority.ts#reserveCorrection`
 - 实现：`backend/src/perception-budget.ts#PerceptionBudgetLedger`
 - 实现：`backend/src/perception-budget.ts#restrictPerceptionBudget`
 - 实现：`backend/src/perception-events-migration.ts#perceptionEventsSchema`
 - 实现：`backend/src/perception-events.ts#SyncPerceptionEventStore`
 - 实现：`backend/src/perception-events.ts#AsyncPerceptionEventStore`
 - 实现：`backend/src/perception-events.ts#PerceptionEventService`
+- 实现：`backend/src/perception-events.ts#beginCompletion`
+- 实现：`backend/src/perception-events.ts#demoteCompletion`
 - 实现：`backend/src/perception-watch.ts#samplePerceptionWatch`
 - 实现：`backend/src/perception-watch.ts#cancelPerceptionWatch`
 - 实现：`backend/src/perception-wake.ts#PerceptionWakeScheduler`
 - 实现：`backend/src/perception-wake.ts#createPerceptionWakeScheduler`
 - 实现：`backend/src/perception-context.ts#buildPerceptionContext`
+- 实现：`backend/src/perception-context.ts#deliveredPerceptionRefs`
 - 实现：`backend/src/perception-context.ts#appendPerceptionTail`
 - 实现：`backend/src/perception-context.ts#compactPerceptionHistory`
 - 实现：`backend/src/perception-images.ts#PerceptionImageDelivery`
@@ -74,6 +84,7 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 | `mcu.perception.start`、`mcu.perception.update` | 用 `mode`、`purpose`、`focus`、`durationMs` 表达观察意图和期限 |
 | `mcu.perception.status`、`pause`、`resume`、`stop` | 对已有租约查询、暂停、重新授权恢复或结束 |
 | `mcu.observe` | 通过 `consistency`、`freshness`、`timeoutMs` 请求观察，动作后取证带 `actionId` 和 `require`，图片另用 `image` |
+| `mcu.correct` | 只在当前桌面租约内提交一次区域纠正，传 `frame`、`structureRevision` 和 `change` |
 | `mcu.watch` | 在 `watch` 中提供总超时、可选的停滞时限和通知条件。在外层传 `waitForWake: true` 请求回合结束后等待恢复 |
 | `mcu.events.read`、`mcu.events.ack` | `after` 为已读位置，`through` 为已处理的连续末序号 |
 | `mcu.execute`、`mcu.executeAsync` | 提交 `plan`，默认等待短计划的执行回执，异步请求先取执行编号 |
@@ -85,7 +96,7 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 
 ### 3.2 宿主与驱动
 
-`PerceptionRuntimeOptions.authorize` 在受信端返回 `PerceptionRuntimeGrant`，包含来源代次、隔离域、控制域、任务修订、授权代次、权限、预算与共享策略。`host.open` 接收已核验作用域、来源代次和绑定信息。返回的会话实现 `observe`、`execute`、`recover`、`close`，可用 `onEvent` 递交异步异常。每次调用的控制参数含取消信号、实时权限检查和决策依据。底层驱动须把这些检查延续至真正的输入边界。
+`PerceptionRuntimeOptions.authorize` 在受信端返回 `PerceptionRuntimeGrant`，包含来源代次、隔离域、控制域、任务修订、授权代次、权限、预算与共享策略。`host.open` 接收已核验作用域、来源代次和绑定信息。返回的会话实现 `observe`、`execute`、`recover`、`close`，可选的 `correct` 在当前工作区接受 `{frame, structureRevision, change}` 和控制参数。可用 `onEvent` 递交异步异常。每次调用的控制参数含取消信号、实时权限检查和决策依据。底层驱动须把这些检查延续至真正的输入边界。
 
 ## 4. 数据格式
 
@@ -156,6 +167,10 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 
 发生关键事件或失联后重新观察，禁止沿用异常前的成功候选。完成事件落库失败时仍保留候选，不能依据该次观察宣告成功。驱动的 `onEvent` 直接上报 `VERIFIED` 时只记为 `COMPLETION_CANDIDATE`。驱动应在执行期间持续上报短暂异常及相关 `actionId`。运行时立即使受阻决定失效并请求中断在途执行。必须在动作提交前复查控制状态。
 
+`beginCompletion` 暂缓同一事件服务内对该订阅的并发读取。运行时写入待确认的 `VERIFIED` 后重新检查阻断状态。若写入期间出现新阻断，`demoteCompletion` 将仍未确认且匹配原记录的事件改为 `COMPLETION_CANDIDATE`，沿用原事件标识、顺序、优先级与确认要求。候选和新阻断均可读后再继续唤醒。不得重建已消费的记录或回退确认位置。
+
+恢复时 `restoreWatch` 遍历当前来源在本次恢复范围内全部未确认的阻断事件。若完成回执之外仍有待处理的阻断，须先改回候选，处理并确认阻断后再通过新观察核实。未受阻的有效终态沿用原始回执，避免重复发布。
+
 `validatePerceptionDecision` 检查任务修订、授权代次、来源代次、时间窗、依赖对象与区域版本。宿主通过 `relevantEventAfter` 说明新事件是否影响本次决定。只有依赖整体布局时才设置 `dependsOnWholeTopology`，避免无关区域变化导致局部判断作废。过期、相关依赖变更或缺失都要重新判断。
 
 消费方按事件 ID 去重，处理后仅确认连续区间。短暂出现后自行消失的异常仍需处理。若 Harness 无法在生成期间插入事件，在下一次可交付边界读取。模型决定返回时复查其依赖，接管、撤权和来源变化优先于继续执行。
@@ -220,9 +235,38 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 
 文件实现使用宿主私有目录和不可变修订，部署卷须支持硬链接。脚本保存受限动作与受信目录键，禁止将凭据、原始录制或可直接执行的任意程序纳入经验。记录与控件用途标注分开管理。
 
+### 5.6 桌面区域纠正
+
+V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRevision, change})` 使用已打开的桌面租约。调用方须有 `observe` 和 `annotate` 权限。宿主复核当前领取权、授权及来源。不得通过 `change` 声明身份、权限或已核验的业务结果。`desktop.annotate` 继续按原协议管理控件经验，两个接口的引用不能互换。
+
+`ExecutionAuthority.reserveCorrection` 对同一物理控制域实施互斥。与在途执行或对账发生冲突时拒绝纠正。现有操作结束后须复查目标。宿主仍须在写入前检查当前来源、取消信号和授权。纠正许可不能用于提交输入或恢复未决动作。
+
+`observe` 通过 `deferDelivery` 留下发布回调。`invoke` 在返回前再次复查领取权并调用回调。只有已通过预算检查、仍属于当前决策且没有阻断、缺口或待处理变化的前台观察，才能登记可纠正的目标。同帧且结构修订与决策版本不变时，可沿用先前已展示且仍在当前页的引用。重新编码后必须核对当前观察。`frame` 取 `page.frame` 或已交付摘要中的 `frame`，外层 `structureRevision` 取同一观察的结构修订号。
+
+| `change.op` | 字段与用途 |
+| --- | --- |
+| `add` | 用 `box: [left, top, right, bottom]` 补充遗漏区域，可附类别、名称、用途、层级和父区域 |
+| `update` | `target` 指定当前区域，至少修改 `box`、`kind`、`name`、`purpose`、`layer`、`parent` 中的一项 |
+| `hallucination` | `target` 指定当前可核实的误检区域 |
+| `revoke` | `revision` 指定要撤销的历史纠正修订 |
+
+外层 `kind` 指来源类型，`change.kind` 描述区域类别。`layer` 为 `unknown`、`ui`、`overlay` 或 `content`。`parent` 是已交付的父区域引用，`null` 表示解除父级关联。前三种操作可用 `replace` 指出被替换的纠正修订。`replace` 和撤销操作的 `revision` 均须来自本租约签发的纠正回执，且该修订仍处于 `active` 或 `suspended`。
+
+`box` 使用原图坐标，四项均为 0 至 8,192 范围内的整数，右下边界不计入区域，宽高必须为正。`kind`、`name`、`purpose` 的 UTF-8 长度分别不超过 64、256、1,024 字节，不接收控制字符或未配对的代理码元。历史修订号是 1 至 2,147,483,647 的整数。
+
+`target` 只接受本次租约在当前帧与结构修订中实际交付的 `r_6_` 引用。可从 `summary.tail` 解析出的 `changes` 中选取，未展示目标时再用 `includePage: true` 展开。禁止根据序号、坐标或旧帧拼接引用。
+
+摘要里的 `ref` 和 `box` 必须对应当前帧、当前修订的桌面视觉行，且 `source` 为 `vision`、`can_act` 为 `false`。`sources` 指向工作区的有效纠正修订。只在来源列表与当前行一致、全部修订仍有效时展示匹配的 `name` 和 `purpose`。这些字段记录标注内容，不能证明屏幕原文或跨帧身份。`group`、`inferred` 与 `interacted` 仅在当前行支持时回填。
+
+预算不足时优先保留当前引用和几何信息，整项省略不适合展示的可选字段。完整名称和来源列表不截断。`deliveredPerceptionRefs` 只从成功生成的摘要中提取实际展示的引用，被删行、超预算或未交付的引用不可使用。
+
+运行时在交给宿主前预扣回执额度，并使已交付的旧决策依据和图片编号失效。成功返回 `{status: "ok", structureRevision}`。保存本次修订号供后续替换或撤销。即使原生结果不明，下一次也应使用 `fresh` 重新观察。写入与读回沿用当前决策预算。标注是否出现在新观察中、能否继续匹配、能否派发输入和业务是否完成分别核验。
+
 ## 6. 错误
 
 `PERCEPTION_DISABLED` 时检查宿主、授权回调、事件服务、运行时及模式。`PERCEPTION_LEASE_EXISTS` 时避免在同一来源重复申请。`PERCEPTION_REVOKED` 或 `PERCEPTION_LEASE_DENIED` 时停止使用原租约。`PERCEPTION_BUDGET` 时减少请求量并复查租约是否已暂停。`PERCEPTION_PIXELS_DENIED` 和 `PERCEPTION_INPUT_DENIED` 分别要求核对像素和输入条件。`PERCEPTION_EXPERIENCE_DISABLED` 表示未接入经验服务。`PERCEPTION_OBSERVATION_REQUIRED` 时先等执行结束，再获取有效观察。
+
+`PERCEPTION_INVALID` 时检查操作类型、字段和坐标范围。`PERCEPTION_CORRECTION_STALE` 时重新观察并核对目标，禁止直接重送旧帧的纠正。`PERCEPTION_LEASE_DENIED` 时检查当前来源的标注权限。`PERCEPTION_CORRECTION_UNSUPPORTED` 表示宿主会话未提供纠正能力。`PERCEPTION_CORRECTION_FAILED` 表示未取得可确认的新修订，核对当前页后再决定是否修改。
 
 `MCU_WAKE_UNAVAILABLE` 表示调用方无法续接原会话。`MCU_AGENT_WAITING` 表示工位正在等待事件或确认原会话。`PERCEPTION_WAKE_DUPLICATE` 表示同一租约的唤醒序号未推进，应核对原事件与确认位置。
 
@@ -257,6 +301,7 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 - 验收：`backend/tests/operator-perception.test.ts#Operator restart restores a durable watch with a fresh lease before resuming the bound session`
 - 验收：`backend/tests/operator-perception.test.ts#Operator wake rejects missing and mismatched session confirmations and repeated delivery`
 - 验收：`backend/tests/operator-perception.test.ts#Operator watch waits without model polling and resumes the same official session from a durable event`
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU corrections require desktop annotation rights and a current observation in the same mailbox`
 - 验收：`backend/tests/perception-context.test.ts#compacts superseded observations only at justified stage boundaries`
 - 验收：`backend/tests/perception-context.test.ts#deduplicates images before charging and honors budget refusal`
 - 验收：`backend/tests/perception-context.test.ts#delivers bounded aspect-fit images and exact local pixels on demand`
@@ -267,6 +312,8 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 - 验收：`backend/tests/perception-context.test.ts#rejects invalid regions and rechecks authorization before pixel and attachment access`
 - 验收：`backend/tests/perception-context.test.ts#resets broken continuity and preserves same-frame revisions and anomaly references`
 - 验收：`backend/tests/perception-context.test.ts#summarizes initial geometry and verified deltas without returning a full page`
+- 验收：`backend/tests/perception-context.test.ts#delivers only budgeted desktop correction references and active teaching labels`
+- 验收：`backend/tests/perception-context.test.ts#rejects removed, stale, unbound and unverified desktop annotation evidence`
 - 验收：`backend/tests/perception-events.test.ts#a watch bounds retained references and distinguishes closure from an unverified result`
 - 验收：`backend/tests/perception-events.test.ts#ack-required P3 completion survives P3 pressure and acknowledgements are idempotent`
 - 验收：`backend/tests/perception-events.test.ts#async storage applies the same durable event and acknowledgement contract`
@@ -336,6 +383,13 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 - 验收：`backend/tests/perception-runtime.test.ts#perception runtime shares the image allowance across browser and desktop sources`
 - 验收：`backend/tests/perception-runtime.test.ts#perception runtime ties image attachments to the current lease and charges once per digest`
 - 验收：`backend/tests/perception-runtime.test.ts#perception runtime times out a short watch without waiting for a capture or model turn`
+- 验收：`backend/tests/perception-runtime.test.ts#desktop corrections bind summary refs, consume old plans and revoke only issued revisions`
+- 验收：`backend/tests/perception-runtime.test.ts#desktop corrections cannot cross a shared control fence or revive a revoked epoch`
+- 验收：`backend/tests/perception-runtime.test.ts#desktop corrections reject a replaced background frame and exhausted decision budget before mutation`
+- 验收：`backend/tests/perception-runtime.test.ts#desktop corrections require an annotated lease and a successfully delivered current observation`
+- 验收：`backend/tests/perception-runtime.test.ts#desktop corrections serialize against execution and stop on control takeover`
+- 验收：`backend/tests/perception-runtime.test.ts#perception runtime does not restore a verified terminal past a later unacknowledged blocker`
+- 验收：`backend/tests/perception-runtime.test.ts#perception runtime keeps a completion provisional when a blocker arrives during persistence`
 - 验收：`backend/tests/perception-scheduler.test.ts#capture isolation rejects stale grants and separates freshness boundaries`
 - 验收：`backend/tests/perception-scheduler.test.ts#capture revocation detaches one subscriber and cancels abandoned reads`
 - 验收：`backend/tests/perception-scheduler.test.ts#compatible captures share one change digest without sharing history`
@@ -376,6 +430,7 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 | 弹窗消失就清除尚未处理的异常 | 读取待处理事件，检查受影响的步骤，处理后确认相应序号 |
 | 超时后直接重发保存操作 | 找到原动作，核对目标版本和实际写入结果。未知时保留未决状态 |
 | 将拼图中的位置作为桌面点击坐标 | 回到已授权的实际来源，复查目标、遮挡和输入控制权 |
+| 从已命名的旧框复制引用到重编码后的观察 | 在新观察中重新核对唯一目标。遇到同名邻近框、遮挡或重复框时先暂停纠正 |
 | 用估算价格填补缺失的实际费用 | 分开记录估算和供应商回执，缺失真实数据时保留未知 |
 
 ## 9. 风险与注意事项

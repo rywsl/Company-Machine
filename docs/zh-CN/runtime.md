@@ -254,6 +254,31 @@ export async function inspectSurface(surfaceId, kind = "desktop") {
 
 如有可复用的已核实经验，在执行空闲且已取得有效观察时调用 `mcu.experience({...target, experience: {experienceId, version}})`。`unavailable` 时重新核对版本和当前画面。返回 `planSuggestion` 时先检查目标和条件。建议本身不授予输入权限。
 
+### 在当前桌面租约内纠正区域
+
+V6.2.1 的 `mcu.correct` 适用于已经授予 `observe` 与 `annotate` 的桌面租约。保持租约开放。若默认摘要中已给出当前目标的 `ref`，可以使用该引用。需要检查完整结构时，先用 `const view = await mcu.observe({...target, consistency: "fresh", includePage: true})`。看清区域后，从同一份 `view.page.objects` 中选出已核对的 `ref`。下面的函数只提交一次名称更正。
+
+```js
+async function nameRegion(mcu, target, view, ref, name) {
+  if (view.status !== "ok" || view.blocked || view.continuityGap || view.pendingChanges) {
+    throw new Error("Observation unavailable")
+  }
+  const matches = view.page?.objects?.filter(row => row.ref === ref)
+  if (!ref || matches?.length !== 1) throw new Error("Check the region again")
+  return mcu.correct({
+    surfaceId: target.surfaceId, kind: "desktop", leaseId: target.leaseId,
+    frame: view.page.frame, structureRevision: view.structureRevision,
+    change: { op: "update", target: ref, name }
+  })
+}
+```
+
+示例中的 `frame` 取自 `view.page.frame`。使用精简摘要时取 `JSON.parse(view.summary.tail).frame`。两者都要配合同一次观察的 `view.structureRevision`。不要使用 `frameId`、槽位编号或截图坐标代替引用。成功时保存回执的 `structureRevision`。用同一租约重新请求 `fresh`，核对目标位置、名称和当前修订。遇到 `PERCEPTION_CORRECTION_STALE` 时先获取新观察，不能重放旧请求。
+
+在 `summary.tail` 的变化项中，`sources` 指出支持当前标注的修订，`name` 和 `purpose` 表示名称和用途。展开页的 `active` 和 `suspended` 可用于区分仍有效和暂时挂起的修订。摘要可能因预算省略名称。先核对完整结构，再判断标注有没有丢失。即使写入结果不明也须重新观察，不要沿用旧计划或重发纠正。
+
+漏检用 `add` 和原图的 `box`，误检用 `hallucination` 和当前 `target`。撤销时在新观察的帧号与结构修订下提交 `change: {op: "revoke", revision: savedRevision}`，其中 `savedRevision` 是本租约先前签发的纠正修订号。更正不会授予输入权。旧版 `desktop.annotate` 继续用于控件经验。详见[区域纠正字段与限制](../../spec/system/perception-runtime.md#56-桌面区域纠正)。
+
 ### 等待事件后继续原会话
 
 只有可恢复原会话的本地 Harness 才能请求自动唤醒。检查任务中的 `mcu.waitForWake`，只有值为 `true` 时才登记自动等待。脚本工位可使用普通监听。下面以已启动的长时间导出为例。为 `target` 单独申请持续时间超过 11 分钟的 `watch` 租约，不能沿用上面的 60 秒只读示例。按任务的实际进度周期设定停滞时限。

@@ -9,6 +9,7 @@
 - 实现：`backend/src/browser-capabilities.ts#browserCapabilities`
 - 实现：`backend/src/browser-capabilities.ts#browserBatchLimits`
 - 实现：`backend/src/operator-machine-client.mjs#createBrowseReview`
+- 实现：`backend/src/operator-machine-client.mjs#mcu`
 
 - 实现：`backend/src/browser-capabilities.ts#scopedBrowserActions`
 - 实现：`backend/src/chrome-locate.ts#locateChrome`
@@ -272,7 +273,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 
 ### V6.1 持续感知的生命周期
 
-本节描述 `browserPerception` 和 `desktopPerception` 的就绪页策略。需要由 Operator 显式管理观察周期或请求受控动作时，参见 [V6.2 感知租约与条件执行](perception-runtime.md)。旧观察接口继续提供只读引用，`viewId`、`frame`、`ref` 均不授予输入权限。
+本节描述 `browserPerception` 和 `desktopPerception` 的就绪页策略。需要由 Operator 显式管理观察周期或请求受控动作时，参见 [V6.2 感知租约与条件执行](perception-runtime.md)。旧观察接口继续提供只读引用，`viewId`、`frame`、`ref` 均不授予输入权限。新桌面租约中的 `r_6_` 引用仅供本次授权范围使用。修改区域用 [V6.2.1 的 `mcu.correct`](perception-runtime.md#56-桌面区域纠正)，原 `desktop.annotate` 沿用已展示的桌面控件引用。
 
 宿主为 `ManagedBrowser.perform` 传入 `beforeInput` 时，必须同时校验目标文档，只接受带选择器的 `click`、`fill` 和 `press`。异步查找后复查文档与控制权。点击前须在悬停后复查遮挡与命中位置。退格、按键和写入文本前，复核目标唯一、可见、未被遮挡且仍持有焦点。已按下的鼠标仍需释放。普通浏览操作不自动开启这一模式。
 
@@ -302,6 +303,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU corrections require desktop annotation rights and a current observation in the same mailbox`
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on SQLite`
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on async SQLite`
 

@@ -34,7 +34,7 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 
 ## 3. 接口
 
-`capability.browser` 说明受信宿主可开放的 [MCU 感知、执行和对账操作](perception-runtime.md)。运行时仍按当前任务的 `mcu.operations` 目录和来源授权确定可用范围。自动等待先看任务中的 `mcu.waitForWake`。提示文本不能授予设备访问、输入或像素读取权限。
+`capability.browser` 说明受信宿主可开放的 [MCU 感知、执行和对账操作](perception-runtime.md)。运行时仍按当前任务的 `mcu.operations` 目录和来源授权确定可用范围。自动等待先看任务中的 `mcu.waitForWake`。提示文本不能授予设备访问、输入或像素读取权限。桌面纠正使用 `mcu.correct`，须有当前租约的标注权限与新鲜依据，完成后重新观察。
 
 从 [角色清单](../../prompts/manifest.yaml) 查找角色、可用事实、契约顺序及任务模板。查询单条文案时，`promptText` 继续接受已有的提示键和参数。`PromptLibrary.select` 返回本轮匹配的提示 ID，`contract` 按顺序生成契约，`render` 按 ID、语言和参数生成一条指令。同步、异步协调器共用这些入口。
 

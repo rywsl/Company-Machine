@@ -7,6 +7,7 @@
 ## 2. 依赖
 
 - 实现：`backend/src/operator-perception.ts#perceptionScope`
+- 实现：`backend/src/operator-perception.ts#invokePerception`
 - 实现：`backend/src/operator-perception.ts#withPerceptionTurn`
 - 实现：`backend/src/operator-perception.ts#drivePerceptionTurns`
 - 实现：`backend/src/operator-perception.ts#perceptionSession`
@@ -99,7 +100,7 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 显式等待唤醒时，`drivePerceptionTurns` 在一次推理结束后保持本次领取、邮箱与受权租约。持久事件唤醒后，`perceptionWake` 可携带 `leaseId`、`surfaceId`、`kind`、`eventTypes` 和 `through`。恢复沿用原 Harness 会话，传输层确认同一官方会话标识后才能继续使用邮箱。唤醒通知本身不确认事件，也不授予输入权限。
 
-启用 [V6.2 感知与执行](perception-runtime.md)时，Operator 按本次运行、工位运行和尝试限定租约。`execute`、`executeAsync`、`recover` 在派发前用 `trackUnitCall` 核对尝试编号并登记 `native` 调用，避免重启后自动重放未核实的外部动作。动作提交及对账写入 `operator.mcu.action.started` 和 `operator.mcu.action.finished`，计入工作日志和重建前的外部效果检查。日志中的 `returned` 仅说明调用返回，可能仍在执行中。回执不是 `completed` 或调用以 `unconfirmed` 结束时标记 `uncertainStep: true`，需要先核查原动作。只读观察不生成这两类动作日志。识别到 MCU 工具命令后，公开日志过滤该调用的参数、后续增量与返回内容。
+启用 [V6.2 感知与执行](perception-runtime.md)时，Operator 按本次运行、工位运行和尝试限定租约。`execute`、`executeAsync`、`recover` 在派发前用 `trackUnitCall` 核对尝试编号并登记 `native` 调用，避免重启后自动重放未核实的外部动作。动作提交及对账写入 `operator.mcu.action.started` 和 `operator.mcu.action.finished`，计入工作日志和重建前的外部效果检查。日志中的 `returned` 仅说明调用返回，可能仍在执行中。回执不是 `completed` 或调用以 `unconfirmed` 结束时标记 `uncertainStep: true`，需要先核查原动作。只读观察不生成这两类动作日志。识别到 MCU 工具命令后，公开日志过滤该调用的参数、后续增量与返回内容。`mcu.correct` 也遵守这一过滤规则。纠正结果须在同一租约内重新观察，不能把标注回执当作外部动作完成证明。
 
 管理员可以为单个工位授权[外部 Agent](a2a.md)。当前领取者通过邮箱主动发起对话、查询自己发起的任务并评价。外部平台没有工位的对话入口。工位尝试变化后不能继续使用旧的出站句柄。
 
@@ -154,6 +155,7 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on async SQLite`
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU turn boundaries disclose only flags and unwind on failure`
 - 验收：`backend/tests/operator-perception.test.ts#Operator coordinators advertise MCU only on the local Harness and release the session after dispatch`
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU corrections require desktop annotation rights and a current observation in the same mailbox`
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU tool arguments and result deltas stay out of public logs`
 - 验收：`backend/tests/operator-perception.test.ts#Operator watch waits without model polling and resumes the same official session from a durable event`
 - 验收：`backend/tests/operator-perception.test.ts#Operator restart restores a durable watch with a fresh lease before resuming the bound session`
