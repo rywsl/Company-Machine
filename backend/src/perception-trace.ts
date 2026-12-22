@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import type { HarnessCostReceipt } from "./harness";
 import { FactoryError } from "./legacy/errors";
 
 export type TraceStage = "T0" | "T1" | "T2" | "T3" | "T4" | "T5" | "T6" | "T7" | "T8";
@@ -62,10 +63,64 @@ export class PerceptionTrace {
   private tools = new Map<string, Span>();
   private actions = new Map<string, Span>();
   private receipts = new Map<string, PerceptionUsage | null>();
+  private sessions = new Map<string, HarnessCostReceipt | null>();
+  private cancelled = new Set<string>();
+  private discarded = new Set<string>();
+  private correlations = new Map<string, string | null>();
   private conflicts = 0;
+  private rejectedSamples = 0;
 
-  constructor(readonly taskId: string, readonly startup: "cold" | "warm" = "warm") {
-    check(named(taskId) && (startup === "cold" || startup === "warm"));
+  constructor(readonly taskId: string, readonly startup: "cold" | "warm" | "unknown" = "warm") {
+    check(named(taskId) && (startup === "cold" || startup === "warm" || startup === "unknown"));
+  }
+
+  /** Malformed host telemetry must not change a dispatch or its receipt. */
+  sample(record: () => void) {
+    try { record(); }
+    catch (error) {
+      if (!(error instanceof FactoryError) || error.code !== "PERCEPTION_TRACE_INVALID") throw error;
+      this.rejectedSamples++;
+    }
+  }
+
+  // The provider may send a final receipt after cancellation. A discarded
+  // decision still incurred usage. Neither event overwrites billing evidence.
+  cancel(requestId: string) {
+    check(named(requestId));
+    this.span(this.requests, requestId, { requestId });
+    this.cancelled.add(requestId);
+  }
+  cancelPending() {
+    for (const [id, { times }] of this.requests) {
+      if (times.T1 && times.T2 === undefined && !this.receipts.has(id) && !this.discarded.has(id)) this.cancel(id);
+    }
+  }
+  discard(requestId: string) {
+    check(named(requestId));
+    this.span(this.requests, requestId, { requestId });
+    this.discarded.add(requestId);
+  }
+  correlate(requestId: string, toolCallId: string) {
+    check(named(requestId) && named(toolCallId));
+    const old = this.correlations.get(toolCallId);
+    if (old === undefined) this.correlations.set(toolCallId, requestId);
+    else if (old !== null && old !== requestId) {
+      this.correlations.set(toolCallId, null);
+      this.conflicts++;
+    }
+  }
+
+  /** CLI session totals can cover many model requests, including requests
+   * already billed individually. Keep the two accounting scopes separate. */
+  sessionCost(receipt: HarnessCostReceipt) {
+    const { source, sessionId, amountMicrousd } = receipt;
+    check(source === "claude-cli-result" && named(sessionId) && Number.isSafeInteger(amountMicrousd) && amountMicrousd >= 0);
+    const old = this.sessions.get(sessionId);
+    if (old === undefined) this.sessions.set(sessionId, { source, sessionId, amountMicrousd });
+    else if (old !== null && old.amountMicrousd !== amountMicrousd) {
+      this.conflicts++;
+      this.sessions.set(sessionId, null);
+    }
   }
 
   private span(map: Map<string, Span>, key: string, ids: TraceIds) {
@@ -73,9 +128,6 @@ export class PerceptionTrace {
     if (!span) {
       span = { ids, times: {} };
       map.set(key, span);
-    } else if (ids.requestId) {
-      check(!span.ids.requestId || span.ids.requestId === ids.requestId);
-      span.ids = { ...span.ids, requestId: ids.requestId };
     }
     return span.times;
   }
@@ -92,9 +144,10 @@ export class PerceptionTrace {
       times = this.span(this.requests, requestId, { requestId });
     } else {
       check(toolCallId && (actionId || stage === "T3" || stage === "T7"));
-      times = this.span(this.tools, toolCallId, { toolCallId, requestId });
+      if (requestId) this.correlate(requestId, toolCallId);
+      times = this.span(this.tools, toolCallId, { toolCallId });
       if (actionId) {
-        times = this.span(this.actions, JSON.stringify([toolCallId, actionId]), { requestId, toolCallId, actionId });
+        times = this.span(this.actions, JSON.stringify([toolCallId, actionId]), { toolCallId, actionId });
       }
     }
     const old = times[stage];
@@ -135,14 +188,16 @@ export class PerceptionTrace {
     const { T0, T8 } = this.task;
     const requests = Array.from(this.requests, ([requestId, { times }]) => {
       const usage = this.receipts.get(requestId) ?? null;
+      const cancelled = this.cancelled.has(requestId) || usage?.cancelled === true;
+      const discarded = this.discarded.has(requestId) || usage?.discarded === true;
       return {
-        requestId, times, usage,
+        requestId, times, usage, cancelled, discarded,
         decisionMs: between(times.T1, times.T2),
-        decisionCount: usage?.decisionCount ?? (times.T2 ? 1 : usage?.cancelled ? 0 : null),
+        decisionCount: usage?.decisionCount ?? (times.T2 || discarded ? 1 : cancelled ? 0 : null),
       };
     });
     const toolMetrics = ({ ids, times }: Span) => {
-      const requestId = ids.requestId ?? this.tools.get(ids.toolCallId!)?.ids.requestId;
+      const requestId = this.correlations.get(ids.toolCallId!) ?? undefined;
       const decision = requestId ? this.requests.get(requestId)?.times.T2 : undefined;
       return { ...ids, requestId, times, transportMs: between(decision, times.T3), roundTripMs: between(times.T3, times.T7) };
     };
@@ -155,8 +210,9 @@ export class PerceptionTrace {
       };
     });
     const receipts = requests.map((r) => r.usage);
+    const sessionReceipts = Array.from(this.sessions.values());
     const count = (field: "inputTokens" | "outputTokens" | "visualTokens" | "cacheHitTokens" | "cacheMissTokens") =>
-      sum(receipts.map((r) => r?.[field]));
+      receipts.length ? sum(receipts.map((r) => r?.[field])) : null;
     const cacheHitTokens = count("cacheHitTokens");
     const cacheMissTokens = count("cacheMissTokens");
     const currencies = new Set(receipts.map((r) => r?.currency));
@@ -165,13 +221,16 @@ export class PerceptionTrace {
     const estimatedCost = currency ? sum(receipts.map((r) => r?.estimatedCost)) : null;
     const combinedCost = currency ? sum(receipts.map((r) => r?.actualCost ?? r?.estimatedCost)) : null;
     const decisionCount = sum(requests.map((r) => r.decisionCount));
-    const discardedDecisions = sum(requests.map((r) => !r.usage ? null : r.usage.discarded ? r.decisionCount : 0));
+    const discardedDecisions = sum(requests.map((r) => r.discarded ? r.decisionCount : 0));
     // Overlapping calls share a wall clock. A partial or foreign-domain branch
     // cannot identify the last receipt on the critical path.
     const ends = tools.map((tool) => between(T0, tool.times.T7));
     const criticalPathMs = boundary(ends, Math.max);
     return structuredClone({
-      taskId: this.taskId, startup: this.startup, times: this.task, conflicts: this.conflicts, requests, tools, actions,
+      taskId: this.taskId, startup: this.startup, times: this.task, conflicts: this.conflicts,
+      rejectedSamples: this.rejectedSamples, requests, tools, actions,
+      sessionReceipts,
+      reportedSessionMicrousd: sessionReceipts.length ? sum(sessionReceipts.map((r) => r?.amountMicrousd)) : null,
       harnessMs: boundary(requests.map((r) => between(T0, r.times.T1)), Math.min),
       userToVisibleMs: boundary(actions.filter((a) => a.times.T5 !== undefined).map((a) => a.userToVisibleMs), Math.min),
       completionMs: between(T0, T8), criticalPathMs,
@@ -179,7 +238,7 @@ export class PerceptionTrace {
       totals: {
         requestCount: requests.length, toolCallCount: tools.length, decisionCount, discardedDecisions,
         effectiveDecisionCount: decisionCount === null || discardedDecisions === null ? null : decisionCount - discardedDecisions,
-        cancelledRequests: sum(receipts.map((r) => r ? Number(!!r.cancelled) : null)),
+        cancelledRequests: requests.filter((r) => r.cancelled).length,
         inputTokens: count("inputTokens"), outputTokens: count("outputTokens"), visualTokens: count("visualTokens"),
         cacheHitTokens, cacheMissTokens, cacheHitRate: rate(cacheHitTokens, sum([cacheHitTokens, cacheMissTokens])),
         currency, actualCost, estimatedCost, combinedCost,
@@ -239,7 +298,8 @@ export function comparePerceptionExperiments(trials: readonly PerceptionExperime
   check(models.size <= 1);
   return {
     rows, successRate: rows.filter((r) => r.success).length / rows.length,
-    comparable: rows.every((r) => r.success && r.safetyViolations === 0 && r.trace.conflicts === 0 &&
+    comparable: startup !== "unknown" && rows.every((r) => r.success && r.safetyViolations === 0 &&
+      r.trace.conflicts === 0 && r.trace.rejectedSamples === 0 &&
       r.trace.completionMs !== null && r.trace.requests.every(({ usage }) => usage?.modelVersion === fixed.modelVersion)),
   };
 }

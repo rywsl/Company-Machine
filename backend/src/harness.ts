@@ -1,4 +1,5 @@
 import { prompts, type PromptLibrary } from "./prompt-library";
+import { perceptionHarnessCapabilities, type PerceptionHarnessCapabilities } from "./perception-harness";
 /** Official Harness declarations and transport boundaries.
  *
  * MAO schedules and observes these processes. The model loop, tool policy and
@@ -117,6 +118,8 @@ export interface HarnessDefinition {
   transportPreference: HarnessTransportKind;
   transcriptFormat: "json" | "stream-json" | "codex-jsonl" | "acp-events";
   supportsResume: boolean;
+  /** MAO's event, cancellation, image, and offline-replay boundaries for this transport. */
+  perceptionCapabilities: PerceptionHarnessCapabilities;
   clientCapabilities?: HarnessClientCapabilities;
 }
 
@@ -292,7 +295,7 @@ const kimiDefaultBaseUrl = "https://api.kimi.com/coding/v1";
 
 const acpSubagents: HarnessClientCapabilities = { subagents: {} };
 const claudeCapabilities: HarnessClientCapabilities = { subagents: {}, session: { cursors: {}, promptSuggestions: {} } };
-const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
+const DEFINITIONS: Record<OfficialHarnessName, Omit<HarnessDefinition, "perceptionCapabilities">> = {
   "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", acpExecutable: "claude-agent-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true, clientCapabilities: claudeCapabilities },
   codex: { id: "codex", displayName: "Codex", executable: "codex", acpExecutable: "codex-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "codex-jsonl", supportsResume: true, clientCapabilities: acpSubagents },
   "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp", "dsh"], acpExecutable: "dsh-acp", acpAliases: ["dsh"], acpArgs: ["--profile", "acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, clientCapabilities: acpSubagents },
@@ -304,11 +307,22 @@ const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
 };
 
 export function officialHarnesses(): HarnessDefinition[] {
-  return Object.values(DEFINITIONS);
+  return Object.values(DEFINITIONS).map(withPerceptionCapabilities);
 }
 
 export function officialHarness(id: string): HarnessDefinition | undefined {
-  return Object.hasOwn(DEFINITIONS, id) ? DEFINITIONS[id as OfficialHarnessName] : undefined;
+  return Object.hasOwn(DEFINITIONS, id) ? withPerceptionCapabilities(DEFINITIONS[id as OfficialHarnessName]) : undefined;
+}
+
+function withPerceptionCapabilities(definition: Omit<HarnessDefinition, "perceptionCapabilities">): HarnessDefinition {
+  return {
+    ...definition,
+    perceptionCapabilities: perceptionHarnessCapabilities({
+      transport: definition.transportPreference,
+      supportsResume: definition.supportsResume,
+      id: definition.id,
+    }),
+  };
 }
 
 /**
@@ -1247,7 +1261,7 @@ function preparePiConfig(argv: readonly string[], options: Pick<SpawnOptions, "e
   const modelIndex = argv.indexOf("--model");
   const model = modelIndex >= 0 ? argv[modelIndex + 1] : options.env.PI_ACP_MODEL;
   if (!model) throw new Error("Pi Base URL profiles require a model");
-  const baseUrl = new URL(harnessEndpointEnv(DEFINITIONS.pi, configuredBase).MAO_PI_BASE_URL);
+  const baseUrl = new URL(harnessEndpointEnv(withPerceptionCapabilities(DEFINITIONS.pi), configuredBase).MAO_PI_BASE_URL);
   if (baseUrl.pathname === "/") baseUrl.pathname = "/v1";
   const home = mkdtempSync(join(realpathSync(tmpdir()), "mao-pi-config-"));
   const cleanup = () => rmSync(home, { recursive: true, force: true, maxRetries: 3 });
@@ -1286,7 +1300,7 @@ function prepareKimiConfig(argv: readonly string[], options: Pick<SpawnOptions, 
   if (!apiKey || !configuredBase) return undefined;
   const container = Boolean(options.containerImage);
   if (container && !supportsContainerMounts()) return undefined;
-  const baseUrl = harnessEndpointEnv(DEFINITIONS["kimi-code"], configuredBase).KIMI_CODE_BASE_URL;
+  const baseUrl = harnessEndpointEnv(withPerceptionCapabilities(DEFINITIONS["kimi-code"]), configuredBase).KIMI_CODE_BASE_URL;
   const modelIndex = argv.indexOf("--model");
   const model = modelIndex >= 0 && typeof argv[modelIndex + 1] === "string" ? argv[modelIndex + 1] : "kimi-code/k3";
   const providerModel = model === "kimi-code/k3" && new URL(baseUrl).hostname === "api.kimi.com" ? "k3" : model;
