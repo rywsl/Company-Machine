@@ -267,11 +267,13 @@ export class AuthoredMachineRuntime {
     execution?: () => Promise<ExecutionPlane>;
     browser?: BrowserMachineRuntime;
     desktopPerception?: import("./desktop-perception").DesktopPerceptionHost;
+    perceptionRuntime?: import("./perception-runtime").PerceptionRuntime;
     postgres?: PostgresCapability;
   }) {}
 
   get browser() { return this.options.browser; }
   get desktopPerception() { return this.options.desktopPerception; }
+  get perceptionRuntime() { return this.options.perceptionRuntime; }
   get executionPlane() { return this.options.execution; }
 
   invoke(request: AuthoredMachineInvocation): Promise<unknown> {

@@ -321,6 +321,7 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveR
   uiExperience?: UiExperienceHooks & { matcher?: UiExperienceMatcher };
   browserPerception?: import("./browser-perception").BrowserPerceptionHost;
   desktopPerception?: import("./desktop-perception").DesktopPerceptionHost;
+  perceptionRuntime?: import("./perception-runtime").PerceptionRuntime;
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
   stopArchiveRun?: (runId: string) => Promise<void>;
   dispatchers?: AsyncDispatchers;
@@ -576,7 +577,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     skills: new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString()),
     machineDevelopment:web.development,
     machineGateway: web,
-    authoredMachines: new AuthoredMachineRuntime({ desktopPerception: options.desktopPerception, execution: () => management.execution(), provider: () => runtime, prepareSources, reviewBlob: storage.blob, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser, undefined,
+    authoredMachines: new AuthoredMachineRuntime({ desktopPerception: options.desktopPerception, perceptionRuntime: options.perceptionRuntime, execution: () => management.execution(), provider: () => runtime, prepareSources, reviewBlob: storage.blob, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser, undefined,
       options.uiExperience ? options.uiExperience.matcher ?? matchVerifiedStructure : undefined, options.uiExperience, options.browserPerception), postgres:web.callablePostgres }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),
@@ -4096,6 +4097,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let closing: Promise<void> | undefined;
   return { management, machineWeb, browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, recoverArchiveStops, recoverPackageAcceptances, shutdown: () => closing ??= (async () => {
     stopped = true;
+    options.perceptionRuntime?.close();
     eventStreams.abort();
     for (const controller of verificationJobs.values()) controller.abort();
     verificationJobs.clear();

@@ -21,6 +21,8 @@ import { join } from "node:path";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { operatorMachines, operatorDispatchTask, type OperatorTaskContext } from "./operator-machines";
+import { drivePerceptionTurns, perceptionScope, perceptionSession, perceptionTools, withPerceptionTurn, type OperatorWake } from "./operator-perception";
+import { hasWaitingPerception } from "./perception-wake";
 import type { AuthoredMachineRuntime } from "./authored-machine";
 import { machineWorkspaceEnv, machineWorkspaceTarget, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import { openOperatorMailbox, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
@@ -245,6 +247,13 @@ export class OperatorCoordinator {
       if (held) { events.notifyCommitted(held); continue; }
       const resumed = store.db.transaction(() => {
         if (store.getUnitRunOwnerToken(owner.unitRunId) !== owner.token) return;
+        if (this.options.authoredMachines?.perceptionRuntime?.supportsWake && !this.options.operatorMailbox) {
+          const row = store.db.query<{ run_id: string }>("SELECT run_id FROM unit_runs WHERE id=? AND status='running'").get(owner.unitRunId);
+          const attempt = row && store.getUnitRun(row.run_id, owner.unitRunId);
+          const unit = attempt && store.getBusinessUnit(attempt.unitId);
+          const scope = unit && attempt && perceptionScope(unit, attempt);
+          if (scope && hasWaitingPerception(store.db, scope)) return store.requeueUnitRun(owner.unitRunId);
+        }
         if (store.db.query(`SELECT 1 FROM operator_programs p JOIN unit_runs r ON r.id=p.unit_run_id AND r.attempt=p.attempt
           WHERE r.id=? AND p.status IN ('queued','waiting','running','completed','needs_agent')`).get(owner.unitRunId)) {
           return store.requeueUnitRun(owner.unitRunId);
@@ -275,6 +284,7 @@ export class OperatorCoordinator {
 
   async cancelRun(runId: string): Promise<void> {
     this.cancelledRuns.add(runId);
+    this.options.authoredMachines?.perceptionRuntime?.release({ runId });
     const unitRuns = this.options.store.listUnitRuns(runId);
     for (const unitRun of unitRuns) {
       this.programs.get(unitRun.id)?.abort();
@@ -292,6 +302,7 @@ export class OperatorCoordinator {
     for (const run of this.options.store.listBusinessRuns(unit.businessSystemId)) {
       for (const unitRun of this.options.store.listUnitRuns(run.id).filter((item) => item.unitId === unitId)) {
         const owner = owners.find((item) => item.unitRunId === unitRun.id);
+        if (owner) this.options.authoredMachines?.perceptionRuntime?.release({ unitRunId: unitRun.id, attempt: unitRun.attempt });
         this.programs.get(unitRun.id)?.abort();
         if (owner) this.options.store.interruptUnitRun(unitRun.id, owner.token);
         await this.turns.get(unitRun.id)?.close();
@@ -303,7 +314,10 @@ export class OperatorCoordinator {
 
   async stopUnitsForSecretUpdate(claims: ReadonlyArray<{ id: string; ownerToken: string }>): Promise<void> {
     const stopping = claims.filter(({ id, ownerToken }) => this.turns.has(id) && this.options.store.unitSecretRestartPending(id, ownerToken));
-    for (const { id } of stopping) this.programs.get(id)?.abort();
+    for (const { id } of stopping) {
+      this.options.authoredMachines?.perceptionRuntime?.release({ unitRunId: id });
+      this.programs.get(id)?.abort();
+    }
     const work = stopping.map(({ id }) => this.active.get(id));
     await Promise.all(stopping.map(({ id }) => this.turns.get(id)?.closeForRestart()));
     await Promise.allSettled(work);
@@ -643,7 +657,10 @@ export class OperatorCoordinator {
         machineWorkspace = mkdtempSync(join(tmpdir(), "mao-machine-workspace-"));
         if (profile.image) chmodSync(machineWorkspace, 0o777);
       }
-      const taskContext: OperatorTaskContext = {};
+      const perception = !this.options.operatorMailbox ? this.options.authoredMachines?.perceptionRuntime : undefined;
+      const taskContext: OperatorTaskContext = perception ? {
+        perception: { ...definition.perceptionCapabilities, transport: useAcp ? "acp" : "official-cli" },
+      } : {};
       const program = skills && new OperatorProgram({ scope: skillScope, claim: { owner: owner.token }, skills, db: this.options.store.db,
         now: () => this.options.store.clock.now(),
         verify: async () => {
@@ -665,7 +682,8 @@ export class OperatorCoordinator {
         }, program ? program.wrap(calls) : calls, tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, async () => {
            if (!this.options.store.ownsRunningUnitRun(unitRun.id, owner.token)) throw new Error("OPERATOR_SKILL_CLAIM_LOST");
          }, (value) => redactCredentialValues(value, Object.values(credentials)) as string)),
-          () => { if (foremanActionRequested || program?.yielding) void turn.close(); if (foremanActionRequested) this.programs.get(unitRun.id)?.abort(); });
+          () => { if (foremanActionRequested || program?.yielding) void turn.close(); if (foremanActionRequested) this.programs.get(unitRun.id)?.abort(); },
+          undefined, () => !taskContext.waiting);
       }
       const operatorLocale = getActivePlatformSettings().promptLocale;
       if (!this.options.platformContractRoot && operatorMailbox) {
@@ -756,7 +774,8 @@ export class OperatorCoordinator {
       }
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, ownProject?.sources ?? [], sourceMounts);
       const providerBase = delegation?.baseUrl ?? profile.baseUrl;
-      startup = { image: profile.image, network: profile.image ? operatorContainerNetwork(profile.network) : "none", baseUrl: providerBase, grant: sandboxGrant };
+      const network = profile.image ? operatorContainerNetwork(profile.network) : "none";
+      startup = { image: profile.image, network, baseUrl: providerBase, grant: sandboxGrant };
       if (secretRestartPending()) return;
       const selectedSkills = await skills?.select(skillScope, Boolean(profile.image)) ?? [];
       if (skills && selectedSkills.length && platformContractRoot) {
@@ -767,14 +786,19 @@ export class OperatorCoordinator {
       let failed = false;
       let failureReason: string | undefined;
       let terminal = false;
-      const driveAgent = async () => {
+      const driveAgent = (resume?: { sessionId: string; wake: OperatorWake }) => withPerceptionTurn(perception, unit, claimed!, async (wake, traceEvent, traceCost) => {
+        if (perception && (this.closed || this.cancelledRuns.has(runId) || !this.options.store.ownsRunningUnitRun(unitRun.id, owner.token))) return;
+        terminal = false;
+        const cursor = perceptionSession(taskContext, resume?.sessionId);
+        const notice = resume ? { ...wake, ...resume.wake, pending: true } : wake;
         const session = await turn.start(transport, {
-          task: this.taskFor(operatorLocale, unit, runId, productionTask, sources, materials, materialInputs?.files ?? [], permissionFeedback, questionAnswers, claimed!.outputs, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
+          task: this.taskFor(operatorLocale, unit, runId, { ...productionTask, ...(notice && { perceptionWake: notice }) }, sources, materials, materialInputs?.files ?? [], permissionFeedback, questionAnswers, claimed!.outputs, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
+          ...(resume && { resumeId: resume.sessionId, requireSessionResume: true }),
           promptLocale: operatorLocale,
           contract: operatorContract(operatorLocale, {
             mode: developer ? "developer" : "production", mailbox: !!operatorMailbox, machines: !!this.options.authoredMachines,
             skills: !!skills, pinned: selectedSkills.length > 0, trial: selectedSkills.some(skill => skill.trial),
-            feedback: permissionFeedback.length > 0, resuming: false, execution: productionTask.execution,
+            feedback: permissionFeedback.length > 0, resuming: !!resume, execution: productionTask.execution,
           }),
           model,
           thinkingEffort: profile.thinkingEffort,
@@ -784,8 +808,8 @@ export class OperatorCoordinator {
           env: { ...credentials, ...harnessEndpointEnv(definition, providerBase) },
           cwd: !profile.image && operatorMailbox ? machineWorkspace ?? operatorMailbox.root : this.cwd,
           containerImage: profile.image,
-          network: startup!.network,
-          allowOperatorBridge: startup!.network === "bridge",
+          network,
+          allowOperatorBridge: network === "bridge",
           egressBaseUrl: providerBase,
           delegatedModelPort: delegation?.containerPort,
           operatorWritableWorkspace: profile.harnessAccess === "full_container" || Boolean(profile.image && materialStage),
@@ -800,6 +824,7 @@ export class OperatorCoordinator {
           materialFiles: profile.image && materialStage ? { inputs: materialInputs?.mounts ?? [] } : undefined,
         });
         startup = undefined;
+        cursor.observe(session.officialSessionId);
         if (foremanActionRequested || program?.yielding || this.closed || this.cancelledRuns.has(runId)) return;
         if (useAcp) {
           this.options.events.publish("operator.harness.opened", { runId, unitRunId, attempt: unitRun.attempt ?? 1,
@@ -814,7 +839,9 @@ export class OperatorCoordinator {
         const privateTool = privateA2ATool();
         for await (const emitted of turn.events(session)) {
           if (this.closed || secretRestartPending()) return;
+          cursor.observe(emitted.sessionId);
           const event = redactCredentialValues(emitted, secretValues) as HarnessEvent;
+          traceEvent?.(event);
           if (skills && selectedSkills.length && platformContractRoot) {
             await skills.observe(skillScope, selectedSkills, event, profile.image ? platformContractTarget : platformContractRoot);
           }
@@ -860,6 +887,7 @@ export class OperatorCoordinator {
           }
           if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
         }
+        if (session.reportedCost) traceCost?.(session.reportedCost);
         const tail = redactors.reduce((value, redactor) => redactor.write(value) + redactor.finish(), "");
         if (tail) this.options.events.publish("operator.session.text.delta",
           { runId, unitRunId, unitId: unit.id, attempt: claimed!.attempt, sessionId: recordedSessionId ?? session.id, harness: definition.id, text: tail });
@@ -874,9 +902,18 @@ export class OperatorCoordinator {
           failureReason = "official-harness-did-not-finish";
         }
         terminal = true;
-      };
+        if (perception && !failed) {
+          await turn.wait(session.close());
+          return { sessionId: cursor.confirmed() };
+        }
+      });
       if (!program?.ready && !program?.finished) {
-        try { await driveAgent(); }
+        try {
+          await drivePerceptionTurns(perception, unit, claimed, taskContext, {
+            signal: turn.signal, active: () => !this.closed && !this.cancelledRuns.has(runId) && !secretRestartPending()
+              && this.options.store.ownsRunningUnitRun(unitRun.id, owner.token),
+          }, driveAgent);
+        }
         catch (cause) {
           if (!program?.yielding) {
             if (!program?.unresolved || this.closed || this.cancelledRuns.has(runId)) throw cause;
@@ -900,7 +937,8 @@ export class OperatorCoordinator {
         const status = await runManagedProgram(program, control.signal, {
           container: Boolean(profile.image), provider: this.options.scriptProvider, mailbox: await operatorMailbox.handoff(),
           contract: platformContractRoot, sources: sourceMounts?.mounts, materials: materialInputs?.mounts,
-          projectId: unit.projectId, task: { ...assignment, projectSources: sources, permissionFeedback, questionAnswers },
+          projectId: unit.projectId, task: { ...assignment, ...(assignment.mcu && { mcu: perceptionTools() }),
+            projectSources: sources, permissionFeedback, questionAnswers },
         });
         if (status !== "completed") {
           if (program.escalation) {
@@ -982,6 +1020,9 @@ export class OperatorCoordinator {
       }
     } finally {
       const managed = this.programs.delete(unitRunId);
+      if (claimed && operatorMailbox) this.options.authoredMachines?.perceptionRuntime?.release({
+        runId, unitRunId, attempt: claimed.attempt,
+      });
       if (managed && this.closed && this.options.store.ownsRunningUnitRun(unitRunId, owner.token)) this.options.store.requeueUnitRun(unitRunId);
       finishing = true;
       await skills?.finish(skillScope).catch(() => undefined);

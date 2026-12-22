@@ -42,6 +42,13 @@ const ended=()=>new FactoryError("BROWSER_WATCH_ENDED","图形监听已结束或
 export class AttemptBrowserVision {
   private readonly directory:string;
   private closed=false;
+  private releasePerception?: (handoff: boolean) => void;
+  get active() { return !this.closed; }
+  // A script handoff rotates the mailbox even when the UnitRun stays the same.
+  bindPerception(release: (handoff: boolean) => void) {
+    if (this.closed) throw ended();
+    this.releasePerception ??= release;
+  }
   private readonly watches=new Map<string,Watch>();
   private readonly attach: PerceptionAttachment = (image,width,height)=>({
     path:this.publish(randomUuid()+".png",image),mediaType:"image/png",width,height,
@@ -160,8 +167,10 @@ export class AttemptBrowserVision {
     for (const wake of [...watch.waiters]) wake();
     this.publish(id+".json",JSON.stringify({seq:++watch.seq,state:"ended"}));
   }
-  close() {
+  close(handoff = false) {
+    if (this.closed) return;
     this.closed=true;
+    this.releasePerception?.(handoff);
     this.perception.close();
     this.desktop.close();
     for (const id of this.watches.keys()) this.unmount(id);

@@ -20,9 +20,10 @@ type Kind = "browser" | "interactive" | "execution" | "database" | "native";
 export type RecoveryCall = { call_id: string; kind: Kind; browser_state?: string | null; receipt?: string | null };
 type Source = { unitRunId: string; runId: string; unitId: string };
 
-export async function trackUnitCall(db: StateDatabase | AsyncStateDatabase, caller: Source, call: string, kind: Kind) {
+export async function trackUnitCall(db: StateDatabase | AsyncStateDatabase, caller: Source, call: string, kind: Kind, expectedAttempt?: number) {
   const row = await db.query<{attempt: number}>("SELECT attempt FROM unit_runs WHERE id=? AND run_id=? AND unit_id=? AND status='running'")
     .get(caller.unitRunId, caller.runId, caller.unitId);
+  if (expectedAttempt !== undefined && Number(row?.attempt) !== expectedAttempt) throw new Error("unit-run-claim-lost");
   if (!row) return;
   const columns = ["unit_run_id", "attempt", "call_id", "kind"];
   await db.query(insertIgnore(db.dialect ?? "sqlite", "unit_recovery_calls", columns, columns.slice(0, 3)))

@@ -10,6 +10,8 @@ import type { SqliteStore } from "./db";
 import { FactoryError } from "./legacy/errors";
 import type { BusinessUnit, UnitRun } from "./models";
 import type { AttemptBrowserVision } from "./browser-vision";
+import { invokePerception, perceptionScope, perceptionTools, type OperatorWake } from "./operator-perception";
+import type { PerceptionHarnessCapabilities } from "./perception-harness";
 import { isMachineDevelopmentRead, machineDevelopmentOperations, machineOwnershipDigest, privateMachineTrial, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import type { ResearchBrowserRuntime } from "./research-browser";
 import type { A2AClient } from "./a2a-client";
@@ -60,6 +62,9 @@ async function authorizedProgramFiles(store: OperatorStore, attempt: UnitRun, va
   return files;
 }
 export type OperatorTaskContext = {
+  perception?: PerceptionHarnessCapabilities;
+  waiting?: boolean;
+  perceptionWake?: OperatorWake | { pending: boolean; blocked: boolean; gap: boolean };
   files?: readonly { artifactId: string; position: number; localPath?: string; containerPath: string }[];
   script?: boolean;
 };
@@ -165,6 +170,9 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
   const summary = state && !state.ready ? state.message : problem && operatorFeedback("machine-help", { problem, primaryMachineId: primaryMachineId ?? "" });
   return {
     runId: attempt.runId, unitRunId: attempt.id, attempt: attempt.attempt, operatorId: unit.id,
+    ...(runtime?.perceptionRuntime && (context.script || context.perception) && perceptionScope(unit, attempt)
+      && { mcu: perceptionTools(context.script ? undefined : context.perception, runtime.perceptionRuntime.supportsWake) }),
+    ...(context.perceptionWake && { perceptionWake: context.perceptionWake }),
     runOrigin: operatorRunOrigin(row, attempt),
     contract: sanitizePortableValue(contract, []), bindings: sanitizePortableValue(bindings, []),
     inputs: sanitizePortableValue(attempt.inputs, []),
@@ -242,10 +250,20 @@ export function operatorMachines(
   if (!runtime && !development && !researchBrowser && !task && !a2a) return;
   const caller = { unitId: unit.id, unitRunId: attempt.id, runId: attempt.runId, businessSystemId: unit.businessSystemId, projectId: unit.projectId };
   const eventScope = { ...caller, attempt: attempt.attempt };
+  const scope = perceptionScope(unit, attempt);
   return async (op: string, args: Record<string, unknown>, envelopeId: string, vision?:AttemptBrowserVision) => {
+    if (task?.waiting) throw new FactoryError("MCU_AGENT_WAITING", "工位正在等待感知事件或原会话确认");
     if (!await active()) {
+      if (op.startsWith("mcu.") && scope && vision?.active) runtime?.perceptionRuntime?.release(scope);
       if (op === "desktop.observe" || op === "desktop.annotate") vision?.desktop.close();
       throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+    }
+    if (op.startsWith("mcu.")) {
+      if (op === "mcu.watch" && args.waitForWake === true &&
+          (task?.script || !task?.perception?.resume || !runtime?.perceptionRuntime?.supportsWake)) {
+        throw new FactoryError("MCU_WAKE_UNAVAILABLE", "当前调用方不支持恢复原会话");
+      }
+      return invokePerception(runtime?.perceptionRuntime, scope, store.db, vision, active, log, op, args, envelopeId);
     }
     if (op === "a2a.list" || op === "a2a.send" || op === "a2a.get" || op === "a2a.review") {
       if (!a2a || unit.kind !== "operator") throw new FactoryError("A2A_UNAVAILABLE", "当前工位未启用 A2A");

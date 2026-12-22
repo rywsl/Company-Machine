@@ -16,6 +16,7 @@ const actionEvents = [
   "operator.machine.exec.started", "operator.machine.exec.finished", "operator.machine.review.finished",
   "operator.machine.call.started", "operator.machine.call.finished", "operator.browser.captcha",
   "operator.browser.action.started", "operator.browser.action.finished", "operator.browser.observation.finished",
+  "operator.mcu.action.started", "operator.mcu.action.finished",
   "machine.run.claimed", "machine.run.completed", "machine.run.failed",
 ];
 const object = (value: unknown): Record<string, unknown> =>
@@ -114,7 +115,8 @@ function entry(row: WorkRow, captures: Captures) {
     ?? (row.type.startsWith("machine.run.") && (typeof data.attempt === "number" || typeof data.legacyRunId === "string") ? String(data.attempt ?? data.legacyRunId) : undefined);
   const status = text(data.status, tool.status, meta.status);
   const exit = data.exitCode ?? tool.exit_code ?? tool.exitCode ?? terminalExit.exit_code;
-  const failure = row.type.endsWith(".failed") || status === "failed" || status === "error" || status === "timeout" || typeof exit === "number" && exit !== 0;
+  const failure = row.type.endsWith(".failed") || status === "failed" || status === "error" || status === "timeout"
+    || (row.type === "operator.mcu.action.finished" && status === "unconfirmed") || typeof exit === "number" && exit !== 0;
   const attempt = typeof data.attempt === "number" && Number.isSafeInteger(data.attempt) && data.attempt > 0 ? data.attempt : undefined;
   const sessionId = machine ? undefined : text(data.sessionId);
   const scope = JSON.stringify([data.unitRunId, attempt, sessionId]);

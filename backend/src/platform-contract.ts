@@ -122,7 +122,7 @@ async function reusableLogin(machines: (op:string,args:Record<string,unknown>,id
 export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) => void | Promise<void>,
   machines?: (op: string, args: Record<string, unknown>, id: string, vision?:AttemptBrowserVision) => Promise<unknown>,
   tools?: OperatorTools, skills?: OperatorSkillMailbox, afterSignal?: () => void,
-  locale: PlatformLocale = getActivePlatformSettings().promptLocale): OperatorMailbox {
+  locale: PlatformLocale = getActivePlatformSettings().promptLocale, available?: () => boolean): OperatorMailbox {
   const root = mkdtempSync(join(tmpdir(), "mao-operator-"));
   mkdirSync(join(root, "requests"), { recursive: true, mode: 0o1777 });
   chmodSync(join(root, "requests"), 0o1777);
@@ -132,6 +132,8 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
   let scriptMailbox: OperatorMailbox | undefined;
   const server = new CtlServer(root, {
     handle: async ({ id, op, args }) => {
+      if (active && available && !available()) return { id, ok: false, result: null,
+        error: { code: "MCU_AGENT_WAITING", message: "工位正在等待感知事件或原会话确认" } };
       if (active && skills && operatorSkillOperations.has(op)) {
         try {
           return { id, ok: true, result: await skills(op, args), error: null };
@@ -155,6 +157,9 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
         "operator.script.start", "operator.script.status", "operator.script.logs", "operator.script.result", "operator.script.resume", "operator.script.pause",
         "operator.script.stop", "operator.script.progress", "operator.script.checkpoint", "operator.script.put", "operator.script.get",
         "desktop.observe", "desktop.annotate",
+        "mcu.perception.start", "mcu.perception.update", "mcu.perception.status", "mcu.perception.stop",
+        "mcu.perception.pause", "mcu.perception.resume", "mcu.observe", "mcu.watch", "mcu.events.read", "mcu.events.ack",
+        "mcu.execute", "mcu.executeAsync", "mcu.execution.status", "mcu.execution.interrupt", "mcu.recover", "mcu.experience",
         "machine.browser.watch", "machine.browser.captcha", "browser.operator", "browser.session.list", "browser.session.observe", "browser.session.step","browser.session.watch", "browser.session.captcha",
         "browser.research.open", "browser.research.observe", "browser.research.step", "browser.research.screenshot", "browser.research.close",
         "browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op)
@@ -191,7 +196,9 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
       return { id, ok: true, result: op === operatorLoginOperation
         ? { accepted:true, status:"waiting_human" } : { accepted: true, signal_id: id }, error: null };
     },
-  }, { responseMode: 0o644, waitOperations:["browser.watch.next","browser.watch.nextNotice"],
+  }, { responseMode: 0o644, waitOperations:["browser.watch.next","browser.watch.nextNotice",
+    // Keep interrupt/stop reachable while a read, plan or watch awaits the host.
+    "mcu.watch", "mcu.observe", "mcu.execute", "mcu.executeAsync", "mcu.recover"],
     afterResponse: (command, response) => {
       if (response.ok && (command.op === "operator.signal" || [operatorLoginOperation, "operator.script.start", "operator.script.resume"].includes(command.op) &&
           (response.result as {accepted?:boolean})?.accepted)) afterSignal?.();
@@ -204,9 +211,9 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
     // Requests left in the Harness queue must never acquire the running program's delivery rights.
     async handoff() {
       active = false;
-      vision.close();
+      vision.close(true);
       await server.stop();
-      scriptMailbox ??= openOperatorMailbox(onSignal, machines, tools, skills, afterSignal, locale);
+      scriptMailbox ??= openOperatorMailbox(onSignal, machines, tools, skills, afterSignal, locale, available);
       return scriptMailbox.root;
     },
     stop: async () => { active = false; tools?.close(); vision.close(); await scriptMailbox?.stop(); await server.stop(); },

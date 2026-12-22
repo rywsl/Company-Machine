@@ -27,8 +27,39 @@ export async function request(op, args = {}, {signal} = {}) {
     if (!response.ok) throw Object.assign(new Error(response.error.message), { code: response.error.code, resumeAt: response.error.resumeAt });
     return response.result;
   }
-  throw Object.assign(new Error("Machine response timed out. Retry a call using its original requestId."), { code: "MAILBOX_TIMEOUT" });
+  const message = op.startsWith("mcu.")
+    ? "MCU response timed out. Check status and reconcile pending actions before continuing. Do not resend."
+    : "Machine response timed out. Retry a call using its original requestId.";
+  throw Object.assign(new Error(message), { code: "MAILBOX_TIMEOUT" });
 }
+
+// The mailbox supplies the attempt and current authorization. Aborting a local
+// wait cannot withdraw an already dispatched action: use execution.interrupt.
+const mcuCall = op => (args, options) => request(op, args, options);
+export const mcu = Object.freeze({
+  perception: Object.freeze({
+    start: mcuCall("mcu.perception.start"),
+    update: mcuCall("mcu.perception.update"),
+    status: mcuCall("mcu.perception.status"),
+    pause: mcuCall("mcu.perception.pause"),
+    resume: mcuCall("mcu.perception.resume"),
+    stop: mcuCall("mcu.perception.stop"),
+  }),
+  observe: mcuCall("mcu.observe"),
+  watch: mcuCall("mcu.watch"),
+  events: Object.freeze({
+    read: mcuCall("mcu.events.read"),
+    ack: mcuCall("mcu.events.ack"),
+  }),
+  execute: mcuCall("mcu.execute"),
+  executeAsync: mcuCall("mcu.executeAsync"),
+  execution: Object.freeze({
+    status: mcuCall("mcu.execution.status"),
+    interrupt: mcuCall("mcu.execution.interrupt"),
+  }),
+  recover: mcuCall("mcu.recover"),
+  experience: mcuCall("mcu.experience"),
+});
 
 // One logical delivery. Multi-stage programs retain control of their own batching and checkpoints.
 async function deliver({ tool, input, requestId, programFiles }) {
