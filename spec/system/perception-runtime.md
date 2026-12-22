@@ -22,6 +22,9 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 - 实现：`backend/src/execution-capabilities.ts#executionCapabilities`
 - 实现：`backend/src/perception-lease.ts#PerceptionLeaseManager`
 - 实现：`backend/src/perception-runtime.ts#PerceptionRuntime`
+- 实现：`backend/src/desktop-experience.ts#desktopStore`
+- 实现：`backend/src/ui-experience.ts#DesktopExperienceStore`
+- 实现：`backend/src/ui-experience.ts#DesktopCorrection`
 - 实现：`backend/src/perception-clock.ts#perceptionWallMs`
 - 实现：`backend/src/perception-clock.ts#perceptionMonotonicMs`
 - 实现：`backend/src/perception-scheduler.ts#PerceptionScheduler`
@@ -264,6 +267,14 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 
 运行时在交给宿主前预扣回执额度，并使已交付的旧决策依据和图片编号失效。成功返回 `{status: "ok", structureRevision}`。保存本次修订号供后续替换或撤销。即使原生结果不明，下一次也应使用 `fresh` 重新观察。写入与读回沿用当前决策预算。标注是否出现在新观察中、能否继续匹配、能否派发输入和业务是否完成分别核验。
 
+#### 项目内复用
+
+可信 MCU 桌面驱动可以显式接入 `visualExperience`，将 `store` 绑定到 MAO 的 [desktopStore](browser-machines.md#57-桌面宿主的经验分区)。只有租约同时具备 `observe`、`pixels`、`experience`、`annotate` 和 `persist`，且驱动确认当前登录主体、隔离域、来源代次、运行与写入授权，才可在原生纠正成功后自动登记候选。未配置或无持久化权限时，纠正仍受原有租约限制。
+
+候选只接受原生回读与当帧可信图标和外围证据共同支持的名称、角色、用途或误检说明。来源中记录会话、应用、页面、窗口、面板与区域摘要、帧、前后结构修订、核验结果及替换关系。宿主独立复核时收到标注与这些来源字段。只有 `approveExperience` 明确批准、实时授权和同帧证据仍有效时才转正。替换使对应旧项失效，撤销清除该项内容。存储失败不能据此重发原生纠正。纠正回执不表示经验获批。
+
+后续会话须重新授权。仅同一业务、项目、工位、桌面、登录主体和隔离域内，当前上下文及图标唯一匹配时，才通过 `page.objects[].annotations` 提示已核验经验。主体或窗口改变、候选歧义、冲突或撤销时不传播。经验不改变原生结构，不授予输入权限，不保存原图，不进入训练。
+
 ### 5.7 桌面画布重置与标注迁移
 
 `checkCanvas` 仅处理桌面来源。同一租约内，已知的 `page.width`、`page.height` 或 `page.epoch` 发生变化，或宿主报告 `baseline: "reset"`、`continuityGap: true` 时，立即作废旧计划依据、区域引用、图片缓存与旧修订的直接修改权。后台发现变化也会触发失效。即使新页面超出预算，或旧观察随后才返回，也不能恢复旧依据。
@@ -295,6 +306,9 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 `EVENT_GAP` 表示消费范围出现缺口。保留缺口记录，重建当前依据并核对相关动作的结果。事件持久化失败时，不得依赖缺失事件继续推进。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/desktop-experience.test.ts#sync desktop experience persists approved evidence and isolates surfaces through revocation and purge`
+- 验收：`backend/tests/desktop-experience.test.ts#async desktop experience persists approved evidence and isolates surfaces through revocation and purge`
 
 - 验收：`backend/tests/desktop-execution.test.ts#desktop execution binds the validated snapshot and reports the terminal background result only once`
 - 验收：`backend/tests/desktop-execution.test.ts#desktop execution caps a trusted declaration and never admits guest capability overrides`

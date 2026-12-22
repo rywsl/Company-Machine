@@ -279,6 +279,8 @@ async function nameRegion(mcu, target, view, ref, name) {
 
 漏检用 `add` 和原图的 `box`，误检用 `hallucination` 和当前 `target`。撤销时在新观察的帧号与结构修订下提交 `change: {op: "revoke", revision: savedRevision}`，其中 `savedRevision` 在原画布内取本租约先前签发的纠正修订号。更正不会授予输入权。旧版 `desktop.annotate` 继续用于控件经验。详见[区域纠正字段与限制](../../spec/system/perception-runtime.md#56-桌面区域纠正)。
 
+宿主启用 `visualExperience`，且租约另有像素、经验和持久化权限时，系统会把有可信图标和周边证据的纠正登记为本项目的候选。宿主通过 `approveExperience` 独立复核后，同一账号、工位和桌面上的后续会话可用 `includePage: true` 查看唯一匹配的 `page.objects[].annotations`。替换会使旧记录失效，新记录需要重新复核。撤销会清除对应经验。纠正成功只确认当前结构已修改。项目经验不包含原图，不用于训练，不授予输入权限。
+
 #### 桌面画布变化后如何继续
 
 桌面宽高或画布代次 `epoch` 改变，或出现 `reset`、连续性缺口时，即使租约未变，也要丢弃旧计划、区域引用和图片编号。重置页带 `blocked: true` 和 `continuityGap: true`，只供阅读，不含图片和动作证明。此时 `latest` 不能解除阻断，`afterAction` 返回 `unknown_action`。再调用 `await mcu.observe({...target, consistency: "fresh", includePage: true})`。确认状态为 `ok`，没有阻断、缺口和待处理变化后，再核对目标、申请图片或准备新计划。

@@ -12,7 +12,7 @@ import { DesktopExperienceStore, UiExperienceStore } from "../src/ui-experience"
 const note = {
   id: "panel",
   revision: 0,
-  kind: "tool",
+  kind: "tool" as const,
   semanticKey: "show_panel",
   label: "属性",
   context: "编辑工具栏",
@@ -245,7 +245,8 @@ async function exercise(mode: "sync" | "async") {
       expect((await desktop.matchWindow(cache)).candidates).toMatchObject([{ revision: 2, meaning: "new" }]);
       const corrections = new DesktopExperienceStore(store.db, { ...scope, surfaceId: "v62.panel" }, check, now);
       const record = { source: "mcu.correct", session: "a".repeat(64), application: "b".repeat(64),
-        page: "c".repeat(64), window: "d".repeat(64), operation: "update", frame: 1, before: 0,
+        page: "c".repeat(64), window: "d".repeat(64), panel: "a".repeat(64), region: "b".repeat(64),
+        operation: "update", frame: 1, before: 0,
         after: 1, verification: "native_and_pixels" } as const;
       const id = "mcu.correct." + "e".repeat(64);
       const proposal = { ...note, id };
@@ -262,8 +263,10 @@ async function exercise(mode: "sync" | "async") {
       let live = true;
       await expect(corrections.reviewCorrection(id, 1, async () => { live = false; return true; }, () => live)).rejects.toThrow();
       expect(await corrections.candidates()).toEqual([]);
-      expect(await corrections.reviewCorrection(id, 1, async (actual, submitted) => {
+      expect(await corrections.reviewCorrection(id, 1, async (actual, submitted, source) => {
         expect(actual.surfaceId).toBe("v62.panel");
+        expect(source).toMatchObject(record);
+        expect(Object.isFrozen(source)).toBe(true);
         expect(submitted).toEqual({ ...proposal, revision: 1 });
         return true;
       }, valid)).toEqual({ id, revision: 2, status: "verified" });

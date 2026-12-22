@@ -62,6 +62,10 @@ export type DesktopCorrection = Readonly<{
   application: string;
   page: string;
   window: string;
+  panel: string;
+  region: string;
+  role?: string;
+  layer?: string;
   operation: "add" | "update" | "hallucination";
   frame: number;
   before: number;
@@ -108,14 +112,18 @@ const correctionId = /^mcu\.correct\.[0-9a-f]{64}$/;
 
 function correctionRecord(value: DesktopCorrection): DesktopCorrection {
   if (!own(value)) throw reject();
-  const { source, session, application, page, window, operation, frame, before, after, replaces, verification } = value;
+  const { source, session, application, page, window, panel, region, role, layer, operation,
+    frame, before, after, replaces, verification } = value;
   if (source !== "mcu.correct" || verification !== "native_and_pixels" ||
-      ![session, application, page, window].every(key => typeof key === "string" && /^[0-9a-f]{64}$/.test(key)) ||
+      ![session, application, page, window, panel, region].every(key => typeof key === "string" && /^[0-9a-f]{64}$/.test(key)) ||
+      (role !== undefined && (!text(role) || role.length > 64)) ||
+      (layer !== undefined && (typeof layer !== "string" || !["unknown", "ui", "overlay"].includes(layer))) ||
       typeof operation !== "string" || !["add", "update", "hallucination"].includes(operation) ||
       ![frame, before, after].every(Number.isSafeInteger) || frame < 1 || before < 0 || after <= before ||
       after > 0x7fffffff || (replaces !== undefined && (typeof replaces !== "string" || !correctionId.test(replaces))))
     throw reject();
-  return Object.freeze({ source, session, application, page, window, operation, frame, before, after, replaces, verification });
+  return Object.freeze({ source, session, application, page, window, panel, region, role, layer,
+    operation, frame, before, after, replaces, verification });
 }
 
 export function parseUiAnnotation(
@@ -373,7 +381,9 @@ export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperie
   }
 
   async reviewCorrection(
-    id: string, revision: number, approve: Approve<DesktopExperienceScope>, stillCurrent: () => boolean,
+    id: string, revision: number,
+    approve: (scope: Readonly<DesktopExperienceScope>, item: Readonly<RecordInput>, source: DesktopCorrection) => Promise<boolean>,
+    stillCurrent: () => boolean,
   ) {
     if (!correctionId.test(id) || revision !== 1 || typeof approve !== "function" || typeof stillCurrent !== "function")
       throw reject();
@@ -389,7 +399,7 @@ export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperie
     const note = parseUiAnnotation({ id, revision, kind, semanticKey, label, context, meaning, verify }, "desktop");
     if (!negativeEvidence(data) || "revoke" in note ||
         (source.operation === "hallucination" ? kind !== "hallucination" : kind !== "tool")) throw reject();
-    const approved = await approve(this.scope, Object.freeze(note));
+    const approved = await approve(this.scope, Object.freeze(note), source);
     await this.check();
     if (stillCurrent() !== true) throw reject("UI_EXPERIENCE_CONFLICT");
     if (approved !== true) return { id, revision, status: "candidate" };
