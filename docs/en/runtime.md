@@ -124,6 +124,113 @@ bun run backend:dev
 
 Kiri can discover `/run/kiri/docker.sock` or `/var/lib/kiri-daemon/.kiri/run/docker.sock`. Override with `MAO_KIRI_SOCKET` and `MAO_DOCKER_EXECUTABLE`. If ports 80 or 443 are occupied, set `KIRI_HTTP_PORT=18080` and `KIRI_HTTPS_PORT=18443` in the Kiri service environment, restart Kiri and check again. Configure persistent services with the same environment. See [deployment](../../deploy/README.md).
 
+## Using V6.2 perception leases and conditional plans
+
+Check `productionTask.mcu.operations` or the `mcu.operations` returned by `operator.task.get` on the local Operator. Use the `surfaceId` the host approved for this attempt. If the directory is absent, check the host configuration. Existing `desktopSurface`, `browserPage` and V6.1 prepared pages retain their original contracts.
+
+### Read an authorized surface
+
+The following script uses the current Operator mailbox. For browser sources, pass `"browser"` and the registered browser surface ID. Use `on_demand` for occasional reads. The example requests `continuous` so the host can observe between calls, which requires a separate grant.
+
+```js
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+
+const client = join(process.env.MAO_PLATFORM_CONTRACT_ROOT, "machine.mjs")
+const { mcu } = await import(pathToFileURL(client).href)
+
+export async function inspectSurface(surfaceId, kind = "desktop") {
+  const surface = { surfaceId, kind }
+  const { leaseId } = await mcu.perception.start({
+    ...surface, mode: "continuous", purpose: "inspect-toolbar",
+    focus: ["toolbar", "active-dialog"], durationMs: 60_000
+  })
+  const target = { ...surface, leaseId }
+  let failure
+  try {
+    const view = await mcu.observe({
+      ...target, consistency: "fresh", includePage: true,
+      freshness: { maxPixelAgeMs: 150 }, timeoutMs: 1_000
+    })
+    if (view.status !== "ok") return { ready: false, status: view.status }
+    if (view.blocked || view.continuityGap || view.pendingChanges) {
+      return { ready: false, status: view.status, events: await mcu.events.read(target) }
+    }
+    return { ready: true, page: view.page, freshness: view.freshness }
+  } catch (error) {
+    failure = error
+    throw error
+  } finally {
+    try {
+      await mcu.perception.stop(target)
+    } catch (error) {
+      if (failure) throw new AggregateError([failure, error])
+      throw error
+    }
+  }
+}
+```
+
+This example closes the lease before returning a read-only result. The default response includes a `summary`. Set `includePage: true` to request the full structure. With pixel access, use `image: {relevant: true, level: 3, regions: [{ref, box}]}` for one region approved by the current source. The host may omit a duplicate image or one that exceeds the budget.
+
+Omit `includePage` for routine reads. When `view.summary.tail` is nonempty, use `JSON.parse(view.summary.tail)` to inspect the initial structure, changes and pending event IDs. `revisionChanged` can indicate a revision within the same frame. Rebuild your decision from current structure on `baseline: "reset"`. If `view.summary.omitted` is positive, narrow the focus. Omitted items may have changed.
+
+The time limits are requests. Inspect the freshness reported by the driver. Use `latest` for ordinary reading and `fresh` for bounded age. For `afterAction`, supply the original `actionId` and the evidence you require. For instance, `require: ["captured_after_dispatch"]` establishes only the ordering of capture and dispatch.
+
+For a longer task, keep the lease open while doing the following.
+
+1. Check expiry, activity and watch state with `mcu.perception.status(target)`. Change focus with `mcu.perception.update({...target, focus: ["export-progress"]})`. Use `pause` and `resume` to suspend and resume. Observe again after resuming or changing intent. Observations, watch details, events, experience and image crops share a decision budget across sources. Repeating a request does not replenish it. When paused or over budget, the watch retains its essential state with `watch.detailsOmitted`.
+2. Wait for an export with `mcu.watch({...target, watch: {timeoutMs: 45000, stallTimeoutMs: 10000, completion: {onTargetClosed: "verify-output"}}})`. Deduplicate the results of `mcu.events.read(target)` by event ID. Use `mcu.events.ack({...target, through})` only through the last consecutive event you processed. Reconcile any gaps first. Read events separately when `summary.pendingEventsOmitted` is true. Follow `more: true` from the delivered `lastSequence`. If the remaining allowance runs out, wait until the next decision. A `preview: true` notice cannot be acknowledged. When one event exceeds the entire decision allowance, verify the numbered `detailsOmitted: true` entry independently before acknowledging it. When the progress window closes, check the actual output.
+3. For separately approved input, check `capabilities` in `mcu.perception.status(target)` for `supportedActions`, `supportedEvidence`, `maxSteps`, `maxInputSteps` and `maxDurationMs`. Without action monitoring a plan can contain at most one input step. Use a current, unblocked observation with no continuity gap or pending changes. Copy its `scope` and `decision` into the plan's `scope` and `basis`. Submit the plan with `mcu.execute({...target, plan})`. When `supportsAsync` is true, call `mcu.executeAsync`, keep the returned `executionId` and use `mcu.execution.status({...target, executionId})` or `mcu.execution.interrupt`.
+4. Stop new input on takeover, timeout or an `unknown` result. Cancelling a local wait cannot undo dispatched input. Reauthorize and check the source and journal. When `supportsRecovery` is true, request reconciliation with `mcu.recover({...target, recovery: {segmentId}})` for the original segment. If the result is unclear, seek human review before any further action. Never resend an unconfirmed action.
+
+To reuse verified experience, obtain a valid observation while execution is idle and call `mcu.experience({...target, experience: {experienceId, version}})`. For `unavailable`, check the version and observe again. Review targets and conditions in any `planSuggestion`. Input still requires separate approval.
+
+### Resume a session on an event
+
+Automatic wake requires a local Harness that can resume its original session. Register at most one automatic wait per attempt and only when the task reports `mcu.waitForWake: true`. A terminal event acknowledged during registration clears the wait. Script Operators can use ordinary watches. For an export already in progress, obtain a separate `watch` lease for `target` lasting longer than 11 minutes. The 60-second read-only example closes its lease. Set a stall timeout appropriate for the expected progress interval.
+
+```js
+await mcu.watch({
+  ...target, waitForWake: true,
+  watch: {
+    timeoutMs: 660_000, stallTimeoutMs: 120_000,
+    notify: ["VERIFIED", "FAILED", "TIMEOUT", "STALLED", "OBSERVATION_LOST"],
+    completion: { onTargetClosed: "verify-output" }
+  }
+})
+```
+
+End the current inference after registration succeeds and keep the lease open. On `perceptionWake`, reconstruct `target` from `surfaceId`, `kind` and `leaseId`, then read and handle the events and verify the output. The notification’s `through` identifies the wake range. Acknowledge only the consecutive events actually processed. Stop input and reconcile any gap, revocation or session mismatch. Register again after processing and acknowledging the event if you need another wait. Close the lease when the task ends.
+
+### Configure the trusted host
+
+Pass `perceptionRuntime` to `createApp` or `createAsyncApp`. Construct [PerceptionRuntime](../../backend/src/perception-runtime.ts) with trusted `host.open`, `authorize` and a [PerceptionEventService](../../backend/src/perception-events.ts). Use `SyncPerceptionEventStore` or await `initialize()` on `AsyncPerceptionEventStore` with persistent state for pending events. A read-only deployment can deny all input. Before enabling actions, configure plan approval, separate recovery approval and a driver with a durable action journal. Use one control domain for all aliases of a single input device. The runtime does not connect to the local desktop automatically. Sessions without a `capabilities` declaration are read-only. Automatic wake requires `wake` and explicit persistence permission.
+
+This synchronous example uses imports relative to the repository root. Pass your existing application `options`, a persistent `StateDatabase` as `db`, and the trusted host’s driver, authorization function and approval service.
+
+```js
+import { createApp } from "./backend/src/server"
+import { PerceptionRuntime } from "./backend/src/perception-runtime"
+import { PerceptionWakeScheduler } from "./backend/src/perception-wake"
+import { PerceptionEventService, SyncPerceptionEventStore } from "./backend/src/perception-events"
+
+export function connectPerception(options, db, host, authorize, approval) {
+  const events = new PerceptionEventService(new SyncPerceptionEventStore(db))
+  const wake = new PerceptionWakeScheduler(db, events)
+  const perceptionRuntime = new PerceptionRuntime({ host, authorize, events, wake, approval })
+  return createApp({ ...options, perceptionRuntime })
+}
+```
+
+Enable `images` and `experience` with separate permissions as needed. Drivers declaring `metered: true` must request budget with `control.charge` before each capture or inference and stop if denied. When injecting an adapter with `tracing`, mark actual submission and delivery at the host. Keep offline estimates separate from provider receipts.
+
+See the [V6.2 contract](../../spec/system/perception-runtime.md) and the [acceptance matrix in Chinese](../zh-CN/perception-acceptance.md). Run the offline [simulated driver](../../backend/tests/perception-runtime.test.ts) and [Operator mailbox](../../backend/tests/operator-perception.test.ts) tests from the repository root.
+
+```sh
+bun test --no-env-file ./backend/tests/perception-runtime.test.ts ./backend/tests/operator-perception.test.ts
+```
+
 ## Harnesses and networking
 
 MAO checks the Bun and Harness executables and rebuilds older managed images that still depend on Node. Explicit pins and frozen executions retain their original digests. Custom images need `/usr/local/bin/bun` for the Objective Worker MCP bridge and a working Bun executable for DeepSeek checkpoint transfers.

@@ -6,6 +6,9 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 
 ## 2. 依赖
 
+- 实现：`backend/src/operator-machine-client.mjs#mcu`
+- 实现：`backend/src/operator-perception.ts#perceptionTools`
+
 - 实现：`backend/src/prompt-library.ts#PromptLibrary`
 - 实现：`backend/src/prompt-library.ts#PromptRecord`
 - 实现：`backend/src/prompt-library.ts#PromptManifest`
@@ -30,6 +33,8 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 - 实现：`tools/prompt.ts#main`
 
 ## 3. 接口
+
+`capability.browser` 说明受信宿主可开放的 [MCU 感知、执行和对账操作](perception-runtime.md)。运行时仍按当前任务的 `mcu.operations` 目录和来源授权确定可用范围。自动等待先看任务中的 `mcu.waitForWake`。提示文本不能授予设备访问、输入或像素读取权限。
 
 从 [角色清单](../../prompts/manifest.yaml) 查找角色、可用事实、契约顺序及任务模板。查询单条文案时，`promptText` 继续接受已有的提示键和参数。`PromptLibrary.select` 返回本轮匹配的提示 ID，`contract` 按顺序生成契约，`render` 按 ID、语言和参数生成一条指令。同步、异步协调器共用这些入口。
 
@@ -74,6 +79,8 @@ MAO 将系统指令、角色契约、任务布局、按需技能、工具帮助�
 重复 ID、未知模板、缺少选中语言的正文、未声明的片段、循环展开及缺少必需变量会导致加载或渲染失败。静态审计也会报告失效的代码绑定、过期索引和不一致的技能文件。未发现静态入口的条目单列为警告，需检查是否仍有兼容调用。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU contracts explain lease and execution boundaries in every locale`
 
 - 验收：`backend/tests/prompt-catalog.test.ts#technical templates require the requested language and preserve legacy output formats`
 - 验收：`backend/tests/prompt-catalog.test.ts#native role, context and parameter prompts preserve references, mailbox paths and opaque values`

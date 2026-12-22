@@ -83,7 +83,7 @@
 | `backend/tests/storage-bun-sql.test.ts` | Bun 原生 SQLite/PostgreSQL/MySQL 连接池、Promise-only 异步数据库边界、异步事务、占位符转换、MySQL 保留标识符转义、迁移、provider fail-closed，以及异步工厂不构造同步 CLI SQL provider 的静态门禁 |
 | `backend/tests/async-db.test.ts` | Promise-only AsyncBusinessStore 的业务系统、项目、业务单元、物料、Run、密钥申请、对话、Foreman 队列和事件事务。覆盖厂长开单的可信来源、终态事件绑定和两个连接恢复同一封结果 |
 | `backend/tests/secret-validator.test.ts` | 两个入口按领取与失败代次重试厂长消息，项目密钥首次提交的多入口竞争、撤销、回滚、Vault 回读、验证摘要、失败重开与成功后请求可用 |
-| `backend/tests/managed-browser.test.ts` | 托管 Chrome 默认关闭，复用已安装版本，持久化账号并校验目标地址。配置 `MAO_TEST_CHROME` 后用真实 Chrome 验证正式 Chrome 定位与版本固定、普通浏览无头桌面指纹（`navigator.webdriver`、User-Agent、屏幕/窗口关系）、headed 授权探针指纹、国内/国外下载镜像选择、登录、弹出标签页、高分屏截图、连续投影及断开后的页面操作、账号隔离与重启恢复；`MAO_TEST_ZHIHU=1` 时实时验收知乎问题页正常内容 |
+| `backend/tests/managed-browser.test.ts` | 托管 Chrome 默认关闭，复用已安装版本，持久化账号并校验目标地址。离线核对绑定输入在异步查找后复查文档和控制权。配置 `MAO_TEST_CHROME` 后用真实 Chrome 验证正式 Chrome 定位与版本固定、普通浏览无头桌面指纹（`navigator.webdriver`、User-Agent、屏幕/窗口关系）、headed 授权探针指纹、国内/国外下载镜像选择、登录、弹出标签页、高分屏截图、连续投影及断开后的页面操作、账号隔离与重启恢复；`MAO_TEST_ZHIHU=1` 时实时验收知乎问题页正常内容 |
 | `backend/tests/host-browser.test.ts` | 主机所有者与工位双向授权、专用登录与登记轮换、提交结果核对和阻止重放。配置 `MAO_TEST_CHROME` 后以本机合成页面验证精确地址、账号标志和原生表单。 |
 | `backend/tests/host-git.test.ts` | 已配对主机的单分支拉取、单仓库部署密钥、授权撤销、分块推送与断线后的远端引用核对。 |
 | `backend/tests/capability-resolution.test.ts` | 同步和异步 SANDBOX_GRANT_UNSUPPORTED capability resolution 的结构化动作、运行恢复和无镜像权限边界 |
@@ -100,6 +100,21 @@
 | `backend/tests/operator-machine-client.test.ts` | 已安装 SDK 的单次交付、回执和退避、分片校验、浏览器会话和批处理调用。通过真实文件邮箱核对原会话与暂停 Machine 的完整观察、历史复读、快照兼容及完成后拒绝，另核对桌面标注依据、纠正、撤销和九种语言的权限说明 |
 | `backend/tests/desktop-mailbox.test.ts` | Operator 真实文件邮箱和模拟桌面源，覆盖授权范围、精确附件、脚本交接、任务失效与邮箱销毁 |
 | `backend/tests/continuous-perception.test.ts` | 核对单飞调度、撤销唤醒、过期拒绝、增量基准和引用轮换 |
+| `backend/tests/execution-authority.test.ts` | 核对审批前计划冻结、尝试与用途绑定、同一输入域的别名互斥、接管、撤权和对账授权 |
+| `backend/tests/perception-lease.test.ts` | 校验尝试和代次绑定、租约过期与撤销、权限隔离、恢复重授权、预算原子扣减和续期保留用量、可信决策切换、迟到扣费与同编号重入 |
+| `backend/tests/desktop-execution.test.ts` | 在审批前检查宿主能力交集、逐步证据、输入与等待上限、签发记录淘汰和异步结束回执 |
+| `backend/tests/perception-runtime.test.ts` | 使用模拟来源和 SQLite，校验授权、在途撤销、已交付的决策依据、动作审批、异步中断与恢复、重开租约的用量和游标、计时、经验重绑、受信检查点、短时监听、跨来源工位预算、监听详情与事件分页、迟到扣费、并发等待、提前确认与重启恢复 |
+| `backend/tests/operator-perception.test.ts` | 经 Operator 文件邮箱和同步、异步 SQLite 核对感知操作目录、计划依据、防篡改与防重放、交接后租约失效和撤权、本地 Harness 生命周期、原会话唤醒、防止重复恢复与日志脱敏 |
+| `backend/tests/perception-scheduler.test.ts` | 校验调度与专家预算、每租约串行、资源限额、公平性和取消，以及兼容来源的采集合并、撤权和历史隔离 |
+| `backend/tests/perception-sharing-stress.test.ts` | 32 个模拟 Agent 对照私有与共享采集，核对逆序并发、撤权取消、失败重试、过载拒绝及资源回收 |
+| `backend/tests/perception-wake.test.ts` | 使用同步与异步事件库验证等待登记、落库触发、回合中暂存、重建调度器后恢复、取消和撤权 |
+| `backend/tests/perception-wake-acceptance.test.ts` | 用短时受控文件和隔离 Harness 验证等待登记、落库、单次恢复与确认。十分钟记录由独立脚本生成 |
+| `backend/tests/perception-harness.test.ts` | 核对 Harness 能力、回合间事件交付、低优先级可靠事件的消费确认、决策依据失效、缺口阻断和 DeepSeek 离线用量估算 |
+| `backend/tests/perception-context.test.ts` | 核对初始结构、可信增量、同帧修订、缺口重建、变化依据、稳定上下文、阶段性压缩、图片分级、去重扣费、拼图编号及像素权限复验 |
+| `backend/tests/perception-events.test.ts` | 使用同步和异步 SQLite 核对订阅隔离、关键事件、连续确认、队列缺口，并验证监听停滞、失联、超时、证据引用上限、目标关闭与产物复核 |
+| `backend/tests/perception-experience.test.ts` | 验证受信检查点、独立复核、跨运行核验、目标重绑和建议计划的独立审批 |
+| `backend/tests/perception-trace.test.ts` | 核对执行经验复核、跨会话重绑定与失效，验证分段计时、缺失费用、并发时钟和配对实验的失败记录 |
+| `backend/tests/perception-trace-adapter.test.ts` | 核对 Harness、工具请求和执行控制回执的关联，验证尝试隔离、异步受理与终态、取消及缺失时间点 |
 | `backend/tests/desktop-continuous.test.ts` | 核对桌面预热、精确同帧、缺帧、授权、冷启动、过期、收回和经验范围 |
 | `backend/tests/browser-continuous-perception.test.ts` | 核对浏览器持续融合、动作隔离、只读快照、撤权、冷启动、增量读取和无头页面观察 |
 | `backend/tests/desktop-perception.test.ts` | 模拟 RGB 源和原生会话，核对帧序、来源、回收、尺寸变化、降质拒绝、撤权、并发、像素及诊断隔离，验证连续新观察的像素比较独立于控件数量和历史复读 |

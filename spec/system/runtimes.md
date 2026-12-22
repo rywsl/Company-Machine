@@ -6,6 +6,11 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/harness.ts#officialHarness`
+- 实现：`backend/src/perception-harness.ts#perceptionHarnessCapabilities`
+- 实现：`backend/src/perception-harness.ts#recordPerceptionHarnessEvent`
+- 实现：`backend/src/operator-perception.ts#withPerceptionTurn`
+
 - 实现：`backend/src/a2a-mailbox.ts#externalForemanPermission`
 
 - 实现：`backend/src/harness.ts#HarnessSessionRequest`
@@ -50,6 +55,10 @@
 - 实现：`backend/src/legacy/operator.ts#parseTranscript`
 
 ## 3. 接口
+
+官方 Harness 描述的 `perceptionCapabilities` 声明传输类型、恢复能力、回合间事件唤醒、关闭会话取消和宿主授权图片交付。CLI 和 ACP 均不声明生成中途插入消息的能力。DeepSeek 的离线回放按调用方提供的每百万 Token 费率分别计算缓存命中、未命中和输出费用，仅记录估算。控制面不直接请求模型。接入方式见 [V6.2 事件与决策](perception-runtime.md#52-事件与决策)。
+
+本地回合从 `metadata.perceptionTrace` 读取请求标识、时钟域、工具关联与最终用量。ACP 明确报告取消且没有传输错误时，按尝试取消尚未完成的请求计时。正常关闭会话不产生取消记录。整会话费用与逐请求费用分开记录。
 
 - `HarnessSessionRequest` 可带 `promptLocale`、`promptLibrary` 和 `onAcpConfiguration`。ACP 与 CLI 共用 `harnessPrompt`，以本次选择的[提示词库](prompts.md)和语言拼接共享前缀、角色契约与任务正文。省略时使用随 MAO 构建的资源和平台提示词语言。
 
@@ -127,6 +136,11 @@ ACP 提示响应仅 `end_turn` 可进入验收。`cancelled`、`refusal`、缺�
 Codex 在本轮提示发出后通过当前会话的 `session_info_update` 上报 `_meta.codex.threadStatus.type=systemError` 时，即使随后返回 `end_turn` 也判定为执行器故障，禁止接写及交付验收。诊断仅保留 `codex-acp-system-error`。只有同时收到完整的 `OPENAI_API_KEY` 环境变量缺失诊断才细分为 `codex-acp-missing-openai-api-key`。普通正文、其他会话和历史回放不能触发该判断。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/perception-harness.test.ts#declares turn-boundary wakeups and forbids control-plane model calls`
+- 验收：`backend/tests/perception-harness.test.ts#records DeepSeek replay as estimated cost without claiming actual billing`
+- 验收：`backend/tests/perception-trace-adapter.test.ts#perception adapter joins Harness and runtime through a real execution control`
+- 验收：`backend/tests/perception-trace-adapter.test.ts#perception adapter isolates attempts and tracks cancellation without guessing timestamps`
 
 - 验收：`backend/tests/harness.test.ts#keeps external A2A Foreman launches out of autonomous CLI and ACP modes`
 

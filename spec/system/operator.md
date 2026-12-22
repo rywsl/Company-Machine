@@ -6,6 +6,14 @@
 
 ## 2. 依赖
 
+- 实现：`backend/src/operator-perception.ts#perceptionScope`
+- 实现：`backend/src/operator-perception.ts#withPerceptionTurn`
+- 实现：`backend/src/operator-perception.ts#drivePerceptionTurns`
+- 实现：`backend/src/operator-perception.ts#perceptionSession`
+- 实现：`backend/src/foreman-trace-detail.ts#privateA2ATool`
+- 实现：`backend/src/unit-recovery.ts#trackUnitCall`
+- 实现：`backend/src/operator-run-rebuild.ts#recordedUnitEffects`
+
 - 实现：`backend/src/a2a-client.ts#createA2AClient`
 
 - 实现：`backend/src/execution-model.ts#ownerMatches`
@@ -87,6 +95,12 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 ## 5. 行为
 
+宿主为本地 Operator 接通运行时后，任务附 `mcu.operations`，Harness 还会收到 `mcu.harness` 声明。只有本地运行器既能恢复原会话又接通了持久等待服务时，`mcu.waitForWake` 才为真。控制面在实际的 Harness 回合之前读取待处理事件，按需将 `perceptionWake` 中的 `pending`、`blocked`、`gap` 传给该次生产任务。该提示不携带画面，也不承诺第三方运行器可以在生成期间接收新输入。
+
+显式等待唤醒时，`drivePerceptionTurns` 在一次推理结束后保持本次领取、邮箱与受权租约。持久事件唤醒后，`perceptionWake` 可携带 `leaseId`、`surfaceId`、`kind`、`eventTypes` 和 `through`。恢复沿用原 Harness 会话，传输层确认同一官方会话标识后才能继续使用邮箱。唤醒通知本身不确认事件，也不授予输入权限。
+
+启用 [V6.2 感知与执行](perception-runtime.md)时，Operator 按本次运行、工位运行和尝试限定租约。`execute`、`executeAsync`、`recover` 在派发前用 `trackUnitCall` 核对尝试编号并登记 `native` 调用，避免重启后自动重放未核实的外部动作。动作提交及对账写入 `operator.mcu.action.started` 和 `operator.mcu.action.finished`，计入工作日志和重建前的外部效果检查。日志中的 `returned` 仅说明调用返回，可能仍在执行中。回执不是 `completed` 或调用以 `unconfirmed` 结束时标记 `uncertainStep: true`，需要先核查原动作。只读观察不生成这两类动作日志。识别到 MCU 工具命令后，公开日志过滤该调用的参数、后续增量与返回内容。
+
 管理员可以为单个工位授权[外部 Agent](a2a.md)。当前领取者通过邮箱主动发起对话、查询自己发起的任务并评价。外部平台没有工位的对话入口。工位尝试变化后不能继续使用旧的出站句柄。
 
 远程工位的主机登录登记按 `harness:operator:<工位 ID>` 及 `harness.operator` 动作隔离，厂长的 `harness.chat` 不能代替工位授权。主机、业务范围、角色、资源和登记版本需同时匹配。运行前锁定正式发布、工位尝试、领取权、主机代次和登记版本。每轮只接受一个明确操作，支持工位任务、Machine 列表与调用、独立授权的浏览器动作、上报问题与结束请求。工具由管理端经现有工位接口逐次核验，沿用产物登记、质检和完成校验。独立请求编号绑定当前尝试，重复调用复用 Machine 回执。工位登录缺失、被撤销或连接代次变化时停止，不向本机登录回退。同步入口在已打开的业务数据库中检查是否存在工位绑定，无委托时不为本机对话另开管理连接。
@@ -135,6 +149,15 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 数值不合格返回 `quality-number-failed`。缺少、拒绝或失效的独立回执分别对应 `independent-review-required`、`independent-review-rejected`、`independent-review-invalid`。创建运行时如质检配置失效，返回 `BUSINESS_RUN_CONTRACT_INVALID`，连线记录配置故障，不要求补充运行参数。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on SQLite`
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on async SQLite`
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU turn boundaries disclose only flags and unwind on failure`
+- 验收：`backend/tests/operator-perception.test.ts#Operator coordinators advertise MCU only on the local Harness and release the session after dispatch`
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU tool arguments and result deltas stay out of public logs`
+- 验收：`backend/tests/operator-perception.test.ts#Operator watch waits without model polling and resumes the same official session from a durable event`
+- 验收：`backend/tests/operator-perception.test.ts#Operator restart restores a durable watch with a fresh lease before resuming the bound session`
+- 验收：`backend/tests/operator-perception.test.ts#Operator wake rejects missing and mismatched session confirmations and repeated delivery`
 
 - 验收：`backend/tests/a2a-mailboxes.test.ts#binds outgoing A2A calls to the active Operator attempt without exposing an inbound operation`
 

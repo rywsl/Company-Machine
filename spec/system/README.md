@@ -8,6 +8,7 @@
 | --- | --- |
 | 使用与接入 | [Web 工厂](web-app.md) · [管理端授权](console.md) · [命令帮助](cli.md) · [命令执行](commands.md) · [服务与就绪](daemon.md) |
 | 业务生产 | [权责与运行状态](business-authority.md) · [平台契约](platform-contract.md) · [Operator](operator.md) · [Machine 开发](machine-development.md) · [浏览器 Machine](browser-machines.md) |
+| 计算机操作 | [桌面与浏览器观察](browser-machines.md) · [V6.2 感知租约与条件执行](perception-runtime.md) |
 | 厂长与人工协作 | [厂长职责](foreman.md) · [角色提示词](prompts.md) · [工作队列](agents.md) · [对话](talk.md) · [人工待办](inbox.md) · [工位信号](operator-signals.md) · [故障跟进](reconciler.md) |
 | 目标与持续执行 | [目标授权](autonomy.md) · [委派](delegation.md) · [工具边界](mcp.md) · [周期结算](continuity.md) · [持久工作恢复](supervisor.md) |
 | 对外集成 | [A2A 外部 Agent](a2a.md) · [入站请求](ingress.md) · [Webhook 与出网](egress.md) · [连接器](connectors.md) · [发布回执](wiring.md) · [服务工位网关](gateway.md) |

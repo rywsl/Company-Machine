@@ -17,6 +17,7 @@
 - 实现：`backend/src/browser-driver.ts#ensureBrowserDriver`
 - 实现：`backend/src/chrome-session.ts#ChromeSession`
 - 实现：`backend/src/managed-browser.ts#ManagedBrowser`
+- 实现：`backend/src/managed-browser.ts#perform`
 - 实现：`backend/src/managed-browser-page.ts#browserPageAction`
 - 实现：`backend/src/host-browser.ts#executeHostBrowser`
 - 实现：`backend/src/host-browser.ts#approvedBrowser`
@@ -46,6 +47,7 @@
 - 实现：`backend/src/operator-machine-client.mjs#browserPage`
 - 实现：`backend/src/browser-machine.ts#parseBrowserMachinePublication`
 - 实现：`backend/src/browser-vision.ts#AttemptBrowserVision`
+- 实现：`backend/src/browser-vision.ts#bindPerception`
 - 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
 - 实现：`backend/src/continuous-perception.ts#ContinuousPolicy`
 - 实现：`backend/src/continuous-perception.ts#PublicationTiming`
@@ -270,6 +272,10 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 
 ### V6.1 持续感知的生命周期
 
+本节描述 `browserPerception` 和 `desktopPerception` 的就绪页策略。需要由 Operator 显式管理观察周期或请求受控动作时，参见 [V6.2 感知租约与条件执行](perception-runtime.md)。旧观察接口继续提供只读引用，`viewId`、`frame`、`ref` 均不授予输入权限。
+
+宿主为 `ManagedBrowser.perform` 传入 `beforeInput` 时，必须同时校验目标文档，只接受带选择器的 `click`、`fill` 和 `press`。异步查找后复查文档与控制权。点击前须在悬停后复查遮挡与命中位置。退格、按键和写入文本前，复核目标唯一、可见、未被遮挡且仍持有焦点。已按下的鼠标仍需释放。普通浏览操作不自动开启这一模式。
+
 一次成功的授权观察启动当前工作区的独立定时采集。每个工作区只允许一个在途采集，前台访问等待正在执行的采集结束。后台推进观察和完整有效页投影，不发放帧引用、不读取经验、不延长空闲期。前台仍复查有效质量、授权、文档和发布范围。撤销或关闭先摘除旧会话并唤醒等待读者，原生计算归还后再释放资源。迟到结果不得覆盖新工作区。会话撤权与在途任务取消同时发生时，保留宿主给出的会话拒绝原因。
 
 桌面用来源序号辨别缺帧。仅连续、同尺寸、逐帧 RGB 摘要相同的采集可跳过重复编码。真正跳号切断关联，缺少支持的旧会话需要重建。浏览器通过授权的只读视口通道重新核对布局、标签实例、文档、来源和验证码。后台不持有短期动作租约，动作派发会使跨动作采集失效。屏幕变化不能证明业务成功，操作仍须当前租约和动作前核验。
@@ -293,6 +299,9 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 浏览器会话已撤销、Machine 授权已结束或检查点已变化时，原有会话和 Machine 错误继续生效。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on SQLite`
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on async SQLite`
 
 - 验收：`backend/tests/continuous-perception.test.ts#incremental reads only compare the last compatible published page and rotate current aliases`
 - 验收：`backend/tests/continuous-perception.test.ts#expired views, annotations and incomplete pages cannot produce a misleading delta`
@@ -421,6 +430,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 - 验收：`backend/tests/research-browser.test.ts#research keeps named accounts, other owners, subframes and non-script actions snapshot-only`
 - 验收：`backend/tests/research-browser.test.ts#anonymous research script values enforce byte limits, public pages and live ownership`
 - 验收：`backend/tests/bun-runtime.test.ts#Bun runtime shares browser driver installation, retries a broken package and reuses a verified version offline`
+- 验收：`backend/tests/managed-browser.test.ts#bound browser actions recheck authority and document after asynchronous lookup before dispatch`
 - 验收：`backend/tests/managed-browser.test.ts#host Chrome uses its reported version unless a major is explicitly pinned`
 - 验收：`backend/tests/managed-browser.test.ts#Chrome installs from a verified ZIP with Bun alone and rejects paths outside its package`
 - 验收：`backend/tests/managed-browser.test.ts#an existing Chrome installation can be reused offline without reporting download progress`

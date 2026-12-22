@@ -6,6 +6,10 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 
 ## 2. 依赖
 
+- 实现：`backend/src/perception-events-migration.ts#migratePerceptionEvents`
+- 实现：`backend/src/perception-events-migration.ts#migratePerceptionEventsAsync`
+- 实现：`backend/src/perception-wake.ts#PerceptionWakeScheduler`
+
 - 实现：`backend/src/providers.ts#resolveStorageProviderConfig`
 - 实现：`backend/src/storage-factory.ts#createAsyncStorageProviders`
 - 实现：`backend/src/storage-s3.ts#S3BlobProvider`
@@ -54,6 +58,8 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 
 ### 存储与迁移
 
+启用 [V6.2 事件存储](perception-runtime.md#42-持久事件)的宿主需初始化订阅和事件表。同步存储构造时执行幂等建表，异步存储先等待 `initialize()`。从相同作用域与来源代次恢复待处理消息。事件表中的证据引用不授予像素访问权。自动等待使用独立的 `perception_wake_waits` 表保存订阅绑定，恢复前复查尝试、原会话、权限、剩余期限和来源代次。
+
 两个业务仓储在控制面启动时绑定管理权威。SQLite 的独立写操作与即时事务在同一事务内检查代次，异步仓储写入在提供方事务中检查并锁定权威行。异步 SQLite 在开始业务回调前先预留写锁，遇到其他连接持锁时按管理命令相同的有限退避重试。进入业务回调以后，即使再次收到锁冲突也必须回滚并返回错误，禁止重放回调。组合操作复用同一事务，包含领取、续约、邮箱写入和结果回填。已冻结或失去代次的旧进程不得沿用既有会话令牌提交，查询既有数据与分页快照仍可用。迁移工具使用独立的维护连接。
 
 命令行向已有工厂导入或验收业务时，先核对管理写入状态，再准备物料和验收环境。仓储事务持续核对命令启动时取得的代次。
@@ -94,6 +100,10 @@ Bun 控制面按部署配置选择状态库、内容存储和密钥服务。默�
 未知模式或不合法的配置为 `PROVIDER_CONFIG_INVALID`，服务不可用为 `PROVIDER_UNAVAILABLE`。迁移并发为 `MIGRATE_IN_PROGRESS`，存在不支持的外键环或未移交目标为 `MIGRATE_UNSUPPORTED`，目标核验失败为 `MIGRATE_VERIFY_FAILED`。失败时不得切换指针。替换或已唤醒的复查不能再取消，返回 `OPERATOR_FAULT_WAIT_NOT_CANCELLABLE`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/perception-events.test.ts#subscriptions persist and bind to the scope and source generation`
+- 验收：`backend/tests/perception-events.test.ts#async storage applies the same durable event and acknowledgement contract`
+- 验收：`backend/tests/perception-wake-acceptance.test.ts#persists a controlled watch and resumes one isolated Harness turn without polling`
 
 - 验收：`backend/tests/storage-cutover.test.ts#a local stage rechecks the split warehouse and exact retained CAS before activation or migration`
 

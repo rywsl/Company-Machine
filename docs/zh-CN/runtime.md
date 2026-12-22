@@ -190,6 +190,113 @@ Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查�
 
 调研公开 HTTPS 页面时，Operator 可以省略 `accountId` 调用 `browser.research.open`，将返回的 `id` 用作 `sessionId`。通过 `browser.research.step` 执行顶层页面脚本时，从 `value` 读取当次结果，默认上限 512 KiB。请让脚本同时返回页面网址、稳定条目标识和可核对的链接。只有页面明确显示回复关系时才记录父项，避免按显示顺序猜测。页面跳转或重新加载时，先重新观察，核对上次操作是否生效。指定账号、指定页面框架或使用 CDP 时只返回快照。完成后调用 `browser.research.close`。
 
+## 使用 V6.2 感知租约与条件执行
+
+在本机 Operator 的 `productionTask.mcu.operations` 或 `operator.task.get` 返回的 `mcu.operations` 中检查可用操作。宿主还需提供当前尝试获准使用的 `surfaceId`。看不到目录时，先确认宿主是否开启 V6.2。原有 `desktopSurface`、`browserPage` 及 V6.1 就绪页继续按原方式使用。
+
+### 先观察，再决定是否执行
+
+下面的脚本在本次工位邮箱内观察一个已授权来源。调用方传入宿主给出的来源标识和类型。按需读取用 `on_demand`，需要在两次调用之间保持观察时可申请 `continuous`。后者需要持续观察授权。
+
+```js
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+
+const client = join(process.env.MAO_PLATFORM_CONTRACT_ROOT, "machine.mjs")
+const { mcu } = await import(pathToFileURL(client).href)
+
+export async function inspectSurface(surfaceId, kind = "desktop") {
+  const surface = { surfaceId, kind }
+  const { leaseId } = await mcu.perception.start({
+    ...surface, mode: "continuous", purpose: "inspect-toolbar",
+    focus: ["toolbar", "active-dialog"], durationMs: 60_000
+  })
+  const target = { ...surface, leaseId }
+  let failure
+  try {
+    const view = await mcu.observe({
+      ...target, consistency: "fresh", includePage: true,
+      freshness: { maxPixelAgeMs: 150 }, timeoutMs: 1_000
+    })
+    if (view.status !== "ok") return { ready: false, status: view.status }
+    if (view.blocked || view.continuityGap || view.pendingChanges) {
+      return { ready: false, status: view.status, events: await mcu.events.read(target) }
+    }
+    return { ready: true, page: view.page, freshness: view.freshness }
+  } catch (error) {
+    failure = error
+    throw error
+  } finally {
+    try {
+      await mcu.perception.stop(target)
+    } catch (error) {
+      if (failure) throw new AggregateError([failure, error])
+      throw error
+    }
+  }
+}
+```
+
+本例退出时关闭租约，返回的页面只供阅读。浏览器调用传入 `"browser"`，使用宿主登记的浏览器来源。默认读取包含 `summary`，需要完整结构时再像示例这样指定 `includePage: true`。只需一个已核准区域的图片时，有像素授权的调用方可加 `image: {relevant: true, level: 3, regions: [{ref, box}]}`，使用当前来源核准的引用和边界。重复画面或图片超出预算时可能省略图片。
+
+日常观察可省略 `includePage`。当 `view.summary.tail` 非空时，用 `JSON.parse(view.summary.tail)` 查看初始结构、变化和待处理事件编号。`revisionChanged` 表示同一帧的修订发生变化。`baseline: "reset"` 时依据当前结构重新判断。`omitted` 大于零时可缩小关注范围，不能将未展示项当作没有变化。
+
+示例中的时间为请求参数，实际新鲜度由驱动回执给出。`latest` 用于普通查看，`fresh` 要求满足指定的年龄限制。`afterAction` 带原 `actionId` 及所需证明，例如 `require: ["captured_after_dispatch"]`。这只能证明取图与派发的先后顺序。
+
+需要继续工作时，在关闭租约前完成以下操作。
+
+1. 用 `mcu.perception.status(target)` 查看期限、调度计数和监听状态。用 `mcu.perception.update({...target, focus: ["export-progress"]})` 调整关注点。暂停和恢复用 `pause`、`resume`，更换意图或恢复后重新观察。同一决策的观察、监听详情、事件、经验与局部图片共享预算，切换来源或重复请求不会增加额度。暂停或额度不足时 `watch.detailsOmitted` 提示仅保留必要状态。
+2. 等待导出时用 `mcu.watch({...target, watch: {timeoutMs: 45000, stallTimeoutMs: 10000, completion: {onTargetClosed: "verify-output"}}})`。按 `mcu.events.read(target)` 返回的事件 ID 去重。处理完连续的一段后调用 `mcu.events.ack({...target, through})`，其中 `through` 是已处理的最后一个序号。出现缺口时先核对遗漏区间。若 `summary.pendingEventsOmitted` 为真，另读事件。`more: true` 时按已交付的 `lastSequence` 继续读取。额度不足时保留事件，待下一决策再读。`preview: true` 只能提示阻断，不能用来确认。若单项详情超出整轮上限，返回的精简记录带有序号及 `detailsOmitted: true`，需先单独核验。目标窗口关闭后还要核实产物。
+3. 需要输入时先取得独立授权。查看 `mcu.perception.status(target)` 的 `capabilities`，先核对 `supportedActions`、`supportedEvidence`、`maxSteps`、`maxInputSteps` 和 `maxDurationMs`。未开启动作期监控时，单份计划最多含一个输入步骤。确认观察未阻断、没有缺口和待处理变化，用本租约观察中的 `scope` 和 `decision` 作为计划的 `scope` 和 `basis`。把通过宿主条件检查的计划交给 `mcu.execute({...target, plan})`。`supportsAsync` 为真时，长任务可使用 `mcu.executeAsync`，保存 `executionId`，用 `mcu.execution.status({...target, executionId})` 查看进度或用 `mcu.execution.interrupt` 请求中断。
+4. 发生接管、超时或返回 `unknown` 时停止新输入。取消脚本等待不会撤回已派发动作。重新取得授权、核对来源与未决日志后，在 `supportsRecovery` 为真时用 `mcu.recover({...target, recovery: {segmentId}})` 请求原执行段对账。结果不明时交由人工核验，禁止重新发送原动作。
+
+如有可复用的已核实经验，在执行空闲且已取得有效观察时调用 `mcu.experience({...target, experience: {experienceId, version}})`。`unavailable` 时重新核对版本和当前画面。返回 `planSuggestion` 时先检查目标和条件。建议本身不授予输入权限。
+
+### 等待事件后继续原会话
+
+只有可恢复原会话的本地 Harness 才能请求自动唤醒。检查任务中的 `mcu.waitForWake`，只有值为 `true` 时才登记自动等待。脚本工位可使用普通监听。下面以已启动的长时间导出为例。为 `target` 单独申请持续时间超过 11 分钟的 `watch` 租约，不能沿用上面的 60 秒只读示例。按任务的实际进度周期设定停滞时限。
+
+```js
+await mcu.watch({
+  ...target, waitForWake: true,
+  watch: {
+    timeoutMs: 660_000, stallTimeoutMs: 120_000,
+    notify: ["VERIFIED", "FAILED", "TIMEOUT", "STALLED", "OBSERVATION_LOST"],
+    completion: { onTargetClosed: "verify-output" }
+  }
+})
+```
+
+一次任务尝试只登记一个自动等待。登记成功后结束本轮推理，保持租约开放。同一轮内已确认终态时无需再次等待。收到 `perceptionWake` 后，按其中的 `surfaceId`、`kind` 和 `leaseId` 重新组成 `target`，读取并处理事件，核实相应产物。通知中的 `through` 只指明唤醒范围，仍要按实际已处理的连续页确认。若有缺口、撤权或会话不匹配，先停止输入并对账。若需继续等待，处理并确认本次事件后重新登记。任务结束后再关闭租约。
+
+### 宿主接入
+
+宿主在 `createApp` 或 `createAsyncApp` 的选项中传入 `perceptionRuntime`。用 [PerceptionRuntime](../../backend/src/perception-runtime.ts) 绑定可信的 `host.open`、`authorize` 和 [PerceptionEventService](../../backend/src/perception-events.ts)。同步存储使用 `SyncPerceptionEventStore`，异步存储先等待 `AsyncPerceptionEventStore.initialize()`。使用持久状态库保留待确认事件。只读宿主可以拒绝所有输入。开放执行前再配置计划审批、独立恢复审批和真实驱动的持久日志，同一输入设备的所有别名共用控制域。运行时不会自动连接本机桌面。驱动会话未声明 `capabilities` 时只读。自动唤醒要求宿主提供 `wake` 并授予持久化权限。
+
+下面的同步示例从仓库根目录导入模块。`options` 沿用现有应用选项，`db` 是宿主管理的持久 `StateDatabase`。驱动、授权函数、审批服务由可信宿主提供。
+
+```js
+import { createApp } from "./backend/src/server"
+import { PerceptionRuntime } from "./backend/src/perception-runtime"
+import { PerceptionWakeScheduler } from "./backend/src/perception-wake"
+import { PerceptionEventService, SyncPerceptionEventStore } from "./backend/src/perception-events"
+
+export function connectPerception(options, db, host, authorize, approval) {
+  const events = new PerceptionEventService(new SyncPerceptionEventStore(db))
+  const wake = new PerceptionWakeScheduler(db, events)
+  const perceptionRuntime = new PerceptionRuntime({ host, authorize, events, wake, approval })
+  return createApp({ ...options, perceptionRuntime })
+}
+```
+
+需要图片或经验时分别配置 `images`、`experience`，并授予相应权限。声明 `metered: true` 的驱动在每次采集或推理前先向 `control.charge` 申请额度，未获批准时停止操作。通过 `tracing` 注入计时适配器后，由宿主在实际提交和交付时记录起止时间。离线估算与实际费用分开统计。
+
+参见 [V6.2 组件规范](../../spec/system/perception-runtime.md)和[验收矩阵](perception-acceptance.md)。从仓库根目录运行[模拟驱动](../../backend/tests/perception-runtime.test.ts)与[工位邮箱](../../backend/tests/operator-perception.test.ts)离线用例。
+
+```sh
+bun test --no-env-file ./backend/tests/perception-runtime.test.ts ./backend/tests/operator-perception.test.ts
+```
+
 ## 重试 Machine 调用
 
 若执行后登记中断，请用原 `machineId`、`tool`、`requestId` 和输入重试。核对回执中的 `originalAttempt` 与 `replayed`。输入、版本或权限发生变化时，应先查原业务记录，确认需要重新生产后再使用新请求编号。共享工具的 `productScope=caller-project` 表示产物归当前工位项目，`output-only` 只提供普通返回值。
