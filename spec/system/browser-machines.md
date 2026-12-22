@@ -280,6 +280,8 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 
 桌面用来源序号辨别缺帧。仅连续、同尺寸、逐帧 RGB 摘要相同的采集可跳过重复编码。真正跳号切断关联，缺少支持的旧会话需要重建。浏览器通过授权的只读视口通道重新核对布局、标签实例、文档、来源和验证码。后台不持有短期动作租约，动作派发会使跨动作采集失效。屏幕变化不能证明业务成功，操作仍须当前租约和动作前核验。
 
+浏览器感知内部的前台与后台采集均请求全视口无损 PNG，优先使用 Chrome 的快速编码。普通截图附件和验证码取证沿用各自的采集参数。PNG 解码器单独处理 Up 行滤波，保留 CRC、格式和解压长度校验。后台仍逐次截图。仅当当前工作区已有精确页、布局匹配、采集前后授权有效且新 PNG 与已校验 PNG 的 SHA-256 相同时，可跳过解码和 RGB 比较。仅为不超过 1 MiB 的 PNG 记录摘要，未命中时完整解码并比较像素。摘要随就绪页失效，不保存原始 PNG，也不赋予动作证明。
+
 ## 6. 错误
 
 `DESKTOP_PERCEPTION_INVALID` 表示桌面请求或区域不合法，`DESKTOP_PERCEPTION_DENIED` 表示未安装服务或缺少授权。收到 `DESKTOP_PERCEPTION_EXPIRED` 时重新观察，不得以新帧顶替旧证据。`DESKTOP_PERCEPTION_BUSY` 表示同一桌面正在读取或池已满。`DESKTOP_PERCEPTION_UNAVAILABLE` 表示采集、格式或原生处理故障，调用方看不到内部诊断。工位已停止时沿用 `AUTHORED_MACHINE_CALL_ENDED`。
@@ -319,6 +321,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 - 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous keeps rejected or revoked first frames out of history`
 - 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous never publishes a degraded or revoked prewarm as a fresh hit`
 - 验收：`backend/tests/browser-continuous-perception.test.ts#browser continuous sampling warms fused pages, compares every pixel and never retains request leases`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#browser repeated PNGs still check layout and reject corrupt replacements`
 - 验收：`backend/tests/browser-continuous-perception.test.ts#browser precomputation never becomes the since baseline until published`
 - 验收：`backend/tests/browser-continuous-perception.test.ts#browser dispatch isolates tabs and discards a capture crossing an action or a layout change`
 - 验收：`backend/tests/browser-continuous-perception.test.ts#browser background stops on grant, visual source, tab or document change and never renews idle expiry`
@@ -389,6 +392,7 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 - 验收：`backend/tests/ui-experience.test.ts#missing geometry never triggers extraction and lost authorization prevents publication`
 - 验收：`backend/tests/ui-experience.test.ts#conflicting verified tool meanings stay hidden without suppressing independent situation hints`
 - 验收：`backend/tests/ui-experience.test.ts#Chrome PNG decoding verifies checksums, row filters and complete RGB or RGBA data`
+- 验收：`backend/tests/ui-experience.test.ts#Chrome Up rows preserve first-row bytes, modulo overflow and split IDAT boundaries`
 - 验收：`backend/tests/operator-machine-client.test.ts#browser SDK binds annotation versions to the authorized session and original Machine request`
 
 - 验收：`backend/tests/host-browser.test.ts#browser-login resolves only a local enrolled target, withdraws the profile and rotates owner consent`

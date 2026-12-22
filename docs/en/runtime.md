@@ -69,6 +69,8 @@ In scripts, import `desktopSurface` from `machine.mjs`. Bind the target with `co
 
 ### Using V6.1 prepared pages and incremental reads
 
+Browser perception requests lossless, speed-optimized viewport captures. Background sampling still takes a new screenshot each time. Unchanged layout and matching PNG bytes can save a repeat decode. Internal PNGs may be larger, while ordinary screenshot attachments keep their existing encoding. This requires no script or permission changes.
+
 The host can opt a source into continuous perception with `continuous: { intervalMs: 100, maxAgeMs: 300 }`. After the first authorized observation, the workspace prepares read-only pages until expiry or revocation. Scripts cannot start sampling by setting a cadence.
 
 Pass the last published cursor to `await desk.observe({ since: { viewId, frame } })` or the equivalent browser call. When `perception.delta` is present, read changed rows in `changes` order and apply the rotated references in `retained`. Otherwise use the returned full page. Request details and crops separately against the original frame. The optional `timing` reports capture age, request wait and reuse. Recheck the target before acting and verify the business outcome independently of any visual change. See the [perception contract](../../spec/system/browser-machines.md).

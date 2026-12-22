@@ -856,7 +856,7 @@ export class ManagedBrowser {
         if(!loaderId || (!unrestricted && new URL(url).origin!==origin))throw denied();
         return loaderId as string;
       },
-      capture:background=>this.serial(accountId,tabId,async()=>{
+      capture:(background,purpose)=>this.serial(accountId,tabId,async()=>{
         const {chrome,sessionId}=await within(background);
         const document=async()=>{
           const {frameTree}=await chrome.send("Page.getFrameTree",{},sessionId);
@@ -871,7 +871,9 @@ export class ManagedBrowser {
               !unrestricted && new URL(params.targetInfo.url || "about:blank").origin !== origin) navigated=true;
         });
         try {
-          const {data}=await chrome.send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false},sessionId);
+          const {data}=await chrome.send("Page.captureScreenshot",{
+            format:"png",captureBeyondViewport:false,...(purpose==="perception" && {optimizeForSpeed:true}),
+          },sessionId);
           if (before!==await document() || navigated || !await allowed()) throw denied();
           this.checkProjectionAccess(accountId,tabId);
           if (background) checkBackground();

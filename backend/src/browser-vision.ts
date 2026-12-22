@@ -22,7 +22,7 @@ export type VisualSource = {
   check(background?: true):Promise<void>;
   currentDocument?():Promise<string>;
   snapshot?():Promise<{page:BrowserActionResult; document:string; layout?:readonly number[]}>;
-  capture(background?: true):Promise<Uint8Array>;
+  capture(background?: true, purpose?: "perception"):Promise<Uint8Array>;
   captureWithCaptcha?(options?: { region?: "captcha" }):Promise<VisualCapture>;
   subscribe(consumer:FrameConsumer,signal:AbortSignal):Promise<unknown>;
   onAccessChange(recheck:()=>void):()=>void;

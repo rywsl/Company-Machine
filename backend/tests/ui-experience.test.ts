@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, mkdtempSync, realpathSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { crc32, deflateSync } from "node:zlib";
 import { createUiIconExperience, type UiIconEngine } from "../src/ui-experience-icons";
 import { decodeChromeViewport } from "../src/ui-experience-png";
 import { SqliteStore } from "../src/db";
@@ -543,6 +544,43 @@ test("Chrome PNG decoding verifies checksums, row filters and complete RGB or RG
     expect(() => decodeChromeViewport(png.subarray(0, png.length - 1))).toThrow();
     png[45] ^= 4;
     expect(() => decodeChromeViewport(png)).toThrow();
+  }
+});
+
+test("Chrome Up rows preserve first-row bytes, modulo overflow and split IDAT boundaries", () => {
+  const word = (v: number) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32BE(v >>> 0);
+    return b;
+  };
+  function chunk(name: string, payload: Buffer) {
+    const b = Buffer.concat([Buffer.from(name), payload]);
+    return Buffer.concat([word(payload.length), b, word(crc32(b))]);
+  }
+  for (const channels of [3, 4]) {
+    for (const width of [1, 2, 3, 7, 241]) {
+      const stride = width * channels, height = 9;
+      const raw = Buffer.alloc((stride + 1) * height);
+      const expected = Buffer.alloc(stride * height);
+      for (let y = 0; y < height; y++) {
+        raw[y * (stride + 1)] = 2;
+        for (let x = 0; x < stride; x++) {
+          const i = y * stride + x;
+          expected[i] = (i * 173 + 255) & 255;
+          raw[i + y + 1] = (expected[i] - (y ? expected[i - stride] : 0)) & 255;
+        }
+      }
+      const data = deflateSync(raw);
+      for (const blocks of [[data], [data.subarray(0, 1), data.subarray(1)]]) {
+        const png = Buffer.concat([
+          Buffer.from("89504e470d0a1a0a", "hex"),
+          chunk("IHDR", Buffer.concat([word(width), word(height), Buffer.from([8, channels === 3 ? 2 : 6, 0, 0, 0])])),
+          ...blocks.map(block => chunk("IDAT", block)),
+          chunk("IEND", Buffer.alloc(0)),
+        ]);
+        expect(expected.equals(decodeChromeViewport(png).bytes)).toBe(true);
+      }
+    }
   }
 });
 

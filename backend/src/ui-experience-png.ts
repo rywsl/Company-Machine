@@ -58,7 +58,7 @@ export function decodeChromeViewport(png: Uint8Array): UiPixels {
   if (!ended || !chunks.length) throw invalid();
   const stride = width * channels;
   const expected = (stride + 1) * height;
-  const raw: Uint8Array = inflateSync(Buffer.concat(chunks), { maxOutputLength: expected });
+  const raw: Uint8Array = inflateSync(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks), { maxOutputLength: expected });
   if (raw.length !== expected) throw invalid();
   // Unfilter in-place, overwriting the leading filter byte only after reading it.
   for (let row = 0; row < height; row++) {
@@ -66,8 +66,14 @@ export function decodeChromeViewport(png: Uint8Array): UiPixels {
       source = dest + row,
       filter = raw[source];
     if (filter > 4) throw invalid();
-    if (!filter) {
+    if (!filter || (filter === 2 && !row)) {
       raw.copyWithin(dest, source + 1, source + 1 + stride);
+      continue;
+    }
+    if (filter === 2) {
+      // Fast Chrome screenshots commonly use Up for every row. No left
+      // neighbor or per-channel prediction is needed. Uint8Array wraps sums.
+      for (let col = 0; col < stride; col++) raw[dest + col] = raw[source + 1 + col] + raw[dest - stride + col];
       continue;
     }
     for (let col = 0; col < stride; col++) {
@@ -76,7 +82,7 @@ export function decodeChromeViewport(png: Uint8Array): UiPixels {
         b = row ? raw[i - stride] : 0,
         c = row && col >= channels ? raw[i - stride - channels] : 0;
       raw[i] =
-        raw[source + col + 1] + (filter === 1 ? a : filter === 2 ? b : filter === 3 ? (a + b) >>> 1 : paeth(a, b, c));
+        raw[source + col + 1] + (filter === 1 ? a : filter === 3 ? (a + b) >>> 1 : paeth(a, b, c));
     }
   }
   return { width, height, channels, bytes: raw.subarray(0, stride * height) };

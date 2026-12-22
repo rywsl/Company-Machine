@@ -94,7 +94,7 @@ type Session = {
   policy?: ContinuousPolicy;
   advancing?: Promise<number>;
   revision: number;
-  ready?: { shape: string; pixels: string; capturedAt: number };
+  ready?: { shape: string; pixels: string; png?: string; capturedAt: number };
 };
 type Query = {
   source: Source;
@@ -259,6 +259,11 @@ function calibrated({ layout }: Observation) {
 }
 function pixelDigest(input: FrameInput) {
   return input.width + "x" + input.height + ":" + digestBytes(input.rgb);
+}
+// Keep only a digest of a validated image. Large, noisy screenshots are poor
+// candidates for a second hash. Always fall back to exact RGB comparison.
+function pngDigest(bytes: Uint8Array) {
+  return bytes.byteLength <= 1024 * 1024 ? digestBytes(bytes) : undefined;
 }
 const validRef = (v: string) => typeof v === "string" && /^[brg][0-9_]{1,60}$/.test(v);
 export function presentPerception(
@@ -493,7 +498,7 @@ export class BrowserPerceptionPool {
     const layout = layoutDigest(before);
     if (!(await guard()) || this.pending.has(key)) return;
     const capturedAt = this.clock.monotonic();
-    const bytes = await visual.capture(true);
+    const bytes = await visual.capture(true, "perception");
     if (!(await guard())) return;
     const after = await snapshot();
     if (!(await guard())) return;
@@ -501,9 +506,16 @@ export class BrowserPerceptionPool {
       s.ready = undefined;
       return;
     }
+    // A new capture and both layout/authority checks still happen every tick.
+    const png = pngDigest(bytes);
+    if (png && s.ready?.shape === layout && s.ready.png === png) {
+      s.ready.capturedAt = capturedAt;
+      return;
+    }
     const data = rgbFrame(bytes, before.page);
     const pixels = pixelDigest(data);
     if (s.ready?.shape === layout && s.ready.pixels === pixels) {
+      s.ready.png = png;
       s.ready.capturedAt = capturedAt;
       return;
     }
@@ -516,7 +528,7 @@ export class BrowserPerceptionPool {
     if (!visual.currentDocument) await snapshot();
     if (!(await guard())) return;
     // Only foreground publications may grant a frame for later pixel reads.
-    if (view.quality === "exact") s.ready = { shape: layout, pixels, capturedAt };
+    if (view.quality === "exact") s.ready = { shape: layout, pixels, png, capturedAt };
   }
   private async advance(s: Session, data: FrameInput, active?: () => boolean) {
     let frame: number;
@@ -655,7 +667,7 @@ export class BrowserPerceptionPool {
       }
       if (!precomputed) {
         capturedAt = ctx.captured ? started - (ctx.capturedAge ?? 0) : this.clock.monotonic();
-        if (current) bytes = ctx.captured ?? (await visual.capture());
+        if (current) bytes = ctx.captured ?? (await visual.capture(undefined, "perception"));
         await verify();
       }
       processing = true;
@@ -694,17 +706,19 @@ export class BrowserPerceptionPool {
             throw expired();
           }
           capturedAt = this.clock.monotonic();
-          bytes = await visual.capture();
+          bytes = await visual.capture(undefined, "perception");
           await verify();
           processing = true;
         }
       }
       let frame = current ? s.latest : q.frame;
       let pixels: string | undefined;
+      let png: string | undefined;
       let elementCount = initial.page.elements?.length ?? 0;
       if (bytes) {
         calibrated(initial);
         const data = rgbFrame(bytes, initial.page);
+        if (continuous && !ctx.captured && q.source === "fused") png = pngDigest(bytes);
         elementCount = data.elements.length;
         pixels = continuous ? pixelDigest(data) : undefined;
         if (s.ready && pixels && s.ready.shape === layout && s.ready.pixels === pixels) precomputed = true;
@@ -744,7 +758,7 @@ export class BrowserPerceptionPool {
       }
       if (current) {
         if (layout && pixels && !ctx.captured && view.quality === "exact" && q.source === "fused")
-          s.ready = { shape: layout, pixels, capturedAt };
+          s.ready = { shape: layout, pixels, png, capturedAt };
         s.issued.set(frame, elementCount);
         if (s.issued.size > 128) s.issued.delete(s.issued.keys().next().value!);
         this.sessions.delete(key);

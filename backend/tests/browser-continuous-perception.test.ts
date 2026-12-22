@@ -70,6 +70,7 @@ function fixture() {
     closed: 0,
     advances: 0,
     captureHook: () => {},
+    captureBytes: (version: number) => images[version],
     inferHook: async () => {},
     sync: false,
     degraded: false,
@@ -149,13 +150,14 @@ function fixture() {
         return snapshot();
       },
       currentDocument: async () => state.loader,
-      capture: async (background) => {
+      capture: async (background, purpose) => {
+        expect(purpose).toBe("perception");
         state.captures++;
         if (background) {
           state.background++;
           state.captureHook();
         }
-        return images[state.version];
+        return state.captureBytes(state.version);
       },
       onAccessChange: (fn) => {
         listeners.add(fn);
@@ -226,6 +228,24 @@ test("browser continuous sampling warms fused pages, compares every pixel and ne
     // A matcher-provided PNG is stronger evidence than a recent warm page.
     expect((await read({}, images[0])).frame).toBe(3);
     expect(state.advances).toBe(3);
+  } finally {
+    pool.close();
+  }
+});
+
+test("browser repeated PNGs still check layout and reject corrupt replacements", async () => {
+  const { state, read, pool } = fixture();
+  try {
+    const image = Buffer.from(images[0]);
+    state.captureBytes = () => image;
+    await read();
+    await until(() => state.background >= 2);
+    expect(state.advances).toBe(1);
+    state.scroll++;
+    await until(() => state.advances === 2);
+    image[image.length - 1] ^= 1;
+    await until(() => state.closed === 1);
+    expect(state.advances).toBe(2);
   } finally {
     pool.close();
   }
