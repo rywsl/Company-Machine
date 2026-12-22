@@ -80,6 +80,25 @@ test("overflow with only critical backlog records a blocking gap and fails close
   db.close();
 });
 
+test("ack-required P3 completion survives P3 pressure and acknowledgements are idempotent", async () => {
+  const db = new ManagedDatabase(":memory:");
+  const service = new PerceptionEventService(new SyncPerceptionEventStore(db), { maxBufferedEvents: 2 });
+  const sub = await service.bind({ runId: "run-p3-reliable" }, "generation-1", 1);
+  const verified = await service.append(sub.subscriptionId, event("P3", "VERIFIED", true));
+  const progress = await service.append(sub.subscriptionId, event("P3", "progress-1"));
+  await service.append(sub.subscriptionId, event("P3", "progress-2"));
+  const read = await service.read(sub.subscriptionId, 0);
+  expect(read.gap).toMatchObject({ code: "EVENT_GAP", from: progress.sequence, to: progress.sequence });
+  expect(read.events.map(item => item.type)).toEqual(["VERIFIED", "progress-2"]);
+  expect(read.events[0]).toMatchObject({ sequence: verified.sequence, requiresAck: true });
+  expect(read.blocked).toBe(true);
+  expect(await service.ack(sub.subscriptionId, verified.sequence)).toEqual({ acknowledgedThrough: verified.sequence, blocked: true });
+  expect(await service.ack(sub.subscriptionId, verified.sequence)).toEqual({ acknowledgedThrough: verified.sequence, blocked: true });
+  expect(await service.ack(sub.subscriptionId, read.lastSequence)).toEqual({ acknowledgedThrough: read.lastSequence, blocked: false });
+  expect(await service.ack(sub.subscriptionId, read.lastSequence)).toEqual({ acknowledgedThrough: read.lastSequence, blocked: false });
+  db.close();
+});
+
 test("async storage applies the same durable event and acknowledgement contract", async () => {
   const db = new ManagedDatabase(":memory:");
   const store = new AsyncPerceptionEventStore(asyncDb(db));
@@ -95,6 +114,26 @@ test("async storage applies the same durable event and acknowledgement contract"
   await overflow.append(full.subscriptionId, event("P0", "user-takeover"));
   await expect(overflow.append(full.subscriptionId, event("P1", "dialog-error"))).rejects.toThrow("PERCEPTION_EVENT_PERSISTENCE_FAILED:EVENT_GAP");
   expect(await overflow.read(full.subscriptionId, 0)).toMatchObject({ gap: { code: "EVENT_GAP" }, blocked: true });
+  db.close();
+});
+
+test("async storage preserves ack-required P3 completion under pressure", async () => {
+  const db = new ManagedDatabase(":memory:");
+  const store = new AsyncPerceptionEventStore(asyncDb(db));
+  await store.initialize();
+  const service = new PerceptionEventService(store, { maxBufferedEvents: 2 });
+  const sub = await service.bind({ runId: "run-async-p3" }, "generation-1", 1);
+  const verified = await service.append(sub.subscriptionId, event("P3", "VERIFIED", true));
+  const progress = await service.append(sub.subscriptionId, event("P3", "progress-1"));
+  await service.append(sub.subscriptionId, event("P3", "progress-2"));
+  const read = await service.read(sub.subscriptionId, 0);
+  expect(read.gap).toMatchObject({ code: "EVENT_GAP", from: progress.sequence, to: progress.sequence });
+  expect(read.events.map(item => item.type)).toEqual(["VERIFIED", "progress-2"]);
+  expect(read.events[0]).toMatchObject({ sequence: verified.sequence, requiresAck: true });
+  expect(await service.ack(sub.subscriptionId, verified.sequence)).toMatchObject({ acknowledgedThrough: verified.sequence, blocked: true });
+  expect(await service.ack(sub.subscriptionId, verified.sequence)).toMatchObject({ acknowledgedThrough: verified.sequence, blocked: true });
+  expect(await service.ack(sub.subscriptionId, read.lastSequence)).toMatchObject({ acknowledgedThrough: read.lastSequence, blocked: false });
+  expect(await service.ack(sub.subscriptionId, read.lastSequence)).toMatchObject({ acknowledgedThrough: read.lastSequence, blocked: false });
   db.close();
 });
 

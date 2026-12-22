@@ -46,7 +46,9 @@ export interface PerceptionEventStore {
 }
 
 const priorityRank: Record<PerceptionPriority, number> = { P0: 0, P1: 1, P2: 2, P3: 3, P4: 4 };
-const critical = (e: Pick<PerceptionEvent, "priority" | "requiresAck">) => e.priority === "P0" || e.priority === "P1" || e.priority === "P2" && e.requiresAck;
+// A caller may mark a lower-priority completion or wake event as requiring
+// acknowledgement. Its priority must never make it eligible for eviction.
+const critical = (e: Pick<PerceptionEvent, "priority" | "requiresAck">) => e.priority === "P0" || e.priority === "P1" || e.requiresAck;
 const asJson = (value: unknown) => canonicalJson(value);
 const parseEvent = (row: Record<string, unknown>): PerceptionEvent => {
   const e = JSON.parse(String(row.payload_json)) as PerceptionEvent;

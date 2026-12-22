@@ -115,6 +115,20 @@ describe("perception Harness boundaries", () => {
     expect(calls).toEqual(["read"]);
   });
 
+  test("a reliable low-priority event cannot be auto-acknowledged without a consumer", async () => {
+    const calls: string[] = [];
+    const value: PerceptionEventStore = {
+      read: async () => readPage({ events: [{ ...event("P4", 21), requiresAck: true }], lastSequence: 21, highWatermark: 21, blocked: true }),
+      ack: async (_id, through) => { calls.push(`ack:${through}`); return { acknowledgedThrough: through, blocked: false }; },
+      hasBlockingEvents: async () => false,
+    };
+    const input = { store: value, subscriptionId: "sub", afterSequence: 20, sourceGeneration: "surface-a" };
+    expect((await deliverPerceptionWakeBoundary(input)).inputBlocked).toBe(true);
+    expect(calls).toEqual([]);
+    await deliverPerceptionWakeBoundary({ ...input, onEvent: e => { calls.push(`handled:${e.sequence}`); } });
+    expect(calls).toEqual(["handled:21", "ack:21"]);
+  });
+
   test("acknowledges only the returned contiguous page when more events remain", async () => {
     const calls: string[] = [];
     const value: PerceptionEventStore = {

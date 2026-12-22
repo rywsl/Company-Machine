@@ -146,7 +146,7 @@ export async function deliverPerceptionWakeBoundary(input: {
   if (page.highWatermark > afterSequence && !events.length) {
     return Object.freeze({ events, nextTurnWake: true, inputBlocked: true });
   }
-  const decisionEvents = events.filter((event) => event.priority !== "P4");
+  const decisionEvents = events.filter((event) => event.priority !== "P4" || event.requiresAck);
   if (decisionEvents.length && !input.onEvent) return Object.freeze({ events, nextTurnWake: true, inputBlocked: true });
   for (const event of decisionEvents) await input.onEvent!(event);
   const acknowledgedThrough = events.length ? events.at(-1)!.sequence : undefined;
