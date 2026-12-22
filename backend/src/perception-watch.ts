@@ -24,6 +24,7 @@ export type PerceptionWatchSnapshot = Readonly<{
   startedAt: number;
   since: number;
   lastProgressAt: number;
+  lastObservedAt?: number;
   lastProgress?: string | number;
   terminal: boolean;
   notify: boolean;
@@ -45,6 +46,16 @@ export function samplePerceptionWatch(
   const now = observation.observedAt;
   const state = previous ?? { state: "RUNNING" as const, startedAt: now, since: now, lastProgressAt: now, terminal: false, notify: false, evidenceRefs: [] as string[] };
   if (state.terminal) return state;
+  if (now < (previous?.lastObservedAt ?? state.startedAt) ||
+      typeof observation.progress === "number" && !Number.isFinite(observation.progress) ||
+      typeof observation.progress === "string" && observation.progress.length > 512) {
+    throw new Error("PERCEPTION_WATCH_INVALID");
+  }
+  // A snapshot is a bounded readout. Durable critical receipts live in the
+  // event journal, independently of routine progress samples.
+  const refs = observation.evidenceRefs ?? [];
+  if (refs.length > 64 || refs.some(ref => typeof ref !== "string" || !ref || ref.length > 512))
+    throw new Error("PERCEPTION_WATCH_INVALID");
   let next: PerceptionWatchState = "RUNNING";
   let reason: string | undefined;
   let lastProgressAt = state.lastProgressAt;
@@ -55,7 +66,10 @@ export function samplePerceptionWatch(
   else if (observation.failed) { next = "FAILED"; reason = "failure_observed"; }
   else if (observation.unexpected) { next = "FAILED"; reason = "unexpected_state_observed"; }
   else if (observation.completed && observation.artifactVerified) { next = "VERIFIED"; reason = "completion_and_artifact_verified"; }
-  else if (observation.targetClosed) { next = "COMPLETION_CANDIDATE"; reason = "target_closed_requires_output_verification"; }
+  else if (observation.completed || (observation.targetClosed && request.completion?.onTargetClosed === "verify-output")) {
+    next = "COMPLETION_CANDIDATE"; reason = "completion_requires_output_verification";
+  }
+  else if (observation.targetClosed) { next = "TARGET_CLOSED"; reason = "closed_without_confirmation"; }
   else if (observation.progress !== undefined && !Object.is(observation.progress, state.lastProgress)) {
     next = "PROGRESS"; lastProgressAt = now; lastProgress = observation.progress;
   } else if (request.stallTimeoutMs !== undefined && now - lastProgressAt >= request.stallTimeoutMs) {
@@ -68,11 +82,12 @@ export function samplePerceptionWatch(
     startedAt: state.startedAt,
     since: next === state.state ? state.since : now,
     lastProgressAt,
+    lastObservedAt: now,
     ...(lastProgress !== undefined ? { lastProgress } : {}),
     terminal,
     notify: requested,
     ...(reason ? { reason } : {}),
-    evidenceRefs: [...new Set([...state.evidenceRefs, ...(observation.evidenceRefs ?? [])])],
+    evidenceRefs: [...new Set([...refs, ...state.evidenceRefs])].slice(0, 64),
   };
 }
 

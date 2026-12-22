@@ -42,7 +42,11 @@ test("critical events are at-least-once, block execution, and ack advances only 
   expect(await service.read(sub.subscriptionId, 0)).toMatchObject({ events: [{ sequence: p3.sequence }, { sequence: p1.sequence }], blocked: true });
   expect(() => service.ack(sub.subscriptionId, 3)).toThrow();
   expect(await service.ack(sub.subscriptionId, p1.sequence)).toEqual({ acknowledgedThrough: 2, blocked: false });
-  expect((await service.read(sub.subscriptionId, 0)).events).toHaveLength(0);
+  expect(await service.read(sub.subscriptionId, 0)).toMatchObject({ events: [], acknowledgedThrough: 2, highWatermark: 2 });
+  const reopened = new PerceptionEventService(new SyncPerceptionEventStore(db));
+  const rebound = await reopened.bind({ runId: "run-a" }, "generation-1", 2);
+  expect(rebound.subscriptionId).toBe(sub.subscriptionId);
+  expect(await reopened.read(rebound.subscriptionId, 0)).toMatchObject({ acknowledgedThrough: 2, highWatermark: 2 });
   expect((await service.append(sub.subscriptionId, event("P2", "next-stage", true))).sequence).toBe(3);
   expect((await service.read(sub.subscriptionId, 2)).lastSequence).toBe(3);
   db.close();
@@ -85,6 +89,7 @@ test("async storage applies the same durable event and acknowledgement contract"
   const saved = await service.append(sub.subscriptionId, event("P2", "stage-complete", true));
   expect(await service.read(sub.subscriptionId)).toMatchObject({ events: [{ eventId: saved.eventId, requiresAck: true }], blocked: true });
   expect(await service.ack(sub.subscriptionId, saved.sequence)).toEqual({ acknowledgedThrough: 1, blocked: false });
+  expect(await service.read(sub.subscriptionId, 0)).toMatchObject({ events: [], acknowledgedThrough: 1, highWatermark: 1 });
   const overflow = new PerceptionEventService(store, { maxBufferedEvents: 1 });
   const full = await overflow.bind({ runId: "run-full" }, "generation-1", 2);
   await overflow.append(full.subscriptionId, event("P0", "user-takeover"));
@@ -104,6 +109,21 @@ test("long watches report progress, stall, target closure candidates, and verifi
   expect(closed).toMatchObject({ state: "COMPLETION_CANDIDATE", notify: true, terminal: false });
   const verified = samplePerceptionWatch(closed, { observedAt: 30_040, completed: true, artifactVerified: true, evidenceRefs: ["artifact:sha256:abc"] }, request);
   expect(verified).toMatchObject({ state: "VERIFIED", notify: true, terminal: true, evidenceRefs: ["artifact:sha256:abc"] });
+});
+
+test("a watch bounds retained references and distinguishes closure from an unverified result", () => {
+  const request = { timeoutMs: 60_000 };
+  let state = samplePerceptionWatch(undefined, { observedAt: 0 }, request);
+  for (let tick = 1; tick <= 1_000; ++tick) {
+    state = samplePerceptionWatch(state, { observedAt: tick, progress: tick, evidenceRefs: ["e" + tick] }, request);
+  }
+  expect(state.evidenceRefs.length).toBe(64);
+  expect(state.evidenceRefs[0]).toBe("e1000");
+  expect(() => samplePerceptionWatch(state, { observedAt: 999, completed: true, artifactVerified: true }, request)).toThrow();
+  expect(() => samplePerceptionWatch(state, { observedAt: 1_001, progress: NaN }, request)).toThrow();
+  expect(samplePerceptionWatch(state, { observedAt: 1_001, targetClosed: true }, request).state).toBe("TARGET_CLOSED");
+  expect(samplePerceptionWatch(state, { observedAt: 1_001, completed: true }, request))
+    .toMatchObject({ state: "COMPLETION_CANDIDATE", terminal: false });
 });
 
 test("watch timeout, lost observation, and cancellation do not imply task success", () => {

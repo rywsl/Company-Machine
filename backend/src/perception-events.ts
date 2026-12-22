@@ -1,4 +1,4 @@
-import { randomUuid } from "./legacy/foundation";
+import { canonicalJson, randomUuid } from "./legacy/foundation";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import { migratePerceptionEvents, migratePerceptionEventsAsync } from "./perception-events-migration";
 
@@ -28,6 +28,8 @@ export type NewPerceptionEvent = Omit<PerceptionEvent, "eventId" | "subscription
 export type PerceptionEventRead = Readonly<{
   events: PerceptionEvent[];
   lastSequence: number;
+  acknowledgedThrough: number;
+  highWatermark: number;
   gap?: Readonly<{ code: "EVENT_GAP"; from: number; to: number }>;
   blocked: boolean;
 }>;
@@ -45,7 +47,7 @@ export interface PerceptionEventStore {
 
 const priorityRank: Record<PerceptionPriority, number> = { P0: 0, P1: 1, P2: 2, P3: 3, P4: 4 };
 const critical = (e: Pick<PerceptionEvent, "priority" | "requiresAck">) => e.priority === "P0" || e.priority === "P1" || e.priority === "P2" && e.requiresAck;
-const asJson = (value: unknown) => JSON.stringify(value);
+const asJson = (value: unknown) => canonicalJson(value);
 const parseEvent = (row: Record<string, unknown>): PerceptionEvent => {
   const e = JSON.parse(String(row.payload_json)) as PerceptionEvent;
   return { ...e, subscriptionId: String(row.subscription_id), sequence: Number(row.sequence), eventId: String(row.event_id) };
@@ -68,6 +70,7 @@ export class SyncPerceptionEventStore implements PerceptionEventStore {
     return { subscriptionId, scope: { ...scope }, sourceGeneration, createdAt, status: "active" as const };
   }
   append(subscriptionId: string, input: NewPerceptionEvent, maxBufferedEvents: number) {
+    const result = this.db.transaction(() => {
     const sub = this.db.query("SELECT source_generation,status,gap_from,gap_to,acknowledged_through,next_sequence FROM perception_event_subscriptions WHERE subscription_id=?").get(subscriptionId);
     if (!sub || sub.status !== "active" || sub.source_generation !== input.sourceGeneration) throw new Error("PERCEPTION_EVENT_PERSISTENCE_FAILED");
     const pending = this.db.query("SELECT * FROM perception_events WHERE subscription_id=? AND sequence>? ORDER BY sequence").all(subscriptionId, Number(sub.acknowledged_through ?? 0));
@@ -78,7 +81,7 @@ export class SyncPerceptionEventStore implements PerceptionEventStore {
         const lostSequence = Number(sub.next_sequence ?? 1);
         const from = sub.gap_from == null ? lostSequence : Number(sub.gap_from);
         this.db.query("UPDATE perception_event_subscriptions SET gap_from=?,gap_to=?,next_sequence=? WHERE subscription_id=?").run(from, lostSequence, lostSequence + 1, subscriptionId);
-        throw new Error("PERCEPTION_EVENT_PERSISTENCE_FAILED:EVENT_GAP");
+        return undefined;
       }
       this.db.query("DELETE FROM perception_events WHERE subscription_id=? AND sequence=?").run(subscriptionId, droppable.sequence);
       const from = sub.gap_from == null ? droppable.sequence : Math.min(Number(sub.gap_from), droppable.sequence);
@@ -91,6 +94,9 @@ export class SyncPerceptionEventStore implements PerceptionEventStore {
       .run(subscriptionId, event.sequence, event.eventId, event.priority, event.type, event.sourceGeneration, event.frameId ?? null, event.actionId ?? null, event.observedAt, asJson(event.evidenceRefs), event.requiresAck ? 1 : 0, asJson(event));
     this.db.query("UPDATE perception_event_subscriptions SET next_sequence=? WHERE subscription_id=?").run(sequence + 1, subscriptionId);
     return event;
+    }).immediate();
+    if (!result) throw new Error("PERCEPTION_EVENT_PERSISTENCE_FAILED:EVENT_GAP");
+    return result;
   }
   read(subscriptionId: string, afterSequence: number, limit: number): PerceptionEventRead {
     const sub = this.db.query("SELECT * FROM perception_event_subscriptions WHERE subscription_id=?").get(subscriptionId);
@@ -101,7 +107,15 @@ export class SyncPerceptionEventStore implements PerceptionEventStore {
       ? { code: "EVENT_GAP" as const, from: Math.max(gapFrom, afterSequence + 1), to: Number(sub.gap_to) } : undefined;
     const events = rows.map(parseEvent);
     const blocking = events.some(critical) || gap !== undefined || this.db.query("SELECT 1 AS yes FROM perception_events WHERE subscription_id=? AND sequence>? AND requires_ack=1 LIMIT 1").get(subscriptionId, Number(sub.acknowledged_through ?? 0)) !== null;
-    return { events, lastSequence: events.at(-1)?.sequence ?? gap?.to ?? afterSequence, ...(gap ? { gap } : {}), blocked: Boolean(blocking) };
+    const highWatermark = Number(sub.next_sequence ?? 1) - 1;
+    return {
+      events,
+      lastSequence: events.at(-1)?.sequence ?? gap?.to ?? afterSequence,
+      acknowledgedThrough: Number(sub.acknowledged_through ?? 0),
+      highWatermark,
+      ...(gap ? { gap } : {}),
+      blocked: Boolean(blocking),
+    };
   }
   ack(subscriptionId: string, throughSequence: number): PerceptionEventAck {
     const sub = this.db.query("SELECT * FROM perception_event_subscriptions WHERE subscription_id=?").get(subscriptionId);
@@ -180,7 +194,15 @@ export class AsyncPerceptionEventStore implements PerceptionEventStore {
       ? { code: "EVENT_GAP" as const, from: Math.max(gapFrom, afterSequence + 1), to: Number(sub.gap_to) } : undefined;
     const events = rows.map(parseEvent);
     const pendingAck = await this.db.query("SELECT 1 AS yes FROM perception_events WHERE subscription_id=? AND sequence>? AND requires_ack=1 LIMIT 1").get(subscriptionId, Number(sub.acknowledged_through ?? 0));
-    return { events, lastSequence: events.at(-1)?.sequence ?? gap?.to ?? afterSequence, ...(gap ? { gap } : {}), blocked: events.some(critical) || gap !== undefined || pendingAck !== null };
+    const highWatermark = Number(sub.next_sequence ?? 1) - 1;
+    return {
+      events,
+      lastSequence: events.at(-1)?.sequence ?? gap?.to ?? afterSequence,
+      acknowledgedThrough: Number(sub.acknowledged_through ?? 0),
+      highWatermark,
+      ...(gap ? { gap } : {}),
+      blocked: events.some(critical) || gap !== undefined || pendingAck !== null,
+    };
   }
   async ack(subscriptionId: string, throughSequence: number): Promise<PerceptionEventAck> {
     return this.db.transaction(async tx => {
@@ -217,7 +239,7 @@ export class PerceptionEventService {
   constructor(readonly store: PerceptionEventStore, private readonly options: { maxBufferedEvents?: number; maxReadEvents?: number } = {}) {}
   bind(scope: PerceptionEventScope, sourceGeneration: string, createdAt = Date.now()) { return this.store.bind(scope, sourceGeneration, createdAt); }
   append(subscriptionId: string, event: NewPerceptionEvent) {
-    if (!event.type || !event.sourceGeneration || !Number.isSafeInteger(event.observedAt) || !["P0","P1","P2","P3","P4"].includes(event.priority)) throw new Error("PERCEPTION_EVENT_INVALID");
+    if (!event.type || event.type.length > 255 || !event.sourceGeneration || event.sourceGeneration.length > 256 || event.actionId !== undefined && event.actionId.length > 128 || event.frameId !== undefined && !Number.isSafeInteger(event.frameId) || !Number.isSafeInteger(event.observedAt) || !Array.isArray(event.evidenceRefs) || event.evidenceRefs.some(ref => typeof ref !== "string") || !["P0","P1","P2","P3","P4"].includes(event.priority)) throw new Error("PERCEPTION_EVENT_INVALID");
     return this.store.append(subscriptionId, event, this.options.maxBufferedEvents ?? 1024);
   }
   read(subscriptionId: string, afterSequence = 0, limit = this.options.maxReadEvents ?? 256) {
