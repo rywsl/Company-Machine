@@ -46,6 +46,7 @@ export const mcu = Object.freeze({
     stop: mcuCall("mcu.perception.stop"),
   }),
   observe: mcuCall("mcu.observe"),
+  correct: mcuCall("mcu.correct"),
   watch: mcuCall("mcu.watch"),
   events: Object.freeze({
     read: mcuCall("mcu.events.read"),

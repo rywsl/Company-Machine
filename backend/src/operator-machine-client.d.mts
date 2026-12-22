@@ -12,6 +12,20 @@ type Intent = {
 type Lease = Surface & { leaseId: string };
 type Target = (Lease & { perception?: never }) | (Surface & { perception: Intent; leaseId?: never });
 type Execution = Lease & { executionId: string };
+type RegionFields = {
+  box: readonly [number, number, number, number];
+  kind: string;
+  name: string;
+  purpose: string;
+  layer: "unknown" | "ui" | "overlay" | "content";
+  parent: string | null;
+};
+type RegionUpdate = { [K in keyof RegionFields]: Pick<RegionFields, K> & Partial<RegionFields> }[keyof RegionFields];
+export type PerceptionCorrection =
+  | ({ op: "add"; replace?: number } & Pick<RegionFields, "box"> & Partial<RegionFields>)
+  | ({ op: "update"; target: string; replace?: number } & RegionUpdate)
+  | { op: "hallucination"; target: string; replace?: number }
+  | { op: "revoke"; revision: number };
 type ReadOptions = {
   includePage?: boolean;
   targetId?: string;
@@ -33,6 +47,7 @@ export declare const mcu: Readonly<{
     stop: Call<Lease>;
   }>;
   observe: Call<Target & ReadOptions>;
+  correct: Call<Lease & { kind?: "desktop"; frame: number; structureRevision: number; change: PerceptionCorrection }>;
   watch: Call<Lease & { watch: import("./perception-watch").PerceptionWatchRequest; waitForWake?: boolean }>;
   events: Readonly<{ read: Call<Lease & { after?: number }>; ack: Call<Lease & { through: number }> }>;
   execute: Call<Target & { plan: object; async?: boolean }>;

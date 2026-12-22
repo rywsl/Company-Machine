@@ -17,7 +17,7 @@ import { OperatorCoordinator } from "../src/operator";
 import { operatorMachines } from "../src/operator-machines";
 import { drivePerceptionTurns, perceptionScope, perceptionSession, perceptionTools, withPerceptionTurn } from "../src/operator-perception";
 import { AsyncPerceptionEventStore, PerceptionEventService, SyncPerceptionEventStore } from "../src/perception-events";
-import { PerceptionRuntime, type PerceptionRuntimeGrant } from "../src/perception-runtime";
+import { PerceptionRuntime, type PerceptionRuntimeControl, type PerceptionRuntimeGrant } from "../src/perception-runtime";
 import { PerceptionWakeScheduler } from "../src/perception-wake";
 import { PerceptionTraceAdapter } from "../src/perception-trace-adapter";
 import { openOperatorMailbox, platformPromptFiles, writePlatformContract } from "../src/platform-contract";
@@ -446,6 +446,134 @@ test("Operator wake rejects missing and mismatched session confirmations and rep
   runtime.close();
 });
 
+test("Operator MCU corrections require desktop annotation rights and a current observation in the same mailbox",
+  { timeout: 30_000 }, async () => {
+    for (const asyncMode of [false, true]) await run(asyncMode, async store => {
+      const { unit, run, events, createMachines } = await fixture(store);
+      const owner = createUnitRunOwner();
+      const attempt = store instanceof SqliteStore
+        ? store.claimUnitRun(run.id, unit.id, "session", owner)!
+        : (await store.claimUnitRun(run.id, unit.id, owner.token))!;
+      const active = () => store instanceof SqliteStore
+        ? store.ownsRunningUnitRun(attempt.id, owner.token) : store.ownsUnitRunClaim(attempt.id, owner.token);
+      let annotate = false;
+      const applied: unknown[] = [];
+      const runtime = new PerceptionRuntime({
+        events, authorize: async () => ({ ...grant,
+          budget: { ...grant.budget, maxNewTokensPerDecision: 32_768 },
+          permissions: { ...grant.permissions, annotate, input: false, execute: false, persist: false },
+        }),
+        host: { async open(scope, generation) {
+          let revision = 0, n = 0;
+          const revisions = new Set<number>();
+          const unused = async () => { throw Error("correction must never dispatch an input"); };
+          return {
+            async observe(_args, control) {
+              const frame = ++n, ref = "r_6_" + frame + "_" + revision + "_0_1";
+              return { status: "ok", snapshot: {
+                frameId: "f" + frame, observationSeq: frame, captureSequence: frame, structureRevision: revision,
+                sourceGeneration: generation, freshness: { structureAgeMs: 1 },
+                value: {
+                  page: { frame, revision, width: 100, height: 100, active: [...revisions], suspended: [],
+                    objects: [{ ref, box: [1, 2, 20, 30], role: "button", source: "vision", can_act: false }] },
+                  scope: { scopeId: "scope", agentId: scope.unitId, taskId: scope.unitRunId, surfaceId, leaseId: control.leaseId },
+                  decision: { decisionId: "d" + frame, taskRevision: control.taskRevision, authorityEpoch: control.authorityEpoch,
+                    surfaceGeneration: generation, topologyRevision: revision, objectDependencies: [], regionDependencies: [],
+                    eventCursor: control.eventCursor, createdAt: Date.now() },
+                },
+              } };
+            },
+            async correct(request: { frame: number; structureRevision: number; change: unknown }, control: PerceptionRuntimeControl) {
+              expect(await control.active()).toBe(true);
+              expect(request.frame).toBe(n);
+              expect(request.structureRevision).toBe(revision);
+              const change = request.change as Args;
+              applied.push(change);
+              revision++;
+              if (change.op === "revoke") revisions.delete(Number(change.revision));
+              else revisions.add(revision);
+              return { status: "ok" as const, structureRevision: revision };
+            },
+            execute: unused, recover: unused, async close() {},
+          };
+        } },
+      });
+      const logs: unknown[] = [];
+      const dispatch = operatorMachines(createMachines(runtime), store, unit, attempt, owner.token, active,
+        (_event, detail) => logs.push(detail), undefined, undefined, undefined,
+        { perception: officialHarness("codex")!.perceptionCapabilities });
+      const box = openOperatorMailbox(undefined, dispatch);
+      const call = (op: string, args: Args) => request(op, args, { ctl: box.root, pollIntervalMs: 10, timeoutMs: 5000 });
+      const value = async (op: string, args: Args) => {
+        const reply = await call(op, args);
+        if (!reply.ok) throw Error(op + " failed: " + JSON.stringify(reply.error));
+        return reply.result as Args;
+      };
+      const observe = async (leaseId: unknown) => {
+        const observation = await value("mcu.observe", { surfaceId, leaseId, consistency: "fresh", includePage: true });
+        const page = observation.page as { frame: number; objects: { ref: string }[] };
+        return { basis: { kind: "desktop", surfaceId, leaseId, frame: page.frame, structureRevision: observation.structureRevision },
+          target: page.objects[0].ref };
+      };
+      const add = { op: "add", box: [3, 4, 21, 30], name: "private-label" };
+      try {
+        const denied = await value("mcu.perception.start", intent);
+        const readOnly = await observe(denied.leaseId);
+        expect((await call("mcu.correct", { ...readOnly.basis, change: add })).error?.code).toBe("PERCEPTION_LEASE_DENIED");
+        await value("mcu.perception.stop", { surfaceId, leaseId: denied.leaseId });
+        annotate = true;
+        const { leaseId } = await value("mcu.perception.start", intent);
+        const first = await observe(leaseId);
+        const bad = await Promise.all([
+          call("desktop.annotate", { ...first.basis, change: add }),
+          call("mcu.correct", { ...readOnly.basis, change: add }),
+          call("mcu.correct", { ...first.basis, change: { ...add, permissions: { input: true } } }),
+          call("mcu.correct", { ...first.basis, change: add, kind: "browser" }),
+          call("mcu.correct", { ...first.basis, change: add, frame: first.basis.frame + 1 }),
+          call("mcu.correct", { ...first.basis, change: add, structureRevision: 100 }),
+          call("mcu.correct", { ...first.basis, change: { op: "revoke", revision: 42 } }),
+          call("mcu.correct", { ...first.basis, change: { op: "anchor", box: add.box } }),
+          call("mcu.correct", { ...first.basis, change: { op: "update", target: first.target } }),
+          call("mcu.correct", { ...first.basis, change: add, evidence: { effectObserved: true } }),
+        ]);
+        expect(bad.map(response => response.ok)).toEqual(bad.map(() => false));
+        expect(bad[0].error?.code).toBe("DESKTOP_PERCEPTION_DENIED");
+        expect(bad[1].error?.code).toBe("PERCEPTION_LEASE_DENIED");
+        expect(bad[2].error?.code).toBe("MCU_REQUEST_INVALID");
+        expect(bad[4].error?.code).toBe("PERCEPTION_CORRECTION_STALE");
+        expect(bad[5].error?.code).toBe("PERCEPTION_CORRECTION_STALE");
+        expect(bad[7].error?.code).toBe("PERCEPTION_INVALID");
+        expect(bad[8].error?.code).toBe("PERCEPTION_INVALID");
+        expect(bad[9].error?.code).toBe("MCU_REQUEST_INVALID");
+        expect(applied).toEqual([]);
+        const correct = async (basis: Args, change: Args, structureRevision: number) => {
+          expect(await value("mcu.correct", { ...basis, change })).toMatchObject({ status: "ok", structureRevision });
+        };
+        await correct(first.basis, add, 1);
+        expect((await call("mcu.correct", { ...first.basis, change: add })).error?.code).toBe("PERCEPTION_CORRECTION_STALE");
+        const second = await observe(leaseId);
+        expect((await call("mcu.correct", { ...second.basis, change: { op: "update", target: first.target, kind: "button" } })).ok).toBe(false);
+        const update = { op: "update", target: second.target, kind: "checkbox" };
+        await correct(second.basis, update, 2);
+        const third = await observe(leaseId);
+        const hallucination = { op: "hallucination", target: third.target };
+        await correct(third.basis, hallucination, 3);
+        const fourth = await observe(leaseId);
+        const revoke = { op: "revoke", revision: 3 };
+        await correct(fourth.basis, revoke, 4);
+        const fifth = await observe(leaseId);
+        annotate = false;
+        expect((await call("mcu.correct", { ...fifth.basis, change: add })).ok).toBe(false);
+        expect(applied).toEqual([add, update, hallucination, revoke]);
+        expect(JSON.stringify(logs)).not.toContain("private-label");
+      } finally {
+        await box.stop();
+        box.remove();
+        runtime.close();
+      }
+    });
+  });
+
 test("Operator MCU SDK exposes the declared methods and keeps interrupt reachable", { timeout: 15_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-mcu-sdk-"));
   let release!: () => void;
@@ -538,6 +666,8 @@ test("Operator MCU tool arguments and result deltas stay out of public logs", ()
   expect(hide({ type: "tool.started", metadata: { callId: "ctl", command: "machine.mjs mcu.executeAsync" } })).toBe(true);
   expect(hide({ type: "raw", metadata: { callId: "ctl", output: "private delta" } })).toBe(true);
   expect(hide({ type: "tool.finished", metadata: { callId: "ctl", output: "private result" } })).toBe(true);
+  expect(hide({ type: "tool.started", metadata: { callId: "edit", command: "machine.mjs mcu.correct" } })).toBe(true);
+  expect(hide({ type: "raw", metadata: { callId: "edit", output: "private label" } })).toBe(true);
   expect(hide({ type: "tool.started", metadata: { callId: "another", command: "echo ok" } })).toBe(false);
 });
 
@@ -547,7 +677,8 @@ test("Operator MCU contracts explain lease and execution boundaries in every loc
       const text = platformPromptFiles(role, locale)["contract/machines.md"];
       for (const token of ["mcu.operations", "mcu.perception.start", "mcu.observe", "includePage:true", "mcu.execute",
         "plan.scope", "plan.basis", "mcu.events.read", "mcu.events.ack", "mcu.perception.stop",
-        "mcu.watch", "mcu.waitForWake", "waitForWake:true", "perceptionWake"]) expect(text).toContain(token);
+        "mcu.watch", "mcu.waitForWake", "waitForWake:true", "perceptionWake", "mcu.correct", "structureRevision",
+        "annotate", "hallucination", "revoke"]) expect(text).toContain(token);
     }
   }
 });

@@ -16,6 +16,7 @@ const operations = {
   "mcu.perception.pause": ["pause"],
   "mcu.perception.resume": ["resume"],
   "mcu.observe": ["observe", "perception", "consistency", "freshness", "timeoutMs", "actionId", "require", "image", "targetId", "includePage"],
+  "mcu.correct": ["correct", "frame", "structureRevision", "change"],
   "mcu.watch": ["watch", "watch", "waitForWake"],
   "mcu.events.read": ["events", "after"],
   "mcu.events.ack": ["ack", "through"],

@@ -167,7 +167,7 @@ export function privateA2ATool() {
     const id = text(action.toolCallId, action.tool_call_id, action.callId, action.call_id, action.id, meta.toolCallId, meta.callId);
     if (id && calls.has(id)) return true;
     const input = action.rawInput ?? action.input ?? action.arguments ?? action.args ?? action.command ?? action.cmd ?? action.title;
-    if (input === undefined || !/\b(?:a2a\.(?:send|get|list|review)|mcu\.(?:perception|observe|watch|events|execute|executeAsync|execution|recover|experience))\b/.test(JSON.stringify(input))) return false;
+    if (input === undefined || !/\b(?:a2a\.(?:send|get|list|review)|mcu\.(?:perception|observe|correct|watch|events|execute|executeAsync|execution|recover|experience))\b/.test(JSON.stringify(input))) return false;
     if (id) calls.add(id);
     return true;
   };
