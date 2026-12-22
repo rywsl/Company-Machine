@@ -162,6 +162,12 @@ Operator 用 `browser.session.list` 找到授权会话，带上 `sessionId` 查�
 
 脚本从 `machine.mjs` 导入 `desktopSurface`。用 `const desk = desktopSurface(surfaceId)` 绑定目标，先调用 `await desk.observe()`，从返回的 `perception` 取得 `viewId` 和 `frame`。用 `await desk.observe({viewId, frame, details: true})` 复读细节，不重新截图。加上 `region` 读取裁图需独立像素授权，坐标和附件路径与网页感知一致。
 
+### 使用 V6.1 就绪页和变化摘要
+
+宿主按来源选择开启持续感知，例如 `continuous: { intervalMs: 100, maxAgeMs: 300 }`。第一次授权观察后，工作区会在空闲回收前定期检查画面。后台只预生成只读结构。撤权、页面变化或来源切换会停止旧观察。脚本不能自行开启采集。
+
+用 `await desk.observe({ since: { viewId, frame } })` 或同样的浏览器观察参数请求变化。传入上次实际收到的页面标识。若有 `perception.delta`，按 `changes` 标注的顺序读取变化行，并按 `retained` 更新已轮换的引用。未返回增量时使用新的完整页。详情和裁图另按原帧单独请求。`timing` 可区分采集年龄、请求等待和预生成命中。动作前必须重新核验目标，首次画面变化不能证明操作成功。详见[浏览器与桌面接口](../../spec/system/browser-machines.md)。
+
 宿主支持整帧像素比较时，连续两次成功的新观察均为精确帧，且视图和尺寸相同，第二次结果可带 `perception.pixelChange`。`previousFrame` 指向上次成功的新观察。`status` 为 `unchanged` 时，即使模型识别出的控件数量变了，两次画面的 RGB 仍完全相同。`changed` 只表示画面有变化，判断操作是否成功还需核对预期结果。历史复读不参与比较。字段缺失或状态为 `unknown` 时，无法据此判断画面是否变化。
 
 历史仅在同一尝试、桌面标识、连接和授权代次内可用。脚本接手后先重新观察。遇到 `DESKTOP_PERCEPTION_EXPIRED` 时获取新帧，`DESKTOP_PERCEPTION_DENIED` 时停止读取，`DESKTOP_PERCEPTION_BUSY` 时等待上次读取结束。遇到 `DESKTOP_PERCEPTION_INVALID` 时检查参数，`DESKTOP_PERCEPTION_UNAVAILABLE` 时核对宿主服务状态。

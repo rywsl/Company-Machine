@@ -254,6 +254,12 @@ export class BrowserMachineRuntime {
     private readonly clock: Clock = new SystemClock(), private readonly matcher?:UiExperienceMatcher,
     private readonly uiHooks?:UiExperienceHooks, private readonly perception?:BrowserPerceptionHost) {}
 
+  // Keep the long-lived authorization callback outside observation's lease,
+  // snapshot and matcher scope.
+  private projection(accountId:string,tabId:string,origin:string,check:()=>Promise<void>) {
+    return this.browser.visualSource!(accountId,tabId,origin,async()=>{await check();return true;});
+  }
+
   private async observation(accountId:string,tabId:string,token:string,origin:string,caller:Context["caller"],
     check:()=>Promise<void>,args:Record<string,unknown>,write:boolean,kind:"session"|"machine",resourceId:string,
     vision?:AttemptBrowserVision,grantVersion?:string){
@@ -261,9 +267,9 @@ export class BrowserMachineRuntime {
     await check();
     const query=perceptionQuery(args.perception);
     const explicit=args.perception!==undefined;
-    const wants=!write&&(query.source!=="browser"||query.frame!==undefined);
+    const wants=!write&&(query.source!=="browser"||query.frame!==undefined||query.since!==undefined);
     const host=wants&&vision&&projectId&&this.browser.visualSource?this.perception:undefined;
-    if(explicit && (write || (query.frame!==undefined&&args.forAnnotation===true) || (wants && !host)))throw failed("BROWSER_PERCEPTION_DENIED","当前任务没有这项画面读取授权");
+    if(explicit && (write || ((query.frame!==undefined||query.since!==undefined)&&args.forAnnotation===true) || (wants && !host)))throw failed("BROWSER_PERCEPTION_DENIED","当前任务没有这项画面读取授权");
     if(!projectId || (!host && !this.matcher && !write && args.forAnnotation!==true)){
       if(write||args.forAnnotation===true)throw failed("UI_EXPERIENCE_SCOPE_REQUIRED","标注需要当前工位的项目授权");
       const page=await this.browser.perform(accountId,tabId,token,{type:"snapshot"});
@@ -278,6 +284,7 @@ export class BrowserMachineRuntime {
     let open=true;
     let initial:{page:BrowserActionResult;document:string;layout?:number[]}|undefined;
     let captured: Uint8Array | undefined;
+    let capturedAt: number | undefined;
     const read=async()=>{
       await check();
       let document="";
@@ -296,11 +303,15 @@ export class BrowserMachineRuntime {
         await check();
         return open;
       });
+      const sampledAt=this.clock.monotonic();
       const bytes=await source.capture();
       await check();
       // Each matcher request still takes a fresh sample. Use its last PNG
       // for fusion, so an unchanged DOM cannot attach an icon to a later image.
-      if(host && !write) captured=Uint8Array.from(bytes);
+      if(host && !write) {
+        captured=Uint8Array.from(bytes);
+        capturedAt=sampledAt;
+      }
       return bytes;
     }:undefined;
     try {
@@ -313,8 +324,9 @@ export class BrowserMachineRuntime {
       const perception=await vision.perception.observe({
         host,scope:Object.freeze({businessSystemId,projectId,unitId,runId:caller.runId,unitRunId:caller.unitRunId,
           kind,resourceId,accountId,tabId,origin}),initial,page:result.page,check,read,grantVersion,captured,
+        capturedAge:capturedAt===undefined?undefined:this.clock.monotonic()-capturedAt,
         incarnation:()=>this.browser.incarnation(accountId,tabId),
-        source:()=>this.browser.visualSource!(accountId,tabId,origin,async()=>{await check();return true;}),
+        source:()=>this.projection(accountId,tabId,origin,check),
       },query,explicit);
       return perception?{...result,perception}:result;
     } finally { open=false; }
@@ -576,11 +588,13 @@ export class BrowserMachineRuntime {
     const trackInteractive = async () => {
       await trackUnitCall(this.db, caller, digest([caller.unitRunId, sessionId, "interactive"]), "interactive");
       await check();
+      vision?.perception.action(accountId,tabId);
     };
     if (op === "browser.session.captcha") {
       const action = parseCaptchaAction(args.action);
       if (!action) throw invalid();
       await trackInteractive();
+      vision?.perception.action(accountId,tabId,true);
       return this.captchaAction({ accountId, tabId, origin, leaseId: digest([caller.unitRunId, sessionId, "captcha"]), check, vision, action });
     }
     const rawAction = args.action && typeof args.action === "object" && !Array.isArray(args.action)
@@ -601,6 +615,7 @@ export class BrowserMachineRuntime {
         await check();
         return result;
       } finally {
+        vision?.perception.action(accountId,tabId);
         await this.browser.release(accountId, tabId, lease.token);
       }
     }
@@ -619,6 +634,7 @@ export class BrowserMachineRuntime {
         const batch = await runBatch(items, this.clock, check, action => this.browser.perform(accountId, tabId, lease.token, action));
         return { batch };
       } finally {
+        vision?.perception.action(accountId,tabId);
         await this.browser.release(accountId, tabId, lease.token);
       }
     }
@@ -637,6 +653,7 @@ export class BrowserMachineRuntime {
       await check();
       return { page };
     } finally {
+      if (!observing && !annotating) vision?.perception.action(accountId,tabId);
       await this.browser.release(accountId, tabId, lease.token);
     }
   }
@@ -749,6 +766,7 @@ export class BrowserMachineRuntime {
     if (op === "machine.browser.captcha") {
       const action = parseCaptchaAction(args.action);
       if (!action) throw invalid();
+      context.vision?.perception.action(accountId,state.tabId,true);
       const result = await this.captchaAction({
         accountId, tabId: state.tabId, origin, leaseId: digest([caller.unitRunId, callId, "captcha"]),
         check: async () => { if (!await callAllowed()) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 检查点已变更"); },
@@ -770,18 +788,27 @@ export class BrowserMachineRuntime {
     if (browserCapabilityOperations.has(capability)) {
       try {
         if (!await callAllowed()) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 检查点已变更");
+        context.vision?.perception.action(accountId,state.tabId);
         const result = await performBrowserCapability(this.browser as ManagedBrowser, accountId, state.tabId, lease.token, capability, args, {
           origins: [origin], allowBrowserScope: capability.startsWith("browser.target.") || capability.startsWith("browser.permission."),
         });
         if (!await callAllowed()) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 检查点已变更");
         return { ...halted(state.reason ?? "page-change"), result };
       } finally {
+        context.vision?.perception.action(accountId,state.tabId);
         await this.browser.release(accountId, state.tabId, lease.token);
       }
     }
     const perform = async (action: BrowserAction) => {
       if (!await active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
-      const result = await this.browser.perform(accountId, state.tabId, lease.token, action);
+      const interactive = action.type!=="snapshot" && action.type!=="waitFor" && action.type!=="captcha";
+      if (interactive) context.vision?.perception.action(accountId,state.tabId);
+      let result: BrowserActionResult;
+      try {
+        result = await this.browser.perform(accountId, state.tabId, lease.token, action);
+      } finally {
+        if (interactive) context.vision?.perception.action(accountId,state.tabId);
+      }
       if (action.type === "navigate") {
         const deadline = this.clock.monotonic() + 4;
         while (this.clock.monotonic() < deadline) {

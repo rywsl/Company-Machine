@@ -1,5 +1,6 @@
 import { crc32, deflateSync } from "node:zlib";
-import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
+import { digestBytes, randomUuid, SystemClock, type Clock } from "./legacy/foundation";
+import { PerceptionLoop, PublicationHistory, type ContinuousPolicy } from "./continuous-perception";
 import { FactoryError } from "./legacy/errors";
 import type { BrowserActionResult } from "./managed-browser";
 import type { VisualSource, BrowserScreenshot } from "./browser-vision";
@@ -29,13 +30,15 @@ type Row = ObjectBox & {
   layer?: string;
   visual?: ObjectBox;
 };
+type FrameInput = {
+  rgb: Uint8Array;
+  width: number;
+  height: number;
+  elements: readonly { role: string; box: number[] | null; publicLabel?: string }[];
+};
 export type BrowserPerceptionSession = {
-  observe(frame: {
-    rgb: Uint8Array;
-    width: number;
-    height: number;
-    elements: readonly { role: string; box: number[] | null; publicLabel?: string }[];
-  }): number;
+  observe(frame: FrameInput): number;
+  advance?(frame: FrameInput, sourceSequence?: number, active?: () => boolean): Promise<number>;
   inspect(
     frame: number,
     source: Source,
@@ -54,6 +57,7 @@ export type BrowserPerceptionSession = {
   close(): void;
 };
 export type BrowserPerceptionHost = {
+  continuous?: ContinuousPolicy;
   authorize(scope: BrowserPerceptionScope, mode: "observe" | "pixels"): Promise<boolean>;
   open(): BrowserPerceptionSession;
 };
@@ -67,6 +71,7 @@ type Context = {
   initial: Observation;
   grantVersion?: string;
   captured?: Uint8Array;
+  capturedAge?: number;
   page: BrowserActionResult;
   read: () => Promise<Observation>;
   check: () => Promise<void>;
@@ -84,8 +89,21 @@ type Session = {
   expires: number;
   latest: number;
   issued: Map<number, number>;
+  history: PublicationHistory;
+  loop?: PerceptionLoop;
+  policy?: ContinuousPolicy;
+  advancing?: Promise<number>;
+  revision: number;
+  ready?: { shape: string; pixels: string; capturedAt: number };
 };
-type Query = { source: Source; viewId?: string; frame?: number; details: boolean; region?: number[] };
+type Query = {
+  source: Source;
+  viewId?: string;
+  frame?: number;
+  details: boolean;
+  region?: number[];
+  since?: { viewId: string; frame: number };
+};
 export type PerceptionAttachment = (image: Uint8Array, width: number, height: number) => BrowserScreenshot;
 // Avoid retaining the capture or the per-request lease through listener closures.
 function listen(visual: VisualSource, host: BrowserPerceptionHost, scope: BrowserPerceptionScope, drop: () => void) {
@@ -124,10 +142,35 @@ export function perceptionQuery(value: unknown, defaultSource: Source = "fused")
     !value ||
     typeof value !== "object" ||
     Array.isArray(value) ||
-    !Object.keys(value).every((k) => ["source", "frame", "viewId", "details", "region"].includes(k))
+    !Object.keys(value).every((k) => ["source", "frame", "viewId", "details", "region", "since"].includes(k))
   )
     throw invalid();
-  const { source = defaultSource, frame, viewId, details = false, region } = value as Record<string, unknown>;
+  const { source = defaultSource, frame, viewId, details = false, region, since } = value as Record<string, unknown>;
+  let previous: Query["since"];
+  if (since !== undefined) {
+    if (
+      !since ||
+      typeof since !== "object" ||
+      Array.isArray(since) ||
+      Object.keys(since).length !== 2 ||
+      !Object.hasOwn(since, "viewId") ||
+      !Object.hasOwn(since, "frame") ||
+      frame !== undefined ||
+      region !== undefined ||
+      details
+    )
+      throw invalid();
+    const ref = since as Record<string, unknown>;
+    if (
+      typeof ref.viewId !== "string" ||
+      !/^[-a-f0-9]{36}$/.test(ref.viewId) ||
+      typeof ref.frame !== "number" ||
+      !Number.isSafeInteger(ref.frame) ||
+      ref.frame < 1
+    )
+      throw invalid();
+    previous = { viewId: ref.viewId, frame: ref.frame };
+  }
   if (
     (source !== "browser" && source !== "vision" && source !== "fused") ||
     typeof details !== "boolean" ||
@@ -147,6 +190,7 @@ export function perceptionQuery(value: unknown, defaultSource: Source = "fused")
     frame: frame as number | undefined,
     viewId: viewId as string | undefined,
     details,
+    ...(previous && { since: previous }),
     ...(region !== undefined && { region: [...(region as number[])] }),
   };
 }
@@ -207,6 +251,13 @@ function encode(rgb: Uint8Array, width: number, height: number) {
 
 const shape = ({ page, document, layout }: Observation) =>
   JSON.stringify([document, page.url, page.viewport, layout, page.elements, page.captcha?.found]);
+const layoutDigest = (observation: Observation) => digestBytes(new TextEncoder().encode(shape(observation)));
+function calibrated({ layout }: Observation) {
+  check(layout?.length === 4 && layout.every(Number.isFinite) && layout[2] > 0 && layout[3] === 1);
+}
+function pixelDigest(input: FrameInput) {
+  return input.width + "x" + input.height + ":" + digestBytes(input.rgb);
+}
 const validRef = (v: string) => typeof v === "string" && /^[brg][0-9_]{1,60}$/.test(v);
 export function presentPerception(
   viewId: string,
@@ -329,7 +380,10 @@ export async function publishPerception(
 // Reading old evidence never refreshes either the native TTL or this idle timer.
 export class BrowserPerceptionPool {
   private readonly sessions = new Map<string, Session>();
-  private readonly pending = new Map<string, { scope: BrowserPerceptionScope; cancelled: boolean }>();
+  private readonly pending = new Map<
+    string,
+    { scope: BrowserPerceptionScope; cancelled: boolean; continuous: boolean }
+  >();
   private closed = false;
   constructor(
     private readonly attach: PerceptionAttachment,
@@ -349,6 +403,8 @@ export class BrowserPerceptionPool {
     if (!s || this.sessions.get(key) !== s) return;
     this.sessions.delete(key);
     clearTimeout(s.timer);
+    s.loop?.stop();
+    s.ready = undefined;
     // Teardown is best effort. A failed native destructor must not strand
     // sibling workspaces or prevent attempt mailbox cleanup.
     s.issued.clear();
@@ -357,11 +413,15 @@ export class BrowserPerceptionPool {
     } catch {
       // This identity was detached above. Continue releasing its native state.
     }
-    try {
-      s.workspace.close();
-    } catch {
-      // No frame can be reached. Retrying a native destructor risks double free.
-    }
+    const close = () => {
+      try {
+        s.workspace.close();
+      } catch {
+        // No frame can be reached. Retrying a native destructor risks double free.
+      }
+    };
+    if (s.advancing) void s.advancing.then(close, close);
+    else close();
   }
   invalidate(unitRunId: string, kind: BrowserPerceptionScope["kind"], resourceId?: string) {
     const matches = (scope: BrowserPerceptionScope) =>
@@ -369,8 +429,106 @@ export class BrowserPerceptionPool {
     for (const task of this.pending.values()) if (matches(task.scope)) task.cancelled = true;
     for (const [key, s] of this.sessions) if (matches(s.scope)) this.drop(key, s);
   }
+  // The operation can target either a session or a Machine bound to this
+  // tab. A sample crossing dispatch cannot stand in for the reaction.
+  action(accountId: string, tabId: string, challenge = false) {
+    for (const task of this.pending.values()) {
+      if (task.continuous && task.scope.accountId === accountId && task.scope.tabId === tabId) task.cancelled = true;
+    }
+    for (const [key, s] of this.sessions) {
+      if (!s.loop || s.scope.accountId !== accountId || s.scope.tabId !== tabId) continue;
+      s.revision++;
+      s.ready = undefined;
+      if (challenge || s.advancing) this.drop(key, s);
+    }
+  }
   private watch(key: string, session: Session, visual: VisualSource, scope: BrowserPerceptionScope) {
     return listen(visual, session.host, scope, () => this.drop(key, session));
+  }
+  private start(key: string, s: Session, visual: VisualSource, document: string) {
+    if (s.loop || !s.host.continuous || !visual.snapshot) return;
+    // Capture only the durable, read-only projection. The foreground Context
+    // owns a short-lived lease, annotated page, and possibly a PNG.
+    s.policy = { ...s.host.continuous };
+    s.loop = new PerceptionLoop(
+      s.policy,
+      () => this.warm(key, s, visual, document),
+      () => this.drop(key, s),
+    );
+    s.loop.start();
+  }
+  private async warm(key: string, s: Session, visual: VisualSource, document: string) {
+    if (this.pending.has(key)) return;
+    const revision = s.revision;
+    const active = () => {
+      if (
+        this.closed ||
+        this.sessions.get(key) !== s ||
+        this.clock.monotonic() >= s.expires ||
+        !s.policy ||
+        s.policy.intervalMs !== s.host.continuous?.intervalMs ||
+        s.policy.maxAgeMs !== s.host.continuous.maxAgeMs
+      )
+        throw expired();
+      return s.revision === revision;
+    };
+    const guard = async () => {
+      if (!active()) return false;
+      await visual.check(true);
+      if ((await s.host.authorize(s.scope, "observe")) !== true) throw denied();
+      if (visual.currentDocument && (await visual.currentDocument()) !== document) throw expired();
+      return active();
+    };
+    const snapshot = async () => {
+      const shot = await visual.snapshot!();
+      if (shot.document !== document || shot.page.captcha?.found || new URL(shot.page.url).origin !== s.scope.origin)
+        throw expired();
+      calibrated(shot);
+      return shot;
+    };
+    if (!(await guard()) || this.pending.has(key)) return;
+    const before = await snapshot();
+    const layout = layoutDigest(before);
+    if (!(await guard()) || this.pending.has(key)) return;
+    const capturedAt = this.clock.monotonic();
+    const bytes = await visual.capture(true);
+    if (!(await guard())) return;
+    const after = await snapshot();
+    if (!(await guard())) return;
+    if (layoutDigest(after) !== layout) {
+      s.ready = undefined;
+      return;
+    }
+    const data = rgbFrame(bytes, before.page);
+    const pixels = pixelDigest(data);
+    if (s.ready?.shape === layout && s.ready.pixels === pixels) {
+      s.ready.capturedAt = capturedAt;
+      return;
+    }
+    s.ready = undefined;
+    if (this.pending.has(key)) return;
+    const frame = await this.advance(s, data, active);
+    if (!(await guard())) return;
+    const view = s.workspace.inspect(frame, "fused", false);
+    presentPerception(s.id, frame, { source: "fused", details: false }, view, data.elements.length);
+    if (!visual.currentDocument) await snapshot();
+    if (!(await guard())) return;
+    // Only foreground publications may grant a frame for later pixel reads.
+    if (view.quality === "exact") s.ready = { shape: layout, pixels, capturedAt };
+  }
+  private async advance(s: Session, data: FrameInput, active?: () => boolean) {
+    let frame: number;
+    if (active && s.workspace.advance) {
+      s.advancing = s.workspace.advance(data, undefined, active);
+      try {
+        frame = await s.advancing;
+      } finally {
+        s.advancing = undefined;
+      }
+    } else frame = s.workspace.observe(data);
+    check(Number.isSafeInteger(frame) && frame > s.latest);
+    s.latest = frame;
+    return frame;
   }
   close() {
     this.closed = true;
@@ -384,10 +542,11 @@ export class BrowserPerceptionPool {
   }
   async observe(ctx: Context, q: Query, explicit: boolean) {
     const { host, scope, initial, page } = ctx;
+    const started = this.clock.monotonic();
     const key = JSON.stringify(scope);
     if (this.closed) throw expired();
     if (this.pending.has(key)) throw new FactoryError("BROWSER_PERCEPTION_BUSY", "上一次观察尚未结束");
-    const task = { scope, cancelled: false };
+    const task = { scope, cancelled: false, continuous: !!host.continuous };
     this.pending.set(key, task);
     let s = this.sessions.get(key);
     let rejectedQuery = false;
@@ -406,6 +565,10 @@ export class BrowserPerceptionPool {
         this.drop(key, s);
         s = undefined;
       }
+      if (s?.loop) {
+        await s.loop.settle();
+        if (!valid()) throw expired();
+      }
       await ctx.check();
       if (!(await grant("observe"))) {
         this.drop(key, s);
@@ -418,7 +581,8 @@ export class BrowserPerceptionPool {
         throw denied();
       }
       const incarnation = await ctx.incarnation();
-      const generation = JSON.stringify([incarnation, initial.document, ctx.grantVersion]);
+      const policy = host.continuous && { ...host.continuous };
+      const generation = JSON.stringify([incarnation, initial.document, ctx.grantVersion, policy]);
       if (s && s.generation !== generation) {
         this.drop(key, s);
         s = undefined;
@@ -439,6 +603,8 @@ export class BrowserPerceptionPool {
         if (!(await grant("observe")) || (q.region && !(await grant("pixels")))) throw denied();
         if ((await ctx.incarnation()) !== incarnation) throw expired();
         await ctx.check();
+        if (policy?.intervalMs !== host.continuous?.intervalMs || policy?.maxAgeMs !== host.continuous?.maxAgeMs)
+          throw expired();
         if (publishing) {
           // Same-origin reload during inference or encoding keeps the same target.
           const current = visual.currentDocument ? await visual.currentDocument() : (await ctx.read()).document;
@@ -449,16 +615,47 @@ export class BrowserPerceptionPool {
       await guard();
       // A fresh acquisition is bracketed by two authorized layout snapshots.
       // A reread only verifies the current document, never takes a screenshot.
-      const bytes = q.frame === undefined ? (ctx.captured ?? (await visual.capture())) : undefined;
-      const after = await ctx.read();
-      if (
-        after.document !== initial.document ||
-        after.page.captcha?.found ||
-        new URL(after.page.url).origin !== scope.origin ||
-        (bytes && shape(after) !== shape(initial))
-      )
-        throw expired();
-      await guard();
+      const current = q.frame === undefined;
+      const continuous = current && visual.snapshot && policy;
+      const layout = continuous ? layoutDigest(initial) : undefined;
+      let capturedAt = started;
+      let precomputed = false;
+      const verify = async () => {
+        const after = await ctx.read();
+        if (
+          after.document !== initial.document ||
+          after.page.captcha?.found ||
+          new URL(after.page.url).origin !== scope.origin ||
+          (current && shape(after) !== shape(initial))
+        )
+          throw expired();
+        await guard();
+      };
+      let bytes: Uint8Array | undefined;
+      if (continuous && s?.ready && s.ready.shape === layout) {
+        // Pixels can still match after the native frame itself has aged out.
+        // Reacquire instead of promoting degraded or evicted evidence.
+        processing = true;
+        try {
+          if (s.workspace.inspect(s.latest, "fused", false).quality !== "exact") s.ready = undefined;
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== "MCU_EXPIRED") throw error;
+          s.ready = undefined;
+        }
+        processing = false;
+      }
+      if (continuous && s?.ready && !ctx.captured && s.ready.shape === layout) {
+        await verify();
+        if (s.ready && (this.clock.monotonic() - s.ready.capturedAt) * 1000 <= continuous.maxAgeMs) {
+          capturedAt = s.ready.capturedAt;
+          precomputed = true;
+        }
+      }
+      if (!precomputed) {
+        capturedAt = ctx.captured ? started - (ctx.capturedAge ?? 0) : this.clock.monotonic();
+        if (current) bytes = ctx.captured ?? (await visual.capture());
+        await verify();
+      }
       processing = true;
       if (!s) {
         if (!bytes) throw expired();
@@ -476,40 +673,105 @@ export class BrowserPerceptionPool {
           expires: 0,
           latest: 0,
           issued: new Map(),
+          history: new PublicationHistory(),
+          revision: 0,
           releases: () => {},
         };
         s = session;
         this.sessions.set(key, s);
         this.renew(key, s);
         session.releases = this.watch(key, session, visual, scope);
+        if (continuous && (this.clock.monotonic() - capturedAt) * 1000 > continuous.maxAgeMs) {
+          // Opening a cold model may take longer than the freshness budget.
+          // Keep the authorized workspace and sample again under current grants.
+          processing = false;
+          await guard(true);
+          if (ctx.captured) {
+            // The icon matcher bound its annotations to that particular PNG.
+            rejectedQuery = true;
+            throw expired();
+          }
+          capturedAt = this.clock.monotonic();
+          bytes = await visual.capture();
+          await verify();
+          processing = true;
+        }
       }
-      let frame = q.frame;
+      let frame = current ? s.latest : q.frame;
+      let pixels: string | undefined;
+      let elementCount = initial.page.elements?.length ?? 0;
       if (bytes) {
-        const layout = initial.layout;
-        check(layout?.length === 4 && layout.every(Number.isFinite) && layout[2] > 0 && layout[3] === 1);
+        calibrated(initial);
         const data = rgbFrame(bytes, initial.page);
-        frame = s.workspace.observe(data);
-        check(Number.isSafeInteger(frame) && frame > s.latest);
-        s.latest = frame;
-        s.issued.set(frame, data.elements.length);
-        if (s.issued.size > 128) s.issued.delete(s.issued.keys().next().value!);
-        this.sessions.delete(key);
-        this.sessions.set(key, s);
-        this.renew(key, s);
+        elementCount = data.elements.length;
+        pixels = continuous ? pixelDigest(data) : undefined;
+        if (s.ready && pixels && s.ready.shape === layout && s.ready.pixels === pixels) precomputed = true;
+        else {
+          s.ready = undefined;
+          frame = await this.advance(s, data, continuous ? valid : undefined);
+        }
       }
       if (frame === undefined || !valid()) throw expired();
-      // Native calls are synchronous. Check once more after inference, then
-      // re-read the requested version following the final reclamation sweep.
+      // Check once more after inference, then re-read the requested version
+      // following the final reclamation sweep.
       processing = false;
       await guard(true);
       processing = true;
       const view = s.workspace.inspect(frame, q.source, q.details);
-      const result = presentPerception(s.id, frame, q, view, s.issued.get(frame), bytes ? page : undefined);
-      return await publishPerception(result, q.region, s.workspace, () => guard(true), valid, this.attach);
+      const result = presentPerception(
+        s.id,
+        frame,
+        q,
+        view,
+        current ? elementCount : s.issued.get(frame),
+        current ? page : undefined,
+      );
+      if (continuous) {
+        processing = false;
+        await guard(true);
+        processing = true;
+      }
+      const published = await publishPerception(result, q.region, s.workspace, () => guard(true), valid, this.attach);
+      if (!valid()) throw expired();
+      const now = this.clock.monotonic();
+      const ageMs = (now - capturedAt) * 1000;
+      if (continuous && (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > continuous.maxAgeMs)) {
+        s.ready = undefined;
+        rejectedQuery = true;
+        throw expired();
+      }
+      if (current) {
+        if (layout && pixels && !ctx.captured && view.quality === "exact" && q.source === "fused")
+          s.ready = { shape: layout, pixels, capturedAt };
+        s.issued.set(frame, elementCount);
+        if (s.issued.size > 128) s.issued.delete(s.issued.keys().next().value!);
+        this.sessions.delete(key);
+        this.sessions.set(key, s);
+        this.renew(key, s);
+        this.start(key, s, visual, initial.document);
+      }
+      return s.history.publish(
+        published,
+        q.since,
+        continuous
+          ? {
+              ageMs,
+              waitMs: (now - started) * 1000,
+              precomputed,
+            }
+          : undefined,
+      );
     } catch (error) {
       const code = error instanceof Error ? error.message : "";
       if (error instanceof FactoryError && error.code === "BROWSER_PERCEPTION_INVALID") throw error;
-      if (["MCU_EXPIRED", "MCU_EXACT_UNAVAILABLE", "MCU_MEDIA_SKIPPED"].includes(code)) throw expired();
+      if (["MCU_EXPIRED", "MCU_EXACT_UNAVAILABLE", "MCU_MEDIA_SKIPPED"].includes(code)) {
+        if (task.continuous && q.frame === undefined) this.drop(key, s);
+        throw expired();
+      }
+      if (task.cancelled) {
+        this.drop(key, s);
+        throw expired();
+      }
       if (!rejectedQuery) this.drop(key, s);
       if (
         !explicit &&

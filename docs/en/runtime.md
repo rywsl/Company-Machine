@@ -67,6 +67,12 @@ Synchronous and asynchronous hosts can enable desktop observations through `desk
 
 In scripts, import `desktopSurface` from `machine.mjs`. Bind the target with `const desk = desktopSurface(surfaceId)`, call `await desk.observe()` and take `viewId` and `frame` from the returned `perception`. Use `await desk.observe({viewId, frame, details: true})` to reread details without a new capture. Adding a `region` crop requires separate pixel access. Coordinates and attachment paths follow the browser perception conventions.
 
+### Using V6.1 prepared pages and incremental reads
+
+The host can opt a source into continuous perception with `continuous: { intervalMs: 100, maxAgeMs: 300 }`. After the first authorized observation, the workspace prepares read-only pages until expiry or revocation. Scripts cannot start sampling by setting a cadence.
+
+Pass the last published cursor to `await desk.observe({ since: { viewId, frame } })` or the equivalent browser call. When `perception.delta` is present, read changed rows in `changes` order and apply the rotated references in `retained`. Otherwise use the returned full page. Request details and crops separately against the original frame. The optional `timing` reports capture age, request wait and reuse. Recheck the target before acting and verify the business outcome independently of any visual change. See the [perception contract](../../spec/system/browser-machines.md).
+
 If the host supports full-frame comparison, the second of two consecutive successful fresh observations may include `perception.pixelChange` when both frames are exact and share the same view and dimensions. Its `previousFrame` identifies the preceding fresh observation. A `status` of `unchanged` means the RGB values match even if the model detected a different number of controls. A status of `changed` means pixels differ. Check the expected outcome separately before declaring an action successful. Replays do not participate in comparisons. Treat a missing field or an `unknown` status as inconclusive.
 
 History is scoped to the attempt, surface, connection and grant generation. Start with a fresh observation when a script takes over. On `DESKTOP_PERCEPTION_EXPIRED`, request a fresh frame. On `DESKTOP_PERCEPTION_DENIED`, stop reading. For `DESKTOP_PERCEPTION_BUSY`, wait for the previous read to finish. Check request arguments for `DESKTOP_PERCEPTION_INVALID` and host availability for `DESKTOP_PERCEPTION_UNAVAILABLE`.

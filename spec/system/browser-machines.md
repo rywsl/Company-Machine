@@ -47,6 +47,10 @@
 - 实现：`backend/src/browser-machine.ts#parseBrowserMachinePublication`
 - 实现：`backend/src/browser-vision.ts#AttemptBrowserVision`
 - 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
+- 实现：`backend/src/continuous-perception.ts#ContinuousPolicy`
+- 实现：`backend/src/continuous-perception.ts#PublicationTiming`
+- 实现：`backend/src/continuous-perception.ts#PerceptionLoop`
+- 实现：`backend/src/continuous-perception.ts#PublicationHistory`
 - 实现：`backend/src/browser-perception.ts#BrowserPerceptionScope`
 - 实现：`backend/src/browser-perception.ts#BrowserPerceptionHost`
 - 实现：`backend/src/browser-perception.ts#BrowserPerceptionSession`
@@ -129,7 +133,7 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 
 `observe` 使用 `screenshot:true` 时返回本次尝试的私有附件和 `coordinateSpace`。附件路径相对 `MAO_OPERATOR_MAILBOX`。视口与局部截图用 `origin`、`viewportCss`、`imagePixels`、`cssPerImagePixel` 描述坐标空间。验证扫描仅保留必要的可见状态、提示、区域与视口，普通动作不得越过验证暂停。
 
-普通 `browser.session.observe` 和暂停中的 `machine.browser.observe` 保留原有 `page` 和调用状态。邮箱参数 `perception` 可含 `source`、`viewId`、`frame`、`details`、`region`。SDK 的 `browserPage(target).observe(perception?)` 返回完整响应，`snapshot()` 仍只取 `page`。原有截图、监听和独立研究会话不使用此参数。
+普通 `browser.session.observe` 和暂停中的 `machine.browser.observe` 保留原有 `page` 和调用状态。邮箱参数 `perception` 可含 `source`、`viewId`、`frame`、`details`、`region`、`since`。SDK 的 `browserPage(target).observe(perception?)` 返回完整响应，`snapshot()` 仍只取 `page`。原有截图、监听和独立研究会话不使用此参数。
 
 | 读取方式 | 返回范围 |
 |---|---|
@@ -142,6 +146,15 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 感知结果包含 `viewId`、`frame`、`epoch`、`source`、`width`、`height`、`quality`、`retained`、`keyframes` 和最多 512 项 `objects`。每项的 `agreement` 表示单路证据、空间对应、冲突或歧义。新观察中的结构对象可用 `index` 对应 `page.elements`，同时取得该项已核准的 `annotations`。纯视觉对象不绑定网页下标。对象和细节均为 `can_act: false`，不签发输入权限。
 
 授权卡提交 `projectId`、`authorizationId` 和 `actions`。控件按 `id`、`name` 标识，可用 `role` 或 `selector` 消除歧义。卡片只向用户提供操作标识和展示名，厂长在后续快照读取 `cardReceipt`。
+
+### V6.1 连续观察和增量页
+
+可信宿主可在各自的 `desktopPerception`、`browserPerception` 中配置 `continuous: { intervalMs, maxAgeMs }`。两个值均为 1 至 60000 的整数毫秒，分别约束采集间隔和交付时的画面年龄。脚本无法修改两个字段。未配置时保留按请求采集。支持预生成的会话返回 `timing.ageMs`、`timing.waitMs` 和 `timing.precomputed`，分别表示本地采集至交付耗时、请求等待和是否复用就绪观察。冷启动过期可在同次授权内重采一次。已经参与图标匹配的旧图像不能换成新图作证。
+
+在新观察中传入 `since: {viewId, frame}`，请求相对上一次成功交付的普通精确页的变化。禁止同时指定复读帧、区域或详情。只在来源、视图、代次、尺寸和基准一致时返回 `delta`。重绑、降质、含经验标注、同帧修订或基准不匹配时返回完整结果。同帧内容更改后，旧游标无法区分修订，直到下一帧先返回完整结果才能重新建立基准。后台采集、保留帧复读和像素裁片不能成为增量基准。
+
+- `delta.previous` 是基准帧编号，`count` 是当前页总行数。`changes` 按 `objects` 的返回顺序给出当前槽位 `index` 和 `added`、`changed` 或 `text_changed`，后者仅表示其他字段相同且公开文本变化。删减行按总数截短。
+- `unchangedObjects` 统计内容相同的行。`retained` 中的 `[index, ref]` 给出这些行已轮换的当前引用。重建时先应用新行和引用，再将未变化行的父引用按原父槽位更新。`invalidated` 列出旧引用已不存在的原槽位。槽位仅用于压缩展示，不承诺跨帧身份。感知结果始终只读。
 
 ## 5. 行为
 
@@ -255,6 +268,12 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 
 9. 已启用误检反馈的宿主在每次有经验授权的最新精确观察中都会收到候选列表，包括撤销最后一条已验证记录后的空数组。宿主据此释放已失效的匹配轨迹。MAO 不采纳基于空列表的任何返回命中。写入前的复核、历史帧、区域裁片、未授权会话以及旧版匹配器不触发空列表通知。
 
+### V6.1 持续感知的生命周期
+
+一次成功的授权观察启动当前工作区的独立定时采集。每个工作区只允许一个在途采集，前台访问等待正在执行的采集结束。后台推进观察和完整有效页投影，不发放帧引用、不读取经验、不延长空闲期。前台仍复查有效质量、授权、文档和发布范围。撤销或关闭先摘除旧会话并唤醒等待读者，原生计算归还后再释放资源。迟到结果不得覆盖新工作区。
+
+桌面用来源序号辨别缺帧。仅连续、同尺寸、逐帧 RGB 摘要相同的采集可跳过重复编码。真正跳号切断关联，缺少支持的旧会话需要重建。浏览器通过授权的只读视口通道重新核对布局、标签实例、文档、来源和验证码。后台不持有短期动作租约，动作派发会使跨动作采集失效。屏幕变化不能证明业务成功，操作仍须当前租约和动作前核验。
+
 ## 6. 错误
 
 `DESKTOP_PERCEPTION_INVALID` 表示桌面请求或区域不合法，`DESKTOP_PERCEPTION_DENIED` 表示未安装服务或缺少授权。收到 `DESKTOP_PERCEPTION_EXPIRED` 时重新观察，不得以新帧顶替旧证据。`DESKTOP_PERCEPTION_BUSY` 表示同一桌面正在读取或池已满。`DESKTOP_PERCEPTION_UNAVAILABLE` 表示采集、格式或原生处理故障，调用方看不到内部诊断。工位已停止时沿用 `AUTHORED_MACHINE_CALL_ENDED`。
@@ -274,6 +293,33 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 浏览器会话已撤销、Machine 授权已结束或检查点已变化时，原有会话和 Machine 错误继续生效。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/continuous-perception.test.ts#incremental reads only compare the last compatible published page and rotate current aliases`
+- 验收：`backend/tests/continuous-perception.test.ts#expired views, annotations and incomplete pages cannot produce a misleading delta`
+- 验收：`backend/tests/continuous-perception.test.ts#the perception loop bounds concurrent captures and releases waiters when revoked`
+- 验收：`backend/tests/continuous-perception.test.ts#failed capture stops scheduling and untrusted cadence is rejected`
+- 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous prewarms effective pages without issuing unpublished frames`
+- 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous keeps real source gaps across identical captures`
+- 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous retires unsequenced legacy sessions and keeps default reads synchronous`
+- 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous refreshes cold starts and stale or evicted effective pages once`
+- 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous refresh never reuses an expired grant after slow initialization`
+- 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous serializes requests against native inference and defers native disposal`
+- 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous cancels pending capture on scope grant size or policy change`
+- 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous idle time never renews from polling or replay`
+- 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous refuses guest policy injection and suppresses deltas under experience grants`
+- 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous keeps rejected or revoked first frames out of history`
+- 验收：`backend/tests/desktop-continuous.test.ts#desktop continuous never publishes a degraded or revoked prewarm as a fresh hit`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#browser continuous sampling warms fused pages, compares every pixel and never retains request leases`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#browser precomputation never becomes the since baseline until published`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#browser dispatch isolates tabs and discards a capture crossing an action or a layout change`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#browser background stops on grant, visual source, tab or document change and never renews idle expiry`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#cancelling browser inference detaches readers, forbids stale merges and closes after the worker settles`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#browser dispatch cancels in-flight native advances and retires that workspace`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#browser since rejects malformed cursors, retained or detail requests and guest policy controls`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#browser cold open refreshes stale pixels without recycling the workspace or rebinding matcher evidence`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#browser stale inference is not issued and degraded pages cannot renew a ready snapshot`
+- 验收：`backend/tests/browser-continuous-perception.test.ts#browser policy withdrawal stops sampling and a synchronous host stays on demand`
+- 验收：`backend/tests/operator-machine-client.test.ts#desktop SDK forwards the previous published cursor without switching surfaces`
 
 - 验收：`backend/tests/desktop-perception.test.ts#desktop replays pinned vision frames and exact pixel crops without recapture`
 - 验收：`backend/tests/desktop-perception.test.ts#desktop compares fresh exact pixels independently of changing object counts and replay`

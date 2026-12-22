@@ -99,6 +99,9 @@
 | `backend/tests/operator-experience-review.test.ts` | 厂长巡检开关与恢复、逐次取消、空闲跳过、业务变更唤醒与打印产物回执 |
 | `backend/tests/operator-machine-client.test.ts` | 已安装 SDK 的单次交付、回执和退避、分片校验、浏览器会话和批处理调用。通过真实文件邮箱核对原会话与暂停 Machine 的完整观察、历史复读、快照兼容及完成后拒绝，另核对桌面标注依据、纠正、撤销和九种语言的权限说明 |
 | `backend/tests/desktop-mailbox.test.ts` | Operator 真实文件邮箱和模拟桌面源，覆盖授权范围、精确附件、脚本交接、任务失效与邮箱销毁 |
+| `backend/tests/continuous-perception.test.ts` | 核对单飞调度、撤销唤醒、过期拒绝、增量基准和引用轮换 |
+| `backend/tests/desktop-continuous.test.ts` | 核对桌面预热、精确同帧、缺帧、授权、冷启动、过期、收回和经验范围 |
+| `backend/tests/browser-continuous-perception.test.ts` | 核对浏览器持续融合、动作隔离、只读快照、撤权、冷启动、增量读取和无头页面观察 |
 | `backend/tests/desktop-perception.test.ts` | 模拟 RGB 源和原生会话，核对帧序、来源、回收、尺寸变化、降质拒绝、撤权、并发、像素及诊断隔离，验证连续新观察的像素比较独立于控件数量和历史复读 |
 | `backend/tests/desktop-perception-experience.test.ts` | 模拟桌面会话，核对最新精确帧的已展示引用、经验写入权限、核准修订回填与宿主证据隔离。覆盖误检预筛、跳过项的修订复核、伪造命中、缓存副本隔离、误检隐藏、冲突与容器保护、教学限制、撤销竞争、空列表通知、256 与 257 条记录的边界、原始像素和历史复读 |
 | `backend/tests/desktop-experience-operator.test.ts` | 经 Operator 调用同步和异步 SQLite，核对桌面候选与审核、误检隐藏与更正恢复、修订和撤销、跨尝试复用与旧帧拒绝，以及授权归属和来源隔离 |

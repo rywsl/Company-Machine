@@ -1,6 +1,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BrowserPerceptionPool, type PerceptionAttachment } from "./browser-perception";
+import type { BrowserActionResult } from "./managed-browser";
 import { DesktopPerceptionPool } from "./desktop-perception";
 import { randomUuid } from "./legacy/foundation";
 import { FactoryError } from "./legacy/errors";
@@ -18,9 +19,10 @@ export type VisualCapture = {
   captcha?: CaptchaScan;
 };
 export type VisualSource = {
-  check():Promise<void>;
+  check(background?: true):Promise<void>;
   currentDocument?():Promise<string>;
-  capture():Promise<Uint8Array>;
+  snapshot?():Promise<{page:BrowserActionResult; document:string; layout?:readonly number[]}>;
+  capture(background?: true):Promise<Uint8Array>;
   captureWithCaptcha?(options?: { region?: "captcha" }):Promise<VisualCapture>;
   subscribe(consumer:FrameConsumer,signal:AbortSignal):Promise<unknown>;
   onAccessChange(recheck:()=>void):()=>void;

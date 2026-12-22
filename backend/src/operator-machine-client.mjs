@@ -213,7 +213,7 @@ export function desktopSurface(surfaceId) {
     async observe(perception) {
       if (perception === undefined) return request("desktop.observe", { surfaceId });
       if (!record(perception)
-        || Object.keys(perception).some(key => !["source", "viewId", "frame", "details", "region"].includes(key))
+        || Object.keys(perception).some(key => !["source", "viewId", "frame", "details", "region", "since"].includes(key))
         || (perception.source !== undefined && perception.source !== "vision")) throw invalid();
       return request("desktop.observe", { surfaceId, perception });
     },

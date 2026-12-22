@@ -379,6 +379,20 @@ test("desktop SDK binds read-only observations and retained crops to one host su
   expect(output.result).toEqual({ frame: 17 });
 });
 
+test("desktop SDK forwards the previous published cursor without switching surfaces", { timeout: 15_000 }, async () => {
+  const since = { frame: 17, viewId: "11111111-1111-4111-8111-111111111111" };
+  const output = await guest(`
+    import { desktopSurface } from "./machine.mjs";
+    const {perception} = await desktopSurface("cad").observe({since: ${JSON.stringify(since)}});
+    script.finish({ status: "completed", result: { previous: perception.delta.previous } });
+  `, request => {
+    expect(request.op).toBe("desktop.observe");
+    expect(request.args).toEqual({surfaceId:"cad",perception:{since}});
+    return {perception:{delta:{previous:17}}};
+  });
+  expect(output.result).toEqual({previous:17});
+});
+
 test("desktop SDK binds annotation edits to displayed references and revokes by revision", { timeout: 15_000 }, async () => {
   const seen: CtlRequest[] = [];
   const surfaceId = "cad";

@@ -819,15 +819,36 @@ export class ManagedBrowser {
     this.checkProjectionAccess(accountId,tabId);
     if (!await allowed()) throw denied();
     const incarnation=await this.incarnation(accountId,tabId);
-    const within=async()=>{
+    const checkBackground=()=>{
+      const key=this.key(accountId,tabId);
+      const lease=this.leases.get(key);
+      if (unrestricted || this.nativeHandoffs.has(key) ||
+          (lease && (lease.owner.kind==="human" || lease.owner.kind==="captcha") &&
+            lease.expiresAt>this.clock.now().getTime())) throw denied();
+    };
+    const within=async(background?:true)=>{
       this.checkProjectionAccess(accountId,tabId);
       if (!await allowed()) throw denied();
       const target=await this.resolveTarget(accountId,tabId);
       if (target.info.targetId !== incarnation || (!unrestricted && new URL(target.info.url).origin !== origin)) throw denied();
+      if (background) checkBackground();
       return target;
     };
     return {
-      check:async()=>{await within();},
+      check:async background=>{await within(background);},
+      // Read-only projection of the granted document. A foreground action owns
+      // its own lease and never competes with a background lease for the tab.
+      snapshot:()=>this.serial(accountId,tabId,async()=>{
+        const {chrome,sessionId}=await within(true);
+        let document="";
+        const {layout,...page}=await browserPageAction(chrome,sessionId,
+          {type:"snapshot",geometry:true,layout:true},[origin],1,false,false,async frame=>{
+            if(new URL(frame.url).origin!==origin || !frame.loaderId)throw denied();
+            document=frame.loaderId;
+          });
+        await within(true);
+        return {page:{...page,url:publicAddress(page.url)},document,layout};
+      }),
       currentDocument:async()=>{
         const {chrome,sessionId}=await within();
         const {frameTree}=await chrome.send("Page.getFrameTree",{},sessionId);
@@ -835,8 +856,8 @@ export class ManagedBrowser {
         if(!loaderId || (!unrestricted && new URL(url).origin!==origin))throw denied();
         return loaderId as string;
       },
-      capture:()=>this.serial(accountId,tabId,async()=>{
-        const {chrome,sessionId}=await within();
+      capture:background=>this.serial(accountId,tabId,async()=>{
+        const {chrome,sessionId}=await within(background);
         const document=async()=>{
           const {frameTree}=await chrome.send("Page.getFrameTree",{},sessionId);
           const frame=frameTree.frame;
@@ -853,6 +874,7 @@ export class ManagedBrowser {
           const {data}=await chrome.send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false},sessionId);
           if (before!==await document() || navigated || !await allowed()) throw denied();
           this.checkProjectionAccess(accountId,tabId);
+          if (background) checkBackground();
           return Buffer.from(data,"base64");
         } finally {unlisten();}
       }),

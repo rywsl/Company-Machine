@@ -24,6 +24,19 @@
 | 集成 | 外部请求与运行关联，事件按订阅范围投递。请求、运行、投递各有独立标识和重试记录。 | [入站](../backend/src/ingress.ts) · [出站](../backend/src/delivery-webhooks.ts) · [操作面板](../frontend/src/components/WorkareaIntegrations.tsx) |
 | 迁移 | 编排归档按成员和资源恢复。平台备份另有验证和隔离要求。 | [传输与回填](../backend/src/archive-transfer.ts) · [多业务包](../backend/src/business-bundle.ts) · [平台备份](../backend/src/platform-backup.ts) |
 
+## MCU V6.1 持续感知
+
+可信宿主可以分别为[桌面会话池](../backend/src/desktop-perception.ts)与[浏览器会话池](../backend/src/browser-perception.ts)开启持续观察。首次成功观察后，[调度器](../backend/src/continuous-perception.ts)在 Agent 思考期间按授权范围重新采集。相邻画面未变时刷新核实时间，变化时由 MCU 推进视觉模型与拓扑，提前生成桌面的视觉页或浏览器的融合页。未开启该策略时继续按调用采集。
+
+| 环节 | MAO 的责任 |
+| --- | --- |
+| 采集 | 一次只处理一张画面。桌面保留真实缺帧，浏览器核对授权、标签实例、文档、视口与来源 |
+| 发布 | 复核证据与画面年龄。后台不对外发放帧号，前台可选择读取相对上次交付的公开变化 |
+| 操作 | 增量引用保持只读。动作前重验授权和目标，派发使跨动作采样失效。首次画面反应不能替代独立业务回执 |
+| 停止 | 先撤回访问并唤醒等待者，迟到结果不得合并。采集不刷新空闲期，原生任务归还后再释放工作区 |
+
+[接口规范和验收](../spec/system/browser-machines.md)说明 `continuous`、`since`、计时和撤权规则。[运行指南](zh-CN/runtime.md)说明如何读取变化。原生推理、同帧共享编码、专家预算和动作时间线的设计位于 MCU 仓库的 `docs/v61.md`。
+
 ## Registry 的边界
 
 业务系统可通过 [Registry 运行路由](../backend/src/registry-run-route.ts)和[内核桥接](../backend/src/business-kernel-bridge.ts)关联版本化产线。Line、Station、Job、Bean 和 MRL 属于该执行体系。诊断前先确定运行路由，再查看对应的记录。业务图中的 Machine 工具调用沿 Operator 会话和生产证明追踪。
