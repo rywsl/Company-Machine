@@ -35,7 +35,7 @@
 | 操作 | 增量引用保持只读。动作前重验授权和目标，派发使跨动作采样失效。首次画面反应不能替代独立业务回执 |
 | 停止 | 先撤回访问并唤醒等待者，迟到结果不得合并。采集不刷新空闲期，原生任务归还后再释放工作区 |
 
-[接口规范和验收](../spec/system/browser-machines.md)说明 `continuous`、`since`、计时和撤权规则。[运行指南](zh-CN/runtime.md)说明如何读取变化。原生推理、同帧共享编码、专家预算和动作时间线的设计位于 MCU 仓库的 `docs/v61.md`。
+[接口规范和验收](../spec/system/browser-machines.md)说明 `continuous`、`since`、计时和撤权规则。[运行指南](zh-CN/runtime.md)说明如何读取变化。原生推理、同帧共享编码、专家预算和动作时间线的设计见 [MCU V6.1 持续感知架构](https://github.com/rywsl/mao-computer-use-runtime/blob/main/docs/v61.md)。
 
 ## Registry 的边界
 
