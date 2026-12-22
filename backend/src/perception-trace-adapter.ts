@@ -19,7 +19,12 @@ export function traceTool(trace: PerceptionTrace | undefined, toolCallId: string
   const markAction: MarkAction = (stage, actionId, point) => {
     trace.sample(() => trace.mark(stage, point, { toolCallId, actionId }));
   };
-  return { markAction, finish: () => trace.sample(() => trace.mark("T7", localPoint(), { toolCallId })) };
+  const settled = (status: string) => trace.sample(() => trace.settled(toolCallId, localPoint(), status));
+  const finish = (status = "returned", accepted = false) => {
+    if (accepted) trace.sample(() => trace.accepted(toolCallId, localPoint()));
+    else settled(status);
+  };
+  return { markAction, settled, finish };
 }
 
 function taskKey(scope: PerceptionRuntimeScope) {

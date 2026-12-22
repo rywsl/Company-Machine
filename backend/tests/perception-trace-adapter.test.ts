@@ -3,11 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AttemptBrowserVision } from "../src/browser-vision";
+import { executionCapabilities } from "../src/execution-capabilities";
 import { withPerceptionTurn, invokePerception } from "../src/operator-perception";
 import { PerceptionEventService, SyncPerceptionEventStore } from "../src/perception-events";
-import { PerceptionRuntime } from "../src/perception-runtime";
+import { PerceptionRuntime, type PerceptionRuntimeSession } from "../src/perception-runtime";
 import { MAO_TRACE_CLOCK, PerceptionTraceAdapter } from "../src/perception-trace-adapter";
-import { ManagedDatabase } from "../src/sqlite";
+import { SqliteStore } from "../src/db";
+import { createUnitRunOwner } from "../src/unit-run-owner";
 
 const scope = {
   businessSystemId: "business", projectId: "project", unitId: "unit", runId: "run", unitRunId: "attempt", attempt: 1,
@@ -15,9 +17,20 @@ const scope = {
 const now = () => ({ atMs: performance.now(), clockDomain: MAO_TRACE_CLOCK });
 const event = (perceptionTrace: object) => ({ type: "raw" as const, metadata: { perceptionTrace } });
 
-test("perception adapter joins Harness and runtime through a real execution control", async () => {
-  const db = new ManagedDatabase(":memory:");
+function fixture(execute: PerceptionRuntimeSession["execute"]) {
   const root = mkdtempSync(join(tmpdir(), "mao-trace-"));
+  const path = join(root, "trace.sqlite");
+  const store = new SqliteStore(path, path);
+  const { db } = store;
+  const { id: businessSystemId } = store.createBusinessSystem({ name: "Trace" });
+  const project = store.createIntake({ business_system_id: businessSystemId, name: "Trace", skip_default_units: true });
+  const unit = store.createBusinessUnit({ businessSystemId, projectId: project.id, id: "tester", name: "Test",
+    kind: "operator", status: "ready", metadata: {} });
+  const run = store.createBusinessRun(businessSystemId)!;
+  const owner = createUnitRunOwner();
+  const attempt = store.claimUnitRun(run.id, unit.id, "session", owner)!;
+  const scope = { businessSystemId, projectId: project.id, unitId: unit.id, runId: run.id,
+    unitRunId: attempt.id, attempt: attempt.attempt };
   const vision = new AttemptBrowserVision(root);
   const runtime = new PerceptionRuntime({
     events: new PerceptionEventService(new SyncPerceptionEventStore(db)),
@@ -35,6 +48,10 @@ test("perception adapter joins Harness and runtime through a real execution cont
     }),
     host: { async open(owner, generation) {
       return {
+        capabilities: executionCapabilities({
+          supportedActions: ["click"], supportedEvidence: ["captured_after_dispatch", "business_verified"],
+          supportsAsync: true, supportsRecovery: false, supportsCheckpoint: true,
+        }),
         async observe(_, control) {
           return { status: "ok", snapshot: {
             frameId: "frame", observationSeq: 1, captureSequence: 1, structureRevision: 1, sourceGeneration: generation,
@@ -48,38 +65,47 @@ test("perception adapter joins Harness and runtime through a real execution cont
             },
           } };
         },
-        async execute(_, control) {
-          for (const stage of ["T3", "T4", "T5", "T6"] as const) control.markAction!(stage, "click", now());
-          return { status: "completed" };
-        },
+        execute,
         async recover() { throw Error("unexpected"); },
         async close() {},
       };
     } },
   });
-  const timestamps = { createdAt: "2026-01-01", updatedAt: "2026-01-01" };
   const tracing = runtime.tracing!;
-  const call = (tool: string, id: string, args: object) => invokePerception(runtime, scope, vision, () => true,
+  const call = (tool: string, id: string, args: object) => invokePerception(runtime, scope, db, vision,
+    () => store.ownsRunningUnitRun(attempt.id, owner.token),
     () => {}, tool, { surfaceId: "screen", ...args }, id);
+  const request = async () => {
+    const frame = await call("mcu.observe", "observe-mailbox", { perception: { mode: "on_demand", purpose: "demo" } });
+    return { leaseId: frame.leaseId, plan: {
+      planId: "plan", scope: frame.scope, basis: frame.decision, preconditions: [], invalidationConditions: [],
+      steps: [{ kind: "click", target: "r1", actionId: "click", risk: "low", verify: { mode: "checkpoint", conditions: [] } }],
+      deadlineMs: 1000, maxSteps: 1, onUnexpected: "pause",
+      deferredPolicy: { maxDeferredSteps: 1, maxDeferredDurationMs: 1, maxVerificationDistance: 1 },
+    } };
+  };
+  return { scope, tracing, runtime, unit, attempt, call, request, close() {
+    vision.close();
+    runtime.close();
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  } };
+}
+
+test("perception adapter joins Harness and runtime through a real execution control", async () => {
+  const { scope, tracing, runtime, unit, attempt, call, request, close } = fixture(async (_, control) => {
+    for (const stage of ["T3", "T4", "T5", "T6"] as const) control.markAction!(stage, "click", now());
+    return { status: "completed" };
+  });
   try {
     tracing.submitted(scope, now());
-    await withPerceptionTurn(runtime,
-      { ...timestamps, businessSystemId: scope.businessSystemId, projectId: scope.projectId, id: scope.unitId,
-        kind: "operator", name: "Test", status: "running", metadata: {} },
-      { ...timestamps, id: scope.unitRunId, unitId: scope.unitId, runId: scope.runId, attempt: 1,
-        inputs: [], outputs: [], status: "running" },
+    await withPerceptionTurn(runtime, unit, attempt,
       async (_, emit, traceCost) => {
-        const frame = await call("mcu.observe", "observe-mailbox", { perception: { mode: "on_demand", purpose: "demo" } });
+        const args = await request();
         const requestId = "request";
         emit!(event({ requestId, stage: "T1", ...now() }));
         emit!(event({ requestId, stage: "T2", ...now(), toolCallId: "execute-mailbox" }));
-        const plan = {
-          planId: "plan", scope: frame.scope, basis: frame.decision, preconditions: [], invalidationConditions: [],
-          steps: [{ kind: "click", target: "r1", actionId: "click", risk: "low", verify: { mode: "checkpoint", conditions: [] } }],
-          deadlineMs: 1000, maxSteps: 1, onUnexpected: "pause",
-          deferredPolicy: { maxDeferredSteps: 1, maxDeferredDurationMs: 1, maxVerificationDistance: 1 },
-        };
-        const response = await call("mcu.execute", "execute-mailbox", { plan, leaseId: frame.leaseId });
+        const response = await call("mcu.execute", "execute-mailbox", args);
         expect(response.status).toBe("completed");
         expect(response).not.toHaveProperty("markAction");
         emit!(event({ requestId, final: true, usage: {
@@ -101,15 +127,68 @@ test("perception adapter joins Harness and runtime through a real execution cont
     expect(report.actions[0].confirmationMs).toBeGreaterThanOrEqual(0);
     expect(report.completionMs).toBeGreaterThanOrEqual(report.userToVisibleMs!);
     expect(report.criticalToolCallIds).toContain("execute-mailbox");
-  } finally {
-    vision.close();
-    runtime.close();
-    db.close();
-    rmSync(root, { recursive: true, force: true });
-  }
+  } finally { close(); }
 });
 
-test("perception adapter isolates attempts and tracks cancellation without guessing timestamps", () => {
+test("perception adapter separates asynchronous acceptance from the terminal receipt and silent verification", async () => {
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const { scope, tracing, call, request, close } = fixture(async (_, control) => {
+    await blocked;
+    control.markAction!("T3", "click", now());
+    control.markAction!("T4", "click", { clockDomain: "remote-device", atMs: 100 });
+    control.markAction!("T6", "click", { clockDomain: "remote-device", atMs: 128 });
+    return { status: "completed" };
+  });
+  try {
+    tracing.submitted(scope, now());
+    const args = await request();
+    const response = await call("mcu.executeAsync", "job", args);
+    expect(response.status).toBe("running");
+    const pending = tracing.report(scope)!;
+    expect(pending.tools[1].acceptanceMs).toBeGreaterThanOrEqual(0);
+    expect(pending.tools[1].times.T7).toBeUndefined();
+    expect(pending.tools[1].roundTripMs).toBeNull();
+    expect(pending.toolOutcomes.pending).toBe(1);
+    expect(pending.criticalPathMs).toBeNull();
+    expect(pending.actions).toHaveLength(0);
+    release();
+    // Completion must arrive through the background worker, with no status
+    // tool call or client poll necessary to synthesize a terminal boundary.
+    for (let i = 0; i < 50 && tracing.report(scope)!.tools[1].pending; ++i)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    const done = tracing.report(scope)!;
+    expect(done.toolOutcomes.pending).toBe(0);
+    expect(done.tools[1].outcome).toBe("completed");
+    expect(done.tools[1].roundTripMs).toBeGreaterThanOrEqual(done.tools[1].acceptanceMs!);
+    expect(done.criticalToolCallIds).toContain("job");
+    expect(done.actions[0].times.T5).toBeUndefined();
+    expect(done.actions[0].feedbackMs).toBeNull();
+    expect(done.actions[0].dispatchMs).toBeNull();
+    expect(done.actions[0].confirmationMs).toBe(28);
+    expect(done.userToVisibleMs).toBeNull();
+    expect(done.completionMs).toBeNull();
+  } finally { release(); close(); }
+});
+
+test("perception adapter isolates attempts and tracks cancellation without guessing timestamps", async () => {
+  const live = fixture(async () => ({ status: "decision_invalid" }));
+  try {
+    await withPerceptionTurn(live.runtime, live.unit, live.attempt, async (_, emit) => {
+      emit!(event({ requestId: "existing", stage: "T2", toolCallId: "stale", ...now() }));
+      expect((await live.call("mcu.execute", "stale", await live.request())).status).toBe("decision_invalid");
+      const before = live.tracing.report(live.scope)!;
+      expect(before.toolOutcomes.invalidated).toBe(1);
+      expect(before.totals.discardedDecisions).toBe(0);
+      emit!(event({ requestId: "existing", discarded: true }));
+      emit!(event({ requestId: "waiting", stage: "T1", ...now() }));
+      emit!({ type: "raw", metadata: { terminal: true, outcome: "interrupted", stopReason: "cancelled" } });
+    });
+    const result = live.tracing.report(live.scope)!;
+    expect(result.totals).toMatchObject({ requestCount: 2, cancelledRequests: 1, discardedDecisions: 1 });
+    expect(result.toolOutcomes).toEqual({ pending: 0, cancelled: 0, invalidated: 1 });
+    expect(result.actions).toHaveLength(0);
+  } finally { live.close(); }
   const tracing = new PerceptionTraceAdapter({ capacity: 2 });
   tracing.recorder(scope);
   tracing.harness(scope, { type: "session.started" });
@@ -139,6 +218,15 @@ test("perception adapter isolates attempts and tracks cancellation without guess
   expect(report.totals).toMatchObject({ requestCount: 2, cancelledRequests: 1, inputTokens: 13, actualCost: null });
   expect(report.completionMs).toBeNull();
   expect(report.conflicts).toBe(0);
+  const fast = tracing.tool(scope, "fast-path")!;
+  fast.settled("interrupted");
+  fast.finish("running", true);
+  tracing.tool(scope, "invalidated")!.finish("decision_invalid");
+  const settled = tracing.report(scope)!;
+  expect(settled.toolOutcomes).toEqual({ pending: 0, cancelled: 1, invalidated: 1 });
+  expect(settled.totals.cancelledRequests).toBe(1);
+  expect(settled.totals.discardedDecisions).toBe(1);
+  expect(settled.conflicts).toBe(0);
   const malformed = tracing.tool(scope, "invalid-sample")!;
   malformed.markAction("T4", "click", { clockDomain: "device", atMs: -1 });
   malformed.finish();

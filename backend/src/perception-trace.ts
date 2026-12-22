@@ -24,6 +24,7 @@ export type PerceptionUsage = Readonly<{
 }>;
 type Times = Partial<Record<TraceStage, TracePoint | null>>;
 type Span = { ids: TraceIds; times: Times };
+type ToolSpan = Span & { acceptedAt?: TracePoint | null; outcome?: string | null };
 
 function check(value: unknown): asserts value {
   if (!value) throw new FactoryError("PERCEPTION_TRACE_INVALID", "感知计时或费用记录不合法");
@@ -60,7 +61,7 @@ function boundary(values: (number | null)[], select: (a: number, b: number) => n
 export class PerceptionTrace {
   private task: Times = {};
   private requests = new Map<string, Span>();
-  private tools = new Map<string, Span>();
+  private tools = new Map<string, ToolSpan>();
   private actions = new Map<string, Span>();
   private receipts = new Map<string, PerceptionUsage | null>();
   private sessions = new Map<string, HarnessCostReceipt | null>();
@@ -132,6 +133,29 @@ export class PerceptionTrace {
     return span.times;
   }
 
+  /** An asynchronous acknowledgement is not an execution receipt. A short
+   * background job may have settled before its acknowledgement is observed. */
+  accepted(toolCallId: string, point: TracePoint) {
+    const tool = this.tools.get(toolCallId);
+    check(tool && named(point.clockDomain) && Number.isFinite(point.atMs) && point.atMs >= 0);
+    if (tool.acceptedAt === undefined) tool.acceptedAt = { atMs: point.atMs, clockDomain: point.clockDomain };
+    else if (tool.acceptedAt && !isDeepStrictEqual(tool.acceptedAt, point)) {
+      tool.acceptedAt = null;
+      this.conflicts++;
+    }
+  }
+
+  settled(toolCallId: string, point: TracePoint, status: string) {
+    check(named(status));
+    this.mark("T7", point, { toolCallId });
+    const tool = this.tools.get(toolCallId)!;
+    if (tool.outcome === undefined) tool.outcome = status;
+    else if (tool.outcome !== null && tool.outcome !== status) {
+      tool.outcome = null;
+      this.conflicts++;
+    }
+  }
+
   mark(stage: TraceStage, point: TracePoint, { requestId, toolCallId, actionId }: TraceIds = {}) {
     check(/^T[0-8]$/.test(stage) && named(point.clockDomain) && Number.isFinite(point.atMs) && point.atMs >= 0);
     check([requestId, toolCallId, actionId].every((id) => id === undefined || named(id)));
@@ -201,7 +225,16 @@ export class PerceptionTrace {
       const decision = requestId ? this.requests.get(requestId)?.times.T2 : undefined;
       return { ...ids, requestId, times, transportMs: between(decision, times.T3), roundTripMs: between(times.T3, times.T7) };
     };
-    const tools = Array.from(this.tools.values(), toolMetrics);
+    const tools = Array.from(this.tools.values(), (span) => {
+      const { acceptedAt, outcome, times } = span;
+      return {
+        ...toolMetrics(span), acceptedAt, outcome, acceptanceMs: between(times.T3, acceptedAt),
+        pending: acceptedAt !== undefined && times.T7 === undefined,
+        cancelled: outcome === "cancelled" || outcome === "interrupted",
+        invalidated: ["decision_invalid", "stale", "revoked", "expired", "PERCEPTION_REVOKED",
+          "EXECUTION_AUTHORITY_DENIED", "authority_or_evidence_lost"].includes(outcome ?? ""),
+      };
+    });
     const actions = Array.from(this.actions.values(), (span) => {
       const { T3, T4, T5, T6 } = span.times;
       return {
@@ -229,6 +262,11 @@ export class PerceptionTrace {
     return structuredClone({
       taskId: this.taskId, startup: this.startup, times: this.task, conflicts: this.conflicts,
       rejectedSamples: this.rejectedSamples, requests, tools, actions,
+      toolOutcomes: {
+        pending: tools.filter((t) => t.pending).length,
+        cancelled: tools.filter((t) => t.cancelled).length,
+        invalidated: tools.filter((t) => t.invalidated).length,
+      },
       sessionReceipts,
       reportedSessionMicrousd: sessionReceipts.length ? sum(sessionReceipts.map((r) => r?.amountMicrousd)) : null,
       harnessMs: boundary(requests.map((r) => between(T0, r.times.T1)), Math.min),
@@ -299,7 +337,7 @@ export function comparePerceptionExperiments(trials: readonly PerceptionExperime
   return {
     rows, successRate: rows.filter((r) => r.success).length / rows.length,
     comparable: startup !== "unknown" && rows.every((r) => r.success && r.safetyViolations === 0 &&
-      r.trace.conflicts === 0 && r.trace.rejectedSamples === 0 &&
+      r.trace.conflicts === 0 && r.trace.rejectedSamples === 0 && r.trace.toolOutcomes.pending === 0 &&
       r.trace.completionMs !== null && r.trace.requests.every(({ usage }) => usage?.modelVersion === fixed.modelVersion)),
   };
 }
