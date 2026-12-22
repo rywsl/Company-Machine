@@ -211,7 +211,13 @@ Use `view.page.frame` or the `frame` from `JSON.parse(view.summary.tail)` with `
 
 In `summary.tail` changes, `sources` identifies the revisions supporting a label. `name` and `purpose` describe the region. Check `active` and `suspended` in the expanded page to distinguish applied revisions from suspended ones. A summary may omit a name to fit the budget. Inspect the full structure before concluding that a label was lost. If the write outcome is uncertain, observe again before taking further action. Do not reuse the earlier plan or resend the correction.
 
-For a missing region use `add` and an original-image `box`. For a false positive use `hallucination` and a current `target`. To undo a correction, use the new observation’s frame and structure revision with `change: {op: "revoke", revision: savedRevision}`. Take `savedRevision` from the earlier correction receipt on this lease. Corrections grant no input rights. Use the existing `desktop.annotate` interface for control experience. See the [region correction contract](../../spec/system/perception-runtime.md#56-桌面区域纠正).
+For a missing region use `add` and an original-image `box`. For a false positive use `hallucination` and a current `target`. To undo a correction, use the new observation’s frame and structure revision with `change: {op: "revoke", revision: savedRevision}`. On the original canvas, take `savedRevision` from the earlier correction receipt on this lease. Corrections grant no input rights. Use the existing `desktop.annotate` interface for control experience. See the [region correction contract](../../spec/system/perception-runtime.md#56-桌面区域纠正).
+
+#### Continue after a desktop canvas change
+
+Discard earlier plans, region references and image IDs when the desktop width, height or `epoch` changes, or when the host reports a reset or continuity gap, even if the lease stays open. The reset view has `blocked: true` and `continuityGap: true`. It is read-only and contains no image or action evidence. While a fresh observation is required, `latest` cannot clear the block and `afterAction` returns `unknown_action`. Request `await mcu.observe({...target, consistency: "fresh", includePage: true})` in the foreground. Check for `ok`, no block, no gap and no pending changes before rechecking the target, requesting images or preparing a new plan.
+
+To revoke a migrated correction, use its new revision. The host privately verifies that it came from a write on this lease. The new revision must exceed the old canvas’s highest revision, remain active and appear in the delivered change’s `sources` or the expanded page’s `active` list. A matching name, an old number or a suspended revision alone is insufficient. On `PERCEPTION_CORRECTION_STALE`, observe again and avoid guessing revision numbers.
 
 ### Resume a session on an event
 

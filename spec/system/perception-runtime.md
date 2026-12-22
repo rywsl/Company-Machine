@@ -32,6 +32,8 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 - 实现：`backend/src/perception-runtime.ts#correct`
 - 实现：`backend/src/perception-runtime.ts#invoke`
 - 实现：`backend/src/perception-runtime.ts#observe`
+- 实现：`backend/src/perception-runtime.ts#checkCanvas`
+- 实现：`backend/src/perception-runtime.ts#receiveMigrations`
 - 实现：`backend/src/perception-runtime.ts#publish`
 - 实现：`backend/src/perception-runtime.ts#restoreWatch`
 - 实现：`backend/src/platform-contract.ts#openOperatorMailbox`
@@ -250,7 +252,7 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 | `hallucination` | `target` 指定当前可核实的误检区域 |
 | `revoke` | `revision` 指定要撤销的历史纠正修订 |
 
-外层 `kind` 指来源类型，`change.kind` 描述区域类别。`layer` 为 `unknown`、`ui`、`overlay` 或 `content`。`parent` 是已交付的父区域引用，`null` 表示解除父级关联。前三种操作可用 `replace` 指出被替换的纠正修订。`replace` 和撤销操作的 `revision` 均须来自本租约签发的纠正回执，且该修订仍处于 `active` 或 `suspended`。
+外层 `kind` 指来源类型，`change.kind` 描述区域类别。`layer` 为 `unknown`、`ui`、`overlay` 或 `content`。`parent` 是已交付的父区域引用，`null` 表示解除父级关联。前三种操作可用 `replace` 指出被替换的纠正修订。`replace` 和撤销操作的 `revision` 须属于本租约。原画布内可使用本租约签发且仍处于 `active` 或 `suspended` 的修订。换画布后的修订须先通过下述迁移核验。
 
 `box` 使用原图坐标，四项均为 0 至 8,192 范围内的整数，右下边界不计入区域，宽高必须为正。`kind`、`name`、`purpose` 的 UTF-8 长度分别不超过 64、256、1,024 字节，不接收控制字符或未配对的代理码元。历史修订号是 1 至 2,147,483,647 的整数。
 
@@ -261,6 +263,18 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 预算不足时优先保留当前引用和几何信息，整项省略不适合展示的可选字段。完整名称和来源列表不截断。`deliveredPerceptionRefs` 只从成功生成的摘要中提取实际展示的引用，被删行、超预算或未交付的引用不可使用。
 
 运行时在交给宿主前预扣回执额度，并使已交付的旧决策依据和图片编号失效。成功返回 `{status: "ok", structureRevision}`。保存本次修订号供后续替换或撤销。即使原生结果不明，下一次也应使用 `fresh` 重新观察。写入与读回沿用当前决策预算。标注是否出现在新观察中、能否继续匹配、能否派发输入和业务是否完成分别核验。
+
+### 5.7 桌面画布重置与标注迁移
+
+`checkCanvas` 仅处理桌面来源。同一租约内，已知的 `page.width`、`page.height` 或 `page.epoch` 发生变化，或宿主报告 `baseline: "reset"`、`continuityGap: true` 时，立即作废旧计划依据、区域引用、图片缓存与旧修订的直接修改权。后台发现变化也会触发失效。即使新页面超出预算，或旧观察随后才返回，也不能恢复旧依据。
+
+首次成功交付的重置页标记 `blocked: true` 和 `continuityGap: true`，摘要为 `baseline: "reset"`。它只供核对结构，不交付图片、动作证明或可用的计划与纠正依据。等待新鲜观察期间，`latest` 不能解除阻断，`afterAction` 返回 `status: "unknown_action"`。随后在前台请求 `fresh`。只有新观察通过授权与连续性检查、没有阻断和待处理变化，才可重新签发依据。重置页已展示的引用仅在新观察确认同帧、同修订且引用仍有效时可用。局部图片还须匹配新画布的宽高、当前帧、修订和引用。
+
+画布尺寸或 `epoch` 改变时，`receiveMigrations` 可核对宿主私有的 `migratedRevisions`。每项 `{from, to}` 只用于核验，工位不能提交或读取这份映射。单独出现连续性缺口不授予迁移权。迁移必须同时满足以下条件。
+
+1. `from` 属于本租约在旧画布中写入且尚未迁移的修订。旧修订上界取此前结构修订和本租约保留的写入修订中的最大值。
+2. `to` 高于旧修订上界，不超过当前 `structureRevision`，并列入当前页的 `active`。仅有 `suspended`、相同名称或相同编号均不足以迁移。
+3. `to` 已随实际交付的摘要变化项 `sources` 或展开页 `active` 展示。每个旧修订仅能转移一次。重新观察成功后，替换或撤销使用新修订号，外层帧和结构修订均取当前观察。
 
 ## 6. 错误
 
@@ -390,6 +404,9 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 - 验收：`backend/tests/perception-runtime.test.ts#desktop corrections serialize against execution and stop on control takeover`
 - 验收：`backend/tests/perception-runtime.test.ts#perception runtime does not restore a verified terminal past a later unacknowledged blocker`
 - 验收：`backend/tests/perception-runtime.test.ts#perception runtime keeps a completion provisional when a blocker arrives during persistence`
+- 验收：`backend/tests/perception-runtime.test.ts#desktop canvas invalidation survives an over-budget reset and a late foreground delivery`
+- 验收：`backend/tests/perception-runtime.test.ts#desktop canvas migration rebinds only active, delivered replacements for this lease's writes`
+- 验收：`backend/tests/perception-runtime.test.ts#desktop canvas reset retires plans, corrections, revision rights and image receipts inside one lease`
 - 验收：`backend/tests/perception-scheduler.test.ts#capture isolation rejects stale grants and separates freshness boundaries`
 - 验收：`backend/tests/perception-scheduler.test.ts#capture revocation detaches one subscriber and cancels abandoned reads`
 - 验收：`backend/tests/perception-scheduler.test.ts#compatible captures share one change digest without sharing history`

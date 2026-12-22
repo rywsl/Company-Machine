@@ -1215,3 +1215,156 @@ test("perception runtime does not restore a verified terminal past a later unack
     }
   } finally { next?.close(); f.close(); db.close(); }
 });
+
+test("desktop canvas reset retires plans, corrections, revision rights and image receipts inside one lease", async () => {
+  let reads = 0, oldImage = false;
+  const f = correctionFixture({ images(_scope, snapshot) {
+    const { scopeId, leaseId } = snapshot.value.scope as {scopeId:string;leaseId:string};
+    const page = snapshot.value.page as {width:number;height:number;frame:number};
+    return {
+      scopeId, leaseId, frame: page.frame, sourceGeneration: "source", structureVersion: snapshot.structureRevision,
+      width: oldImage ? 24 : page.width, height: oldImage ? 16 : page.height, expiresAt: Date.now() + 5000,
+      now: Date.now, authorized: () => true, read: () => { reads++; return new Uint8Array(12); },
+      charge: () => true, estimate: () => 10, attach: () => ({ ref: "image-" + reads }),
+    };
+  } });
+  try {
+    f.grant({ ...f.grants, permissions: { ...f.grants.permissions, pixels: true } });
+    const { leaseId } = await f.call(start);
+    await f.call({ op: "observe", leaseId });
+    await f.call(f.correct(leaseId, addRegion));
+    const image = () => ({ relevant: true, level: 3, regions: [{ ref: f.visible(), box: [1, 1, 3, 3] }] });
+    f.runtime.beginDecision(scope, "before-resize");
+    const first = await f.call({ op: "observe", leaseId, image: image() });
+    expect(first.image).toMatchObject({ attachment: { ref: "image-1" } });
+    const oldTarget = f.visible();
+    const edit = f.correct(leaseId, { op: "update", target: oldTarget, name: "old" });
+    const oldPlan = { op: "execute", leaseId, plan: plan(first) };
+    const original = f.session.observe;
+    let reset = true;
+    f.advance();
+    f.session.observe = async (args, control) => {
+      const snapshot = (await original(args, control)).snapshot!;
+      const page = { ...snapshot.value.page, width: 48, height: 32 };
+      return { status: "ok", snapshot: { ...snapshot, continuityGap: reset,
+        value: { ...snapshot.value, page, changes: reset ? snapshot.value.changes : [],
+          ...(reset && { baseline: "reset" as const }) } } };
+    };
+    f.runtime.beginDecision(scope, "resized");
+    const baseline = await f.call({ op: "observe", leaseId, image: image() });
+    expect(baseline).toMatchObject({ blocked: true, continuityGap: true });
+    expect(JSON.parse((baseline.summary as Args).tail as string)).toMatchObject({
+      baseline: "reset", changes: [{ ref: f.visible() }],
+    });
+    expect(baseline.image).toBeUndefined();
+    expect(reads).toBe(1);
+    await expect(f.call(oldPlan)).rejects.toMatchObject({ code: "EXECUTION_INVALID" });
+    await expect(f.call(edit)).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    await expect(f.call(f.correct(leaseId, addRegion))).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    reset = false;
+    expect(await f.call({ op: "observe", leaseId, consistency: "afterAction", actionId: "old", image: image() }))
+      .toEqual({ leaseId, status: "unknown_action" });
+    expect(reads).toBe(1);
+    await expect(f.call(f.correct(leaseId, addRegion))).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    oldImage = true;
+    await expect(f.call({ op: "observe", leaseId, image: image() })).rejects.toMatchObject({ code: "PERCEPTION_PIXELS_DENIED" });
+    expect(reads).toBe(1);
+    oldImage = false;
+    f.runtime.beginDecision(scope, "rebound");
+    await expect(f.call({ op: "observe", leaseId, image: { ...image(),
+      regions: [{ ref: oldTarget, box: [1, 1, 3, 3] }] } })).rejects.toMatchObject({ code: "PERCEPTION_PIXELS_DENIED" });
+    expect(reads).toBe(1);
+    const fresh = await f.call({ op: "observe", leaseId, image: image() });
+    expect(fresh).toMatchObject({ blocked: false, image: { attachment: { ref: "image-2" } } });
+    expect(f.issued.at(-1)).toEqual([f.visible()]);
+    await expect(f.call(oldPlan)).rejects.toMatchObject({ code: "EXECUTION_INVALID" });
+    await expect(f.call(f.correct(leaseId, { op: "update", target: oldTarget, name: "old" })))
+      .rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    await expect(f.call(f.correct(leaseId, { op: "revoke", revision: 1 })))
+      .rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    expect(await f.call(f.correct(leaseId, { op: "update", target: f.visible(), name: "new" })))
+      .toMatchObject({ status: "ok", structureRevision: 2 });
+    expect(f.counts.executed).toBe(0);
+  } finally { f.close(); }
+});
+
+test("desktop canvas invalidation survives an over-budget reset and a late foreground delivery", async () => {
+  const f = correctionFixture();
+  const entered = gate(), resume = gate();
+  try {
+    const { leaseId } = await f.call(start);
+    const first = await f.call({ op: "observe", leaseId });
+    let hold = false;
+    const previous = f.session.observe;
+    f.session.observe = async (args, control) => {
+      const result = await previous(args, control);
+      if (hold) {
+        const snapshot = result.snapshot!;
+        return { status: "ok", snapshot: { ...snapshot, value: { ...snapshot.value,
+          page: { ...snapshot.value.page, width: 40, height: 20, large: "x".repeat(5000) } } } };
+      }
+      return result;
+    };
+    const delayed = f.runtime.invoke(scope, { op: "observe", leaseId, surfaceId: "surface" }, async () => {
+      if (f.counts.observed === 2) { entered.release(); await resume.pending; }
+      return true;
+    });
+    await entered.pending;
+    hold = true;
+    await expect(f.call({ op: "observe", leaseId, includePage: true })).rejects.toMatchObject({ code: "PERCEPTION_BUDGET" });
+    resume.release();
+    await expect(delayed).rejects.toMatchObject({ code: "PERCEPTION_REVOKED" });
+    await expect(f.call({ op: "execute", leaseId, plan: plan(first) })).rejects.toMatchObject({ code: "EXECUTION_INVALID" });
+    f.runtime.beginDecision(scope, "new-screen");
+    const baseline = await f.call({ op: "observe", leaseId });
+    expect(baseline).toMatchObject({ continuityGap: true, blocked: true });
+    expect(JSON.parse((baseline.summary as Args).tail as string).baseline).toBe("reset");
+    const fresh = await f.call({ op: "observe", leaseId });
+    expect(fresh.blocked).toBe(false);
+    expect(await f.call({ op: "execute", leaseId, plan: plan(fresh) })).toMatchObject({ status: "completed" });
+  } finally { resume.release(); f.close(); }
+});
+
+test("desktop canvas migration rebinds only active, delivered replacements for this lease's writes", async () => {
+  for (const full of [false, true]) {
+    const f = correctionFixture();
+    try {
+      const { leaseId } = await f.call(start);
+      const observe = (includePage = false) => f.call({ op: "observe", leaseId, includePage });
+      await observe();
+      expect(await f.call(f.correct(leaseId, addRegion))).toMatchObject({ structureRevision: 1 });
+      const original = f.session.observe;
+      let gap = true;
+      let expose = false;
+      f.session.observe = async (args, control) => {
+        const snapshot = (await original(args, control)).snapshot!;
+        const row = { ref: "r_6_4_5_0_1", box: [2, 2, 10, 10], role: "button", source: "vision", can_act: false, sources: [4] };
+        const page = { frame: 4, revision: 5, width: 48, height: 32, active: [1, 4, 5], suspended: [3], objects: [row] };
+        const changes = expose ? [{ index: 0, type: "added" as const, priority: "focus" as const, ...row }] : [];
+        return { status: "ok", snapshot: { ...snapshot, structureRevision: 5, continuityGap: gap,
+          value: { ...snapshot.value, page, changes,
+            migratedRevisions: [{ from: 1, to: 3 }, { from: 99, to: 5 }, { from: 1, to: 4 }] } } };
+      };
+      f.runtime.beginDecision(scope, "replacement");
+      const reset = await observe();
+      expect(reset.blocked).toBe(true);
+      expect(reset.migratedRevisions).toBeUndefined();
+      gap = false;
+      await observe();
+      const revoke = (revision: number) => f.call({ op: "correct", leaseId, frame: 4, structureRevision: 5,
+        change: { op: "revoke", revision } });
+      await expect(revoke(4)).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+      expose = !full;
+      f.runtime.beginDecision(scope, "visible-replacement");
+      const visible = await observe(full);
+      if (!full) expect(JSON.parse((visible.summary as Args).tail as string).changes[0].sources).toEqual([4]);
+      else expect((visible.page as Args).active).toContain(4);
+      for (const stale of [1, 3, 5]) await expect(revoke(stale)).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+      f.session.correct = async request => {
+        expect(request.change).toEqual({ op: "revoke", revision: 4 });
+        return { status: "ok", structureRevision: 6 };
+      };
+      expect(await revoke(4)).toMatchObject({ status: "ok", structureRevision: 6 });
+    } finally { f.close(); }
+  }
+});

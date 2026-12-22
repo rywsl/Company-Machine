@@ -277,7 +277,13 @@ async function nameRegion(mcu, target, view, ref, name) {
 
 在 `summary.tail` 的变化项中，`sources` 指出支持当前标注的修订，`name` 和 `purpose` 表示名称和用途。展开页的 `active` 和 `suspended` 可用于区分仍有效和暂时挂起的修订。摘要可能因预算省略名称。先核对完整结构，再判断标注有没有丢失。即使写入结果不明也须重新观察，不要沿用旧计划或重发纠正。
 
-漏检用 `add` 和原图的 `box`，误检用 `hallucination` 和当前 `target`。撤销时在新观察的帧号与结构修订下提交 `change: {op: "revoke", revision: savedRevision}`，其中 `savedRevision` 是本租约先前签发的纠正修订号。更正不会授予输入权。旧版 `desktop.annotate` 继续用于控件经验。详见[区域纠正字段与限制](../../spec/system/perception-runtime.md#56-桌面区域纠正)。
+漏检用 `add` 和原图的 `box`，误检用 `hallucination` 和当前 `target`。撤销时在新观察的帧号与结构修订下提交 `change: {op: "revoke", revision: savedRevision}`，其中 `savedRevision` 在原画布内取本租约先前签发的纠正修订号。更正不会授予输入权。旧版 `desktop.annotate` 继续用于控件经验。详见[区域纠正字段与限制](../../spec/system/perception-runtime.md#56-桌面区域纠正)。
+
+#### 桌面画布变化后如何继续
+
+桌面宽高或画布代次 `epoch` 改变，或出现 `reset`、连续性缺口时，即使租约未变，也要丢弃旧计划、区域引用和图片编号。重置页带 `blocked: true` 和 `continuityGap: true`，只供阅读，不含图片和动作证明。此时 `latest` 不能解除阻断，`afterAction` 返回 `unknown_action`。再调用 `await mcu.observe({...target, consistency: "fresh", includePage: true})`。确认状态为 `ok`，没有阻断、缺口和待处理变化后，再核对目标、申请图片或准备新计划。
+
+若宿主已将本租约的标注迁移到新画布，撤销时使用新修订号。它必须高于旧画布修订上界、仍处于 `active`，并且已在摘要变化项的 `sources` 或展开页的 `active` 中展示。宿主私下核对迁移关系。同名区域、旧编号或仅挂起的修订都不够。遇到 `PERCEPTION_CORRECTION_STALE` 时重新观察，不要猜测修订号。
 
 ### 等待事件后继续原会话
 

@@ -66,6 +66,8 @@ export type PerceptionRuntimeSnapshot = Readonly<{
     changes?: readonly PerceptionChange[];
     unchangedObjects?: number;
     baseline?: "initial" | "reset";
+    /** Native migration receipts, private to the host. */
+    migratedRevisions?: readonly Readonly<{ from: number; to: number }>[];
     revisionChanged?: boolean;
     continuityGap?: boolean;
     watch?: Omit<PerceptionWatchObservation, "observedAt">;
@@ -151,6 +153,11 @@ type Binding = {
   stable: number;
   structure?: number;
   frame?: number;
+  canvas?: { width?: number; height?: number; epoch?: number };
+  canvasVersion: number;
+  pendingBaseline?: boolean;
+  baselineRefs?: { frame: number; revision: number; refs: Set<string> };
+  migration?: { previous: Set<number>; ceiling: number };
   delivered?: number;
   deliveredRevision?: number;
   deliveredCaptureSequence?: number;
@@ -327,6 +334,7 @@ export class PerceptionRuntime {
     clearTimeout(entry.watchDeadline);
     entry.controller.abort();
     entry.correction = undefined;
+    entry.baselineRefs = undefined;
     entry.execution.invalidate();
     this.scheduler.cancel(entry.id);
     this.sharing.revoke(entry.id);
@@ -558,7 +566,7 @@ export class PerceptionRuntime {
       this.budgets.set(sharedBudgetKey, { scope: sharedBudgetScope, ledger: budget, decisionId });
       const created: Binding = {
         scope, active, grant, leaseScope, manager, budget, decisionId, session, id: lease.leaseId, subscription, execution,
-        written: new Set(),
+        written: new Set(), canvasVersion: 0,
         harness: createPerceptionHarnessScheduler({
           store: events, sourceGeneration: grant.sourceGeneration, subscriptionId: subscription,
           initialCursor, usageRecorder: this.tracing?.recorder(scope) ?? this.options.trace?.(scope),
@@ -722,6 +730,61 @@ export class PerceptionRuntime {
     } finally { entry.correcting = false; }
   }
 
+  /** The desktop driver can replace its coordinate system without rotating
+   * the outer lease. Fence the old canvas even if presentation later fails. */
+  private checkCanvas(entry: Binding, snapshot: PerceptionRuntimeSnapshot) {
+    if (entry.scope.kind !== "desktop") return;
+    const { value } = snapshot;
+    const page = value.page as Args;
+    const canvas = { ...entry.canvas };
+    let changed = false;
+    for (const key of ["width", "height", "epoch"] as const) {
+      const value = page[key];
+      if (value === undefined) continue;
+      requireValue(count(value) && (key === "epoch" || value > 0), "PERCEPTION_INVALID_SNAPSHOT");
+      if (canvas[key] !== undefined && canvas[key] !== value) changed = true;
+      canvas[key] = value;
+    }
+    entry.canvas = canvas;
+    if (!changed && !snapshot.continuityGap && !value.continuityGap && value.baseline !== "reset") return;
+    entry.canvasVersion++;
+    entry.pendingBaseline = true;
+    entry.needsFresh = true;
+    entry.execution.invalidate();
+    entry.images.clear();
+    entry.correction = entry.baselineRefs = undefined;
+    if (changed) {
+      let ceiling = entry.structure ?? 0;
+      for (const revision of entry.written) ceiling = Math.max(ceiling, revision);
+      entry.migration = entry.written.size ? { previous: new Set(entry.written), ceiling } : undefined;
+    }
+    entry.written.clear();
+    entry.delivered = entry.deliveredRevision = entry.deliveredCaptureSequence = undefined;
+    entry.frame = entry.structure = undefined;
+    entry.stable = 0;
+  }
+
+  private receiveMigrations(entry: Binding, snapshot: PerceptionRuntimeSnapshot, tail: string, full: boolean) {
+    const migration = entry.migration;
+    const { page, migratedRevisions } = snapshot.value;
+    const { active } = page as Args;
+    if (!migration || !migratedRevisions?.length || !Array.isArray(active)) return;
+    const visible = new Set<number>();
+    if (full) {
+      for (const revision of active) if (count(revision)) visible.add(revision);
+    } else if (tail) {
+      for (const change of JSON.parse(tail).changes) {
+        if (Array.isArray(change.sources)) for (const revision of change.sources) visible.add(revision);
+      }
+    }
+    for (const { from, to } of migratedRevisions) {
+      // A copied label or an active number alone cannot transfer edit rights.
+      if (count(to) && to > migration.ceiling && to <= snapshot.structureRevision && active.includes(to) &&
+          visible.has(to) && migration.previous.delete(from)) entry.written.add(to);
+    }
+    if (!migration.previous.size) entry.migration = undefined;
+  }
+
   private async observe(entry: Binding, args: Args, background = false,
     deferDelivery?: (publish: () => void) => void): Promise<Args> {
     const { manager, grant } = entry;
@@ -745,6 +808,7 @@ export class PerceptionRuntime {
       const active = async () => !cancel.aborted && !signal.aborted && await this.live(entry) && !cancel.aborted && !signal.aborted;
       requireValue(await active(), "PERCEPTION_REVOKED");
       if (entry.execution.running || entry.correcting) return { status: "busy" };
+      if (entry.needsFresh && request.consistency === "afterAction") return { status: "unknown_action" };
       entry.anomaly = false;
       requireValue(manager.charge(entry.id, { gpuMemoryBytes: grant.gpuBytes, retainedEvidenceBytes: grant.memoryBytes }), "PERCEPTION_BUDGET");
       const experts = this.scheduler.claimExperts(entry.id, entry.frame ?? 0, plan.experts);
@@ -766,6 +830,7 @@ export class PerceptionRuntime {
       const read = entry.session.observe({ ...request, timeoutMs: Math.ceil(remaining()) }, control);
       entry.observing = read.then(() => {}, () => {});
       const result = await read;
+      if (result.status === "ok" && result.snapshot) this.checkCanvas(entry, result.snapshot);
       requireValue(await active(), "PERCEPTION_REVOKED");
       if (result.status === "busy") return { status: "busy" };
       const snapshot = result.snapshot;
@@ -777,6 +842,9 @@ export class PerceptionRuntime {
       }
       const { value, freshness, structureRevision } = snapshot;
       const { decision, page, scope } = value;
+      const canvasVersion = entry.canvasVersion;
+      const reset = entry.pendingBaseline === true;
+      const latestBlocked = entry.needsFresh && request.consistency === "latest";
       const basis = decision as Args;
       const owner = scope as Args;
       requireValue(snapshot.sourceGeneration === grant.sourceGeneration && basis.surfaceGeneration === grant.sourceGeneration &&
@@ -790,8 +858,9 @@ export class PerceptionRuntime {
       entry.stable = entry.structure === structureRevision ? entry.stable + 1 : 0;
       entry.structure = structureRevision;
       entry.frame = frame;
+      if (reset && request.consistency === "afterAction") return { status: "unknown_action" };
       if (entry.watch && control.watch === entry.watch.request) {
-        await this.sampleWatch(entry, value.watch, request.consistency !== "latest" &&
+        await this.sampleWatch(entry, value.watch, !reset && request.consistency !== "latest" &&
           !snapshot.continuityGap && !snapshot.pendingChanges && entry.execution.decisionRevision === revision &&
           acknowledged === entry.harness.cursor);
         requireValue(await active(), "PERCEPTION_REVOKED");
@@ -803,7 +872,7 @@ export class PerceptionRuntime {
         page: args.includePage ? page : undefined, frame, previous: entry.delivered, changes: value.changes, ageMs: Number((freshness as Args).structureAgeMs ?? 0),
         structure: page, revision: structureRevision, previousRevision: entry.deliveredRevision,
         baseline: value.baseline, unchangedObjects: value.unchangedObjects, revisionChanged: value.revisionChanged,
-        continuityGap: snapshot.continuityGap || value.continuityGap,
+        continuityGap: reset || snapshot.continuityGap || value.continuityGap,
         maxTokens: lease.budget.maxNewTokensPerDecision,
       };
       // These IDs are hints only. Keep the structural delta intact, and never
@@ -827,14 +896,24 @@ export class PerceptionRuntime {
         summary: { ...summary, frame, ...(pendingEventsOmitted && { pendingEventsOmitted: true }),
           objectCount: Array.isArray((page as Args).objects) ? (page as { objects: unknown[] }).objects.length : 0 }, frameId: snapshot.frameId,
         observationSeq: snapshot.observationSeq, sourceSequence: snapshot.sourceSequence ?? null, captureSequence: snapshot.captureSequence,
-        sourceGeneration: snapshot.sourceGeneration, structureRevision, blocked: events.blocked || entry.failure || !!entry.blockingWrites,
+        sourceGeneration: snapshot.sourceGeneration, structureRevision,
+        blocked: reset || latestBlocked || events.blocked || entry.failure || !!entry.blockingWrites,
       };
       for (const key of ["continuityGap","reusedStructure","pendingChanges"] as const) if (snapshot[key] !== undefined) response[key] = snapshot[key];
-      if (result.evidence) response.evidence = result.evidence;
-      if (image?.relevant && image.level) {
+      if (reset) response.continuityGap = true;
+      if (!reset && !latestBlocked && result.evidence) response.evidence = result.evidence;
+      if (!reset && !latestBlocked && image?.relevant && image.level) {
+        for (const { ref } of image.regions ?? []) {
+          if (entry.scope.kind !== "desktop" || !ref.startsWith("r_6_")) continue;
+          const rows = (page as Args).objects;
+          requireValue(ref.startsWith(`r_6_${frame}_${structureRevision}_`) && Array.isArray(rows) &&
+            rows.some(row => row?.ref === ref && row.source === "vision" && row.can_act === false), "PERCEPTION_PIXELS_DENIED");
+        }
         const host = this.options.images!(entry.scope, snapshot);
         requireValue(host && host.leaseId === entry.id && host.scopeId === owner.scopeId && host.sourceGeneration === grant.sourceGeneration &&
-          host.frame === frame && host.structureVersion === structureRevision, "PERCEPTION_PIXELS_DENIED");
+          host.frame === frame && host.structureVersion === structureRevision &&
+          (entry.canvas?.width === undefined || host.width === entry.canvas.width) &&
+          (entry.canvas?.height === undefined || host.height === entry.canvas.height), "PERCEPTION_PIXELS_DENIED");
         const delivered = entry.images.deliver(image, {
           ...host, authorized: (box, ref) => !cancel.aborted && manager.assert(entry.id, entry.leaseScope, "pixels") && host.authorized(box, ref),
           charge: usage => entry.budget.charge(usage, decisionId) && manager.charge(entry.id, usage, decisionId) && host.charge(usage),
@@ -847,9 +926,11 @@ export class PerceptionRuntime {
         (entry.needsFresh && (request.consistency === "latest" || acknowledged !== entry.harness.cursor))) response.blocked = true;
       deferDelivery?.(() => {
         requireValue(!signal.aborted && !cancel.aborted && this.entries.has(entry.id) &&
-          entry.decisionId === decisionId && entry.manager.status(entry.id)?.status === "active", "PERCEPTION_REVOKED");
-        if (!response.blocked && !snapshot.continuityGap && !value.continuityGap && !snapshot.pendingChanges &&
-            entry.execution.decisionRevision === revision && !entry.correcting && !entry.execution.running) {
+          canvasVersion === entry.canvasVersion && entry.decisionId === decisionId &&
+          entry.manager.status(entry.id)?.status === "active", "PERCEPTION_REVOKED");
+        const publish = !response.blocked && !snapshot.continuityGap && !value.continuityGap && !snapshot.pendingChanges &&
+          entry.execution.decisionRevision === revision && !entry.correcting && !entry.execution.running;
+        if (publish || reset) {
           const previous = entry.correction;
           const { objects, active, suspended } = page as Args;
           const available = new Set<string>();
@@ -862,15 +943,27 @@ export class PerceptionRuntime {
           if (previous?.frame === frame && previous.revision === structureRevision && previous.decisionRevision === revision) {
             for (const ref of previous.refs) if (available.has(ref)) refs.add(ref);
           }
-          commit?.([...refs]);
-          entry.needsFresh = false;
-          entry.execution.publish(scope, decision);
-          if (entry.grant.permissions.annotate && entry.session.correct && entry.scope.kind === "desktop") {
-            const prior = new Set<number>();
-            for (const revisions of [active, suspended]) if (Array.isArray(revisions)) {
-              for (const n of revisions) if (entry.written.has(n)) prior.add(n);
+          // The reset view is read-only. Its actually displayed references
+          // become eligible only after a fresh cut confirms the same rows.
+          this.receiveMigrations(entry, snapshot, summary.tail, args.includePage === true);
+          if (reset) {
+            entry.pendingBaseline = false;
+            entry.baselineRefs = { frame, revision: structureRevision, refs };
+          } else {
+            if (entry.baselineRefs?.frame === frame && entry.baselineRefs.revision === structureRevision) {
+              for (const ref of entry.baselineRefs.refs) if (available.has(ref)) refs.add(ref);
             }
-            entry.correction = { frame, revision: structureRevision, decisionRevision: revision, refs, prior };
+            entry.baselineRefs = undefined;
+            commit?.([...refs]);
+            entry.needsFresh = false;
+            entry.execution.publish(scope, decision);
+            if (entry.grant.permissions.annotate && entry.session.correct && entry.scope.kind === "desktop") {
+              const prior = new Set<number>();
+              for (const revisions of [active, suspended]) if (Array.isArray(revisions)) {
+                for (const n of revisions) if (entry.written.has(n)) prior.add(n);
+              }
+              entry.correction = { frame, revision: structureRevision, decisionRevision: revision, refs, prior };
+            }
           }
         }
         entry.delivered = frame;
