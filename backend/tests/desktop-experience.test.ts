@@ -243,6 +243,43 @@ async function exercise(mode: "sync" | "async") {
       expect(changed.complete).toBe(false);
       expect(changed.current.get("second")).toBe(2);
       expect((await desktop.matchWindow(cache)).candidates).toMatchObject([{ revision: 2, meaning: "new" }]);
+      const corrections = new DesktopExperienceStore(store.db, { ...scope, surfaceId: "v62.panel" }, check, now);
+      const record = { source: "mcu.correct", session: "a".repeat(64), application: "b".repeat(64),
+        page: "c".repeat(64), window: "d".repeat(64), operation: "update", frame: 1, before: 0,
+        after: 1, verification: "native_and_pixels" } as const;
+      const id = "mcu.correct." + "e".repeat(64);
+      const proposal = { ...note, id };
+      const valid = () => true;
+      await expect(corrections.proposeCorrection(proposal, record, evidence, valid)).rejects.toThrow();
+      await expect(corrections.proposeCorrection({ ...proposal, status: "verified" }, record, sample, valid)).rejects.toThrow();
+      await expect(corrections.proposeCorrection(proposal, { ...record, window: "private" }, sample, valid)).rejects.toThrow();
+      await expect(corrections.proposeCorrection(proposal, record, sample, () => false)).rejects.toThrow();
+      await expect(corrections.proposeCorrection(proposal, record, sample, valid))
+        .resolves.toEqual({ id, revision: 1, status: "candidate" });
+      await expect(corrections.reviewCorrection(id, 1, async () => false, valid)).resolves.toHaveProperty("status", "candidate");
+      await expect(corrections.save({ ...proposal, revision: 1 }, sample, approve)).rejects.toThrow();
+      await expect(elsewhere.reviewCorrection(id, 1, approve, valid)).rejects.toThrow();
+      let live = true;
+      await expect(corrections.reviewCorrection(id, 1, async () => { live = false; return true; }, () => live)).rejects.toThrow();
+      expect(await corrections.candidates()).toEqual([]);
+      expect(await corrections.reviewCorrection(id, 1, async (actual, submitted) => {
+        expect(actual.surfaceId).toBe("v62.panel");
+        expect(submitted).toEqual({ ...proposal, revision: 1 });
+        return true;
+      }, valid)).toEqual({ id, revision: 2, status: "verified" });
+      const matched = await corrections.matchWindow({});
+      expect(matched.candidates[0]).not.toHaveProperty("correction");
+      expect(await corrections.retireCorrection(id, "expired", valid)).toBe(true);
+      expect((await matched.recheck()).complete).toBe(false);
+      await expect(corrections.proposeCorrection(proposal, record, sample, valid)).rejects.toThrow();
+      const nextId = "mcu.correct." + "f".repeat(64);
+      await corrections.proposeCorrection({ ...proposal, id: nextId }, { ...record, before: 1, after: 2, replaces: id },
+        sample, valid);
+      await expect(corrections.reviewCorrection(nextId, 1, async () => {
+        expect(await corrections.retireCorrection(nextId, "revoked", valid)).toBe(true);
+        return true;
+      }, valid)).rejects.toThrow();
+      expect(await corrections.candidates()).toEqual([]);
       if (store instanceof SqliteStore)
         store.db.transaction(() => purgeBusinessRows(store.db, owner.businessSystemId)).immediate();
       else await store.db.transaction((tx) => purgeAsyncBusinessRows(tx, owner.businessSystemId));

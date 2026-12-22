@@ -54,7 +54,22 @@ export type UiExperienceHooks = {
   approve?: Approve<UiExperienceScope>;
   sampleIcons?: (source: UiIconSource) => Promise<ReadonlyMap<number, UiIcon>>;
 };
-type Data = Omit<UiExperienceCandidate, "id" | "revision" | "status">;
+/** Only the trusted desktop binding supplies these digests. No image, alias,
+ * raw window title or executable instruction belongs in the provenance. */
+export type DesktopCorrection = Readonly<{
+  source: "mcu.correct";
+  session: string;
+  application: string;
+  page: string;
+  window: string;
+  operation: "add" | "update" | "hallucination";
+  frame: number;
+  before: number;
+  after: number;
+  replaces?: string;
+  verification: "native_and_pixels";
+}>;
+type Data = Omit<UiExperienceCandidate, "id" | "revision" | "status"> & { correction?: DesktopCorrection };
 type Version = { experience_id: string; revision: number };
 type Row = Version & { payload: string };
 type Decoded = { payload: string; item: UiExperienceCandidate; valid: boolean };
@@ -65,8 +80,9 @@ export type DesktopExperienceCache = {
 };
 
 function decode(row: Row): UiExperienceCandidate {
+  const { correction: _provenance, ...data } = JSON.parse(row.payload) as Data;
   return {
-    ...(JSON.parse(row.payload) as Data),
+    ...data,
     id: row.experience_id,
     revision: Number(row.revision),
     status: "verified",
@@ -88,6 +104,19 @@ const text = (value: unknown): value is string =>
 const own = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const fields = ["id", "revision", "kind", "semanticKey", "label", "context", "meaning", "verify"];
+const correctionId = /^mcu\.correct\.[0-9a-f]{64}$/;
+
+function correctionRecord(value: DesktopCorrection): DesktopCorrection {
+  if (!own(value)) throw reject();
+  const { source, session, application, page, window, operation, frame, before, after, replaces, verification } = value;
+  if (source !== "mcu.correct" || verification !== "native_and_pixels" ||
+      ![session, application, page, window].every(key => typeof key === "string" && /^[0-9a-f]{64}$/.test(key)) ||
+      typeof operation !== "string" || !["add", "update", "hallucination"].includes(operation) ||
+      ![frame, before, after].every(Number.isSafeInteger) || frame < 1 || before < 0 || after <= before ||
+      after > 0x7fffffff || (replaces !== undefined && (typeof replaces !== "string" || !correctionId.test(replaces))))
+    throw reject();
+  return Object.freeze({ source, session, application, page, window, operation, frame, before, after, replaces, verification });
+}
 
 export function parseUiAnnotation(
   value: unknown,
@@ -166,17 +195,17 @@ const runningOwner = `unit.status='running' AND EXISTS (
 
 // One conditional DML statement works with the sync SQLite fence and async provider transactions.
 class ScopedExperienceStore<S extends Owner> {
-  private readonly partition: string;
-  private readonly owner: string[];
-  private readonly ownerSql: string;
+  protected readonly partition: string;
+  protected readonly owner: string[];
+  protected readonly ownerSql: string;
   private get desktop() {
     return "surfaceId" in this.scope && !("origin" in this.scope);
   }
   constructor(
-    private readonly db: Db,
-    private readonly scope: S,
-    private readonly check: () => Promise<void>,
-    private readonly now: () => string,
+    protected readonly db: Db,
+    protected readonly scope: S,
+    protected readonly check: () => Promise<void>,
+    protected readonly now: () => string,
     namespace: (scope: Readonly<S>) => string[],
     execution?: Execution,
   ) {
@@ -247,6 +276,7 @@ class ScopedExperienceStore<S extends Owner> {
     evidence: () => Promise<DesktopEvidence>,
     approve?: Approve<S>,
     stillCurrent?: () => boolean,
+    correction?: DesktopCorrection,
   ) {
     const item = parseUiAnnotation(value, this.desktop ? "desktop" : "browser");
     await this.check();
@@ -266,6 +296,7 @@ class ScopedExperienceStore<S extends Owner> {
       if (!seen.anchor && !seen.prototype) throw reject("UI_EXPERIENCE_NO_EVIDENCE");
       const { kind, semanticKey, label, context, meaning, verify } = item;
       const data: Data = {
+        correction,
         kind,
         semanticKey,
         label,
@@ -323,6 +354,66 @@ export class UiExperienceStore extends ScopedExperienceStore<UiExperienceScope> 
 }
 
 export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperienceScope> {
+  /** Record the native result before requesting independent host approval.
+   * An interrupted or declined review leaves an inert candidate. */
+  async proposeCorrection(
+    value: unknown, source: DesktopCorrection, evidence: () => Promise<DesktopEvidence>, stillCurrent: () => boolean,
+  ) {
+    const note = parseUiAnnotation(value, "desktop");
+    const record = correctionRecord(source);
+    if ("revoke" in note || note.revision !== 0 || !correctionId.test(note.id) || note.id === record.replaces ||
+        (record.operation === "hallucination" ? note.kind !== "hallucination" : note.kind !== "tool") ||
+        typeof stillCurrent !== "function") throw reject();
+    return this.persist(note, async () => {
+      const seen = await evidence();
+      if (!own(seen) || "anchor" in seen || !seen.prototype || !seen.surround ||
+          typeof seen.iconGroup !== "string" || !seen.iconGroup) throw reject("UI_EXPERIENCE_NO_EVIDENCE");
+      return { prototype: seen.prototype, iconGroup: seen.iconGroup, surround: seen.surround };
+    }, async () => false, stillCurrent, record);
+  }
+
+  async reviewCorrection(
+    id: string, revision: number, approve: Approve<DesktopExperienceScope>, stillCurrent: () => boolean,
+  ) {
+    if (!correctionId.test(id) || revision !== 1 || typeof approve !== "function" || typeof stillCurrent !== "function")
+      throw reject();
+    await this.check();
+    const row = await this.db.query<Row>(`SELECT experience_id,revision,payload FROM ui_experience
+      WHERE scope_digest=? AND experience_id=? AND revision=? AND status='candidate'
+        AND EXISTS(SELECT 1 ${this.ownerSql})`).get(this.partition, id, revision, ...this.owner);
+    await this.check();
+    if (!row || stillCurrent() !== true) throw reject("UI_EXPERIENCE_CONFLICT");
+    const data = JSON.parse(row.payload) as Data;
+    const source = correctionRecord(data.correction!);
+    const { kind, semanticKey, label, context, meaning, verify } = data;
+    const note = parseUiAnnotation({ id, revision, kind, semanticKey, label, context, meaning, verify }, "desktop");
+    if (!negativeEvidence(data) || "revoke" in note ||
+        (source.operation === "hallucination" ? kind !== "hallucination" : kind !== "tool")) throw reject();
+    const approved = await approve(this.scope, Object.freeze(note));
+    await this.check();
+    if (stillCurrent() !== true) throw reject("UI_EXPERIENCE_CONFLICT");
+    if (approved !== true) return { id, revision, status: "candidate" };
+    const result = await this.db.query(`UPDATE ui_experience SET status='verified',revision=revision+1,updated_at=?
+      WHERE scope_digest=? AND experience_id=? AND revision=? AND status='candidate' AND payload=?
+        AND EXISTS(SELECT 1 ${this.ownerSql})`).run(this.now(), this.partition, id, revision, row.payload, ...this.owner);
+    if (result.changes !== 1) throw reject("UI_EXPERIENCE_CONFLICT");
+    await this.check();
+    return { id, revision: revision + 1, status: "verified" };
+  }
+
+  /** A correction ID names one immutable proposal. Retirement also wins
+   * against a concurrent approval, even if that approval ran first. */
+  async retireCorrection(id: string, status: "revoked" | "expired", stillCurrent: () => boolean) {
+    if (!correctionId.test(id) || (status !== "revoked" && status !== "expired")) throw reject();
+    await this.check();
+    if (stillCurrent() !== true) throw reject("UI_EXPERIENCE_CONFLICT");
+    const result = await this.db.query(`UPDATE ui_experience SET status=?,revision=revision+1,payload='{}',updated_at=?
+      WHERE scope_digest=? AND experience_id=? AND status IN ('candidate','verified')
+        AND EXISTS(SELECT 1 ${this.ownerSql})`).run(status, this.now(), this.partition, id, ...this.owner);
+    await this.check();
+    return result.changes === 1;
+  }
+
   async matchWindow(cache: DesktopExperienceCache) {
     const rows = await this.verified(true);
     const candidates = this.decodeWindow(rows, cache);
@@ -364,6 +455,8 @@ export class DesktopExperienceStore extends ScopedExperienceStore<DesktopExperie
     stillCurrent: () => boolean,
   ) {
     if (typeof stillCurrent !== "function") throw reject();
+    if (own(value) && typeof value.id === "string" && correctionId.test(value.id) && value.revoke !== true)
+      throw reject();
     return this.persist(
       value,
       async () => {

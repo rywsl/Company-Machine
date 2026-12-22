@@ -35,6 +35,7 @@
 - 实现：`backend/src/browser-machine.ts#BrowserMachineRuntime`
 - 实现：`backend/src/ui-experience.ts#UiExperienceStore`
 - 实现：`backend/src/ui-experience.ts#DesktopExperienceStore`
+- 实现：`backend/src/ui-experience.ts#DesktopCorrection`
 - 实现：`backend/src/ui-experience.ts#DesktopExperienceCache`
 - 实现：`backend/src/ui-experience.ts#matchWindow`
 - 实现：`backend/src/ui-experience.ts#DesktopExperienceScope`
@@ -238,6 +239,8 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 2. `save(value, evidence, approve?)` 使用 5.5 的标注、条件修订和撤销格式。宿主从当前授权区域提取证据，`evidence()` 必须同时提供 160 字节的 `Uint8Array` 原型 `prototype` 和由 64 个小写十六进制字符组成的上下文摘要 `iconGroup`。经授权的桌面宿主可同时提供 144 字节的 `Uint8Array` 外围描述符 `surround`，用于区分周边布局不同的同形图案。只允许宿主取证，网页和 Agent 参数不能提供。描述符随修订一并替换并在撤销时清空。使用这项依据的记录须复核当前外围，视野不足或缺少比较能力时不传播。桌面不接受网页结构锚点 `anchor`。工具和情境都需要视觉证据，纯文字情境不适用。撤销时跳过取证并清空载荷，保留修订号。
 3. 绑定观测版本的宿主使用 `saveObserved(value, evidence, approve, stillCurrent)`。完成异步审批和最后一次授权检查后，在提交条件写入之前同步复查原始帧、代次、租约和证据。回调必须明确返回布尔值 true。版本已切换、缺少证据或返回 Promise 时不提交。这个检查只覆盖提交 SQL 前的版本，宿主仍需串行管理采集和写入。
 4. 新建默认保存为候选，只有宿主的 `approve(scope, entry)` 明确返回 `true` 才可成为已验证记录。候选不能覆盖已验证记录，撤销后不能复活。`candidates()` 仅向宿主返回该分区最近更新的 256 条已验证记录范围内的候选。桌面查询多探测一条记录。当已验证记录恰有 256 条时仍可核对全部记录。从 257 条起，窗口之外可能有相反证据，只返回前 256 条中的正向记录，不扩大窗口或隐藏对象。匹配后复核同样受此约束。宿主负责核对当前上下文、图标匹配结果和修订，仅向调用者提供命中的语义说明，不传递原型或赋予操作权限。
+
+5. 可信 V6.2 宿主使用 `proposeCorrection` 登记[区域纠正](perception-runtime.md#56-桌面区域纠正)的候选。每次纠正使用独立的 `mcu.correct.` 加 64 位十六进制摘要作为 ID。版本 1 只保存候选，要求图标和外围双重证据。经 `reviewCorrection` 独立复核、检查实时权限和版本后，明确批准才升为版本 2。通用标注不能写入这一保留 ID。替换使旧项 `expired`，新项另建候选并记录旧 ID。撤销使对应项 `revoked`。两种终止操作均清空载荷、递增版本，阻止在途审批复活旧项。
 
 ### 5.8 当前页面与有界视觉历史
 

@@ -120,7 +120,7 @@
 | `backend/tests/desktop-perception.test.ts` | 模拟 RGB 源和原生会话，核对帧序、来源、回收、尺寸变化、降质拒绝、撤权、并发、像素及诊断隔离，验证连续新观察的像素比较独立于控件数量和历史复读 |
 | `backend/tests/desktop-perception-experience.test.ts` | 模拟桌面会话，核对最新精确帧的已展示引用、经验写入权限、核准修订回填与宿主证据隔离。覆盖误检预筛、跳过项的修订复核、伪造命中、缓存副本隔离、误检隐藏、冲突与容器保护、教学限制、撤销竞争、空列表通知、256 与 257 条记录的边界、原始像素和历史复读 |
 | `backend/tests/desktop-experience-operator.test.ts` | 经 Operator 调用同步和异步 SQLite，核对桌面候选与审核、误检隐藏与更正恢复、修订和撤销、跨尝试复用与旧帧拒绝，以及授权归属和来源隔离 |
-| `backend/tests/desktop-experience.test.ts` | 同步和异步 SQLite 关闭重开后的桌面经验、图标与上下文证据校验、误检记录的三项证据和审批要求、网页拒绝误检写入、宿主授权和复核、网页及应用分区隔离、并发修订、撤销和永久清理 |
+| `backend/tests/desktop-experience.test.ts` | 同步和异步 SQLite 关闭重开后的桌面经验、图标与上下文证据校验、误检记录的三项证据和审批要求、网页拒绝误检写入、宿主授权和复核、网页及应用分区隔离、并发修订、撤销和永久清理，以及 MCU 纠正候选、审批竞争和失效 |
 | `backend/tests/ui-experience.test.ts` | UI 经验的宿主审核、权限隔离、并发改标、撤销与同步及异步业务清理。通过真实授权表与模拟页面验证感知融合、标注回填、高分屏裁图、历史隔离、滚动和撤权。设置 `MAO_TEST_UI_CHROME` 后使用隔离 Chrome 实测同页截图、控件框与重开后的读取。再将 `MAO_TEST_UI_NATIVE_HOST` 设为独立仓库 `integration/mao-experience-native.ts` 的绝对路径，并将 `MAO_TEST_UI_LIBRARY` 指向受信任的 MCU 库，在独立测试进程用临时副本验证 Rust 图标移位匹配、上下文隔离、空白拒绝与冲突处理 |
 | `backend/tests/operator-program.test.ts` | 托管脚本接管、自动化声明、断点、限流、失联恢复、连续故障升级与领取权 |
 | `backend/tests/operator-program-delivery.test.ts` | 双控制面下技能独立试用、漏交后修复、拒绝重复执行、Machine 交付、暂停恢复及幂等 |
