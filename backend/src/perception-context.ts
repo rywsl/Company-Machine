@@ -6,10 +6,19 @@ export type PerceptionChange = Readonly<{
   priority: "focus" | "target" | "anomaly" | "plan" | "verification" | "unknown" | "background";
   identity?: Readonly<{ verified: boolean; objectId: string }>;
   text?: Readonly<{ verified: boolean; before: string; after: string }>;
+  box?: readonly number[];
+  role?: string;
 }>;
 export type PerceptionContextInput = Readonly<{
   frame: number;
   previous?: number;
+  revision?: number;
+  previousRevision?: number;
+  revisionChanged?: boolean;
+  continuityGap?: boolean;
+  baseline?: "initial" | "reset";
+  /** Local read-only structure for hosts that do not supply a baseline. Never billed as an expanded page. */
+  structure?: unknown;
   ageMs: number;
   changes?: readonly PerceptionChange[];
   pendingEvents?: readonly string[];
@@ -67,11 +76,37 @@ export function estimatePerceptionTokens(value: unknown): number {
 
 const order = ["focus", "target", "anomaly", "plan", "verification", "unknown"];
 
+// Neither arbitrary DOM role strings nor page labels are public text evidence.
+const roles = new Set(("button checkbox radio radiobutton textbox input text link field label list listitem menu menuitem " +
+  "menubar toolbar tab tablist slider dialog alert alertdialog modal panel group region container canvas image img " +
+  "icon window progressbar status display combobox select option switch searchbox tree treeitem grid row cell " +
+  "table heading navigation document separator scrollbar unknown").split(" "));
+
+function geometry(change: PerceptionChange) {
+  const { box, role } = change;
+  const bounded = Array.isArray(box) && box.length === 4 && Array.from(box).every(Number.isSafeInteger) &&
+    box[0] >= 0 && box[1] >= 0 && box[0] < box[2] && box[1] < box[3] && box[2] <= 65536 && box[3] <= 65536;
+  return { ...(bounded && { box: [...box] }), ...(role && roles.has(role) && { role }) };
+}
+
+function initialStructure(structure: unknown): PerceptionChange[] {
+  const objects = (structure as { objects?: unknown } | null)?.objects;
+  if (!Array.isArray(objects)) return [];
+  return objects.slice(0, 512).flatMap((row, index): PerceptionChange[] => {
+    if (!row || typeof row !== "object") return [];
+    const { box, role } = row;
+    const change: PerceptionChange = { index, box, role, type: "added",
+      priority: ["alert", "alertdialog", "modal", "dialog"].includes(role) ? "anomaly" : "unknown" };
+    const safe = geometry(change);
+    return safe.box || safe.role ? [change] : [];
+  });
+}
+
 function project(change: PerceptionChange) {
   const identity = change.identity;
   const object = identity?.verified === true && typeof identity.objectId === "string" && identity.objectId.trim()
     ? identity.objectId : undefined;
-  const base = { index: count(change.index), object, priority: change.priority };
+  const base = { index: count(change.index), object, priority: change.priority, ...geometry(change) };
   const text = change.text;
   // A V6.1 text_changed delta on its own is evidence about a slot only.
   if (object && change.type === "text_changed" && text?.verified === true &&
@@ -100,17 +135,27 @@ export function buildPerceptionContext(input: PerceptionContextInput): Perceptio
   if (!Number.isFinite(input.ageMs) || input.ageMs < 0) throw new RangeError("Invalid perception age");
   const events = [...new Set(input.pendingEvents ?? [])];
   if (events.some((id) => typeof id !== "string" || !id.trim())) throw new TypeError("Invalid perception event ID");
-  const relevant = (input.changes ?? []).filter((change) => order.includes(change.priority));
+  const baseline = input.continuityGap || input.baseline === "reset" ? "reset" :
+    input.baseline === "initial" || (input.previous === undefined && input.structure !== undefined) ? "initial" : undefined;
+  const revisionChanged = !baseline && (input.revisionChanged === true || (input.previous === input.frame &&
+    input.previousRevision !== undefined && input.revision !== undefined && input.previousRevision !== input.revision));
+  const source = input.changes ?? (baseline ? initialStructure(input.structure) : []);
+  const relevant = source.filter((change) => order.includes(change.priority));
   relevant.sort((a, b) => order.indexOf(a.priority) - order.indexOf(b.priority));
   const body = {
     frame: count(input.frame),
-    previous: input.previous === undefined ? undefined : count(input.previous),
+    previous: baseline || input.previous === undefined ? undefined : count(input.previous),
+    ...(baseline && { baseline }),
+    ...(baseline === "reset" && { continuityGap: true }),
+    ...(revisionChanged && { revisionChanged: true,
+      revision: input.revision === undefined ? undefined : count(input.revision),
+      previousRevision: input.previousRevision === undefined ? undefined : count(input.previousRevision) }),
     ageMs: Math.ceil(input.ageMs),
-    unchangedObjects: input.unchangedObjects === undefined ? undefined : count(input.unchangedObjects),
+    unchangedObjects: baseline || input.unchangedObjects === undefined ? undefined : count(input.unchangedObjects),
     pendingEvents: events,
     changes: [] as ReturnType<typeof project>[],
   };
-  let tail = events.length ? JSON.stringify(body) : "";
+  let tail = events.length || baseline || revisionChanged ? JSON.stringify(body) : "";
   let added = tokens(tail);
   if (added > budget || pageTokens > limit) {
     // Leave safety events pending for the authoritative channel. Never truncate
@@ -123,12 +168,18 @@ export function buildPerceptionContext(input: PerceptionContextInput): Perceptio
     if (body.changes.length >= maxChanges) break;
     // Large verified text can still fit as a visual delta. Preserve focus
     // before trying less important observations and never truncate a value.
-    const item = project(change);
-    const variants = item.type === "text_changed" ? [item, project({ ...change, type: "changed" })] : [item];
+    // A reset invalidates old IDs and text pairs. Only current structure can form the new baseline.
+    if (baseline && change.type === "removed") continue;
+    const current = baseline ? { ...change, type: "added" as const } : change;
+    const item = project(current);
+    const compact = { ...current, box: undefined, role: undefined };
+    const variants = [item];
+    if (current.box && current.role) variants.push(project({ ...current, role: undefined }));
+    if (current.box || current.role) variants.push(project(compact));
+    if (item.type === "text_changed") variants.push(project({ ...compact, type: "changed" }));
     for (const variant of variants) {
       const key = JSON.stringify(variant);
       if (seen.has(key)) break;
-      seen.add(key);
       body.changes.push(variant);
       const next = JSON.stringify(body);
       const cost = tokens(next);
@@ -137,12 +188,13 @@ export function buildPerceptionContext(input: PerceptionContextInput): Perceptio
         continue;
       }
       tail = next;
+      seen.add(key);
       added = cost;
       break;
     }
   }
   return { tail, pageTokens, newTokens: pageTokens + added, visualTokens: 0, images: 0,
-    omitted: relevant.length - body.changes.length, overBudget: false };
+    omitted: relevant.length - body.changes.length, overBudget: !!relevant.length && !body.changes.length && !tail };
 }
 
 export function appendPerceptionTail<T>(

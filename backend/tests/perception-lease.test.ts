@@ -116,6 +116,20 @@ test("budget remains charged across intent updates and renewal", async () => {
   expect(f.manager.charge(lease.leaseId, { taskCost: 0.5 })).toBe(false);
 });
 
+test("trusted decision IDs reset only decision limits and reject stale asynchronous charges", async () => {
+  const f = fixture();
+  const lease = await f.start();
+  expect(f.manager.charge(lease.leaseId, { newTokens: 8, images: 1, taskCost: 0.6 })).toBe(true);
+  f.manager.beginDecision(lease.leaseId, "turn-1");
+  expect(f.manager.charge(lease.leaseId, { newTokens: 8, images: 1 }, "turn-1")).toBe(true);
+  f.manager.beginDecision(lease.leaseId, "turn-1");
+  expect(f.manager.charge(lease.leaseId, { newTokens: 3 }, "turn-1")).toBe(false);
+  expect(f.manager.charge(lease.leaseId, { newTokens: 1 }, "stale-turn")).toBe(false);
+  f.manager.beginDecision(lease.leaseId, "turn-2");
+  expect(f.manager.charge(lease.leaseId, { newTokens: 10 }, "turn-2")).toBe(true);
+  expect(f.manager.charge(lease.leaseId, { images: 1, taskCost: 0.5 }, "turn-2")).toBe(false);
+});
+
 test("paused lease requires host reauthorization to resume", async () => {
   const f = fixture();
   const lease = await f.start();

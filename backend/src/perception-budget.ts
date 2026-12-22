@@ -69,8 +69,8 @@ export function restrictPerceptionBudget(
 type TimedUsage = { at: number; amount: number };
 
 /**
- * Atomic in-memory accounting for one lease. Call beginDecision at each new
- * model decision. Rolling limits are calculated against the supplied clock.
+ * Atomic in-memory accounting for one execution-attempt budget. The host
+ * supplies trusted decision IDs. Rolling limits use the supplied clock.
  */
 export class PerceptionBudgetLedger {
   private decisionTokens = 0;
@@ -83,6 +83,7 @@ export class PerceptionBudgetLedger {
   private retainedEvidenceBytes = 0;
   private leaseSeconds = 0;
   private taskCost = 0;
+  private decisionId = "initial";
 
   private currentBudget: PerceptionBudget;
 
@@ -97,7 +98,10 @@ export class PerceptionBudgetLedger {
     this.currentBudget = restrictPerceptionBudget(this.currentBudget, budget);
   }
 
-  beginDecision() {
+  beginDecision(decisionId?: string) {
+    const next = decisionId ?? `decision:${this.decisionId}`;
+    if (next === this.decisionId) return;
+    this.decisionId = next;
     this.decisionTokens = 0;
     this.decisionImages = 0;
   }
@@ -112,7 +116,8 @@ export class PerceptionBudgetLedger {
   }
 
   /** Check and apply a complete usage delta atomically. Returns false unchanged on rejection. */
-  charge(usage: PerceptionBudgetUsage): boolean {
+  charge(usage: PerceptionBudgetUsage, decisionId?: string): boolean {
+    if (decisionId !== undefined && decisionId !== this.decisionId) return false;
     const at = this.now();
     if (!Number.isFinite(at)) return false;
     const amounts = Object.values(usage);

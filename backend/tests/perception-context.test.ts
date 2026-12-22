@@ -39,6 +39,61 @@ test("prioritizes verified changes without inventing text or object identity", (
   expect(large.newTokens).toBeLessThanOrEqual(256);
 });
 
+test("summarizes initial geometry and verified deltas without returning a full page", () => {
+  const frame = 12;
+  const structure = { frame, objects: [
+    { box: [2, 4, 40, 20], role: "button", ref: "private_id", name: "private_name", publicLabel: "private_title" },
+    { box: [-1, 0, 20, 40], role: "private_role" },
+  ] };
+  const first = buildPerceptionContext({ frame, ageMs: 5, structure });
+  expect(first.pageTokens).toBe(0);
+  expect(first.tail).not.toContain("private");
+  expect(JSON.parse(first.tail)).toMatchObject({ baseline: "initial", changes: [
+    { type: "added", index: 0, box: [2, 4, 40, 20], role: "button", priority: "unknown" },
+  ] });
+  const now = { frame: 13, previous: frame, structure, ageMs: 0 };
+  const idle = buildPerceptionContext({ ...now, unchangedObjects: 2, changes: [] });
+  expect(idle.tail).toBe("");
+  expect(idle.newTokens).toBe(0);
+  const later = buildPerceptionContext({ ...now, unchangedObjects: 1, changes: [
+    { index: 0, type: "changed", priority: "background" },
+    { index: 1, type: "text_changed", priority: "focus", identity: { verified: true, objectId: "display" },
+      text: { verified: true, before: "0", after: "3" }, box: [4, 4, 50, 30], role: "display" },
+  ] });
+  expect(JSON.parse(later.tail)).toMatchObject({
+    frame: 13, previous: 12, unchangedObjects: 1, pendingEvents: [],
+    changes: [{ index: 1, type: "text_changed", before: "0", after: "3", object: "display", box: [4, 4, 50, 30] }],
+  });
+  expect(later.newTokens).toBeLessThanOrEqual(256);
+});
+
+test("resets broken continuity and preserves same-frame revisions and anomaly references", () => {
+  const base = { frame: 14, previous: 14, previousRevision: 0, revision: 1, ageMs: 6 };
+  const edited = buildPerceptionContext(base);
+  expect(JSON.parse(edited.tail)).toMatchObject({ revisionChanged: true, previousRevision: 0, revision: 1, changes: [] });
+  const reset = buildPerceptionContext({ ...base, continuityGap: true, pendingEvents: ["dialog-alert"], changes: [
+    { index: 0, type: "text_changed", priority: "anomaly", identity: { verified: true, objectId: "dialog" },
+      text: { verified: true, before: "old-message", after: "new-message" }, box: [2, 4, 36, 21], role: "dialog" },
+    { index: 1, type: "removed", priority: "focus", identity: { verified: true, objectId: "old-control" } },
+  ] });
+  expect(JSON.parse(reset.tail)).toMatchObject({ baseline: "reset", continuityGap: true, pendingEvents: ["dialog-alert"],
+    changes: [{ index: 0, type: "added", object: "dialog", role: "dialog", box: [2, 4, 36, 21] }] });
+  expect(reset.tail).not.toMatch(/previous|old-|new-|text_changed|revisionChanged/);
+});
+
+test("falls back to structural evidence when verified text or geometry exceeds the summary budget", () => {
+  const change = { index: 1, type: "text_changed", priority: "focus", role: "display", box: [0, 1, 300, 44],
+    text: { verified: true, before: "0", after: "3" }, identity: { verified: true, objectId: "display" } } as const;
+  const data = { frame: 1234, previous: 1233, ageMs: 0, unchangedObjects: 4, changes: [change] };
+  const tight = buildPerceptionContext({ ...data, maxSummaryTokens: 213 });
+  expect(JSON.parse(tight.tail).changes[0]).toMatchObject({ type: "text_changed", object: "display", before: "0", after: "3" });
+  expect(tight.newTokens).toBeLessThanOrEqual(213);
+  expect(buildPerceptionContext({ ...data, maxTokens: 4 }).overBudget).toBeTrue();
+  const repeated = buildPerceptionContext({ ...data, changes: [change, change], maxSummaryTokens: 1024 });
+  expect(JSON.parse(repeated.tail).changes).toHaveLength(1);
+  expect(repeated.omitted).toBe(1);
+});
+
 test("keeps the stable prefix and leaves oversized events pending", () => {
   const page = { title: "面板" };
   const pendingEvents = ["interrupt", "interrupt"];

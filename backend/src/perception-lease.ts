@@ -276,16 +276,16 @@ export class PerceptionLeaseManager {
     return true;
   }
 
-  beginDecision(leaseId: string) {
+  beginDecision(leaseId: string, decisionId?: string) {
     const entry = this.entry(leaseId);
     if (this.expire(entry).status !== "active") throw new PerceptionLeaseError("EXPIRED");
-    entry.ledger.beginDecision();
+    entry.ledger.beginDecision(decisionId);
   }
 
-  charge(leaseId: string, usage: PerceptionBudgetUsage) {
+  charge(leaseId: string, usage: PerceptionBudgetUsage, decisionId?: string) {
     const entry = this.entry(leaseId);
     if (this.expire(entry).status !== "active") return false;
-    return entry.ledger.charge(usage);
+    return entry.ledger.charge(usage, decisionId);
   }
 
   pause(leaseId: string) {
