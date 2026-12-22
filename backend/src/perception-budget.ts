@@ -1,3 +1,4 @@
+import { perceptionWallMs } from "./perception-clock";
 /** Host-controlled perception limits from V6.2 section 16.3. */
 export type PerceptionBudget = Readonly<{
   maxNewTokensPerDecision: number;
@@ -89,7 +90,7 @@ export class PerceptionBudgetLedger {
 
   get budget() { return this.currentBudget; }
 
-  constructor(budget: PerceptionBudget, private readonly now: () => number = Date.now) {
+  constructor(budget: PerceptionBudget, private readonly now: () => number = perceptionWallMs) {
     this.currentBudget = validatePerceptionBudget(budget);
   }
 

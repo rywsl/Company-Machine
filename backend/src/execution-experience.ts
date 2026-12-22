@@ -130,7 +130,7 @@ export class FileExecutionExperienceStore implements ExecutionExperienceStore {
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     check((this.latest(partition)?.revision ?? 0) + 1 === entry.revision);
     const temp = join(folder, randomUuid() + ".tmp");
-    writeFileSync(temp, canonicalJson(entry), { flag: "wx", mode: 0o600, flush: true });
+    writeFileSync(temp, canonicalJson(entry), { encoding: "utf8", flag: "wx", mode: 0o600, flush: true });
     try { linkSync(temp, join(folder, entry.revision + ".json")); }
     finally { unlinkSync(temp); }
   }

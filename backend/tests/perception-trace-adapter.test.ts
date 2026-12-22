@@ -8,6 +8,8 @@ import { withPerceptionTurn, invokePerception } from "../src/operator-perception
 import { PerceptionEventService, SyncPerceptionEventStore } from "../src/perception-events";
 import { PerceptionRuntime, type PerceptionRuntimeSession } from "../src/perception-runtime";
 import { MAO_TRACE_CLOCK, PerceptionTraceAdapter } from "../src/perception-trace-adapter";
+import { FakeClock } from "../src/legacy/foundation";
+import { perceptionWallMs } from "../src/perception-clock";
 import { SqliteStore } from "../src/db";
 import { createUnitRunOwner } from "../src/unit-run-owner";
 
@@ -91,6 +93,21 @@ function fixture(execute: PerceptionRuntimeSession["execute"]) {
     rmSync(root, { recursive: true, force: true });
   } };
 }
+
+test("perception adapter converts the injected monotonic clock to milliseconds independently of wall time", () => {
+  const clock = new FakeClock();
+  const started = perceptionWallMs(clock);
+  const adapter = new PerceptionTraceAdapter({ clock });
+  const tool = adapter.tool(scope, "clock")!;
+  clock.advance(0.125);
+  tool.finish("running", true);
+  clock.advance(0.375);
+  tool.settled("completed");
+  const result = adapter.report(scope)!.tools[0];
+  expect(perceptionWallMs(clock) - started).toBe(500);
+  expect(result.acceptanceMs).toBe(125);
+  expect(result.roundTripMs).toBe(500);
+});
 
 test("perception adapter joins Harness and runtime through a real execution control", async () => {
   const { scope, tracing, runtime, unit, attempt, call, request, close } = fixture(async (_, control) => {

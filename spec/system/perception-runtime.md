@@ -22,6 +22,8 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 - 实现：`backend/src/execution-capabilities.ts#executionCapabilities`
 - 实现：`backend/src/perception-lease.ts#PerceptionLeaseManager`
 - 实现：`backend/src/perception-runtime.ts#PerceptionRuntime`
+- 实现：`backend/src/perception-clock.ts#perceptionWallMs`
+- 实现：`backend/src/perception-clock.ts#perceptionMonotonicMs`
 - 实现：`backend/src/perception-scheduler.ts#PerceptionScheduler`
 - 实现：`backend/src/perception-sharing.ts#PerceptionSharing`
 - 实现：`backend/src/perception-runtime.ts#PerceptionRuntimeOptions`
@@ -347,6 +349,7 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 - 验收：`backend/tests/perception-sharing-stress.test.ts#shared captures stay isolated under multi-agent load and reversed ordering`
 - 验收：`backend/tests/perception-trace-adapter.test.ts#perception adapter isolates attempts and tracks cancellation without guessing timestamps`
 - 验收：`backend/tests/perception-trace-adapter.test.ts#perception adapter joins Harness and runtime through a real execution control`
+- 验收：`backend/tests/perception-trace-adapter.test.ts#perception adapter converts the injected monotonic clock to milliseconds independently of wall time`
 - 验收：`backend/tests/perception-trace-adapter.test.ts#perception adapter separates asynchronous acceptance from the terminal receipt and silent verification`
 - 验收：`backend/tests/perception-trace.test.ts#execution experience rejects unsafe payloads and stale versions`
 - 验收：`backend/tests/perception-trace.test.ts#execution experience requires independent review and fresh bindings across restarts`

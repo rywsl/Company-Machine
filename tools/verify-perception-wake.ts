@@ -49,7 +49,7 @@ export async function runPerceptionWakeAcceptance(directory: string, mode: "smok
     return at;
   };
   const files = ["tools/verify-perception-wake.ts", ...["perception-runtime", "perception-wake", "operator-perception",
-    "perception-events", "perception-harness", "perception-watch", "perception-scheduler"].map(name => "backend/src/" + name + ".ts")];
+    "perception-events", "perception-harness", "perception-watch", "perception-scheduler", "perception-clock", "perception-budget", "perception-trace-adapter"].map(name => "backend/src/" + name + ".ts")];
   const fileDigest = (file: string) => digestBytes(readFileSync(resolve(import.meta.dir, "..", file)));
   const sources = Object.fromEntries(files.map(file => [file, fileDigest(file)]));
   const first = mark("start", { mode, durationMs, bun: Bun.version, pid: process.pid, sources });

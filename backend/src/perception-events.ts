@@ -1,3 +1,4 @@
+import { perceptionWallMs } from "./perception-clock";
 import { canonicalJson, randomUuid } from "./legacy/foundation";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import { migratePerceptionEvents, migratePerceptionEventsAsync } from "./perception-events-migration";
@@ -239,7 +240,7 @@ export class AsyncPerceptionEventStore implements PerceptionEventStore {
 
 export class PerceptionEventService {
   constructor(readonly store: PerceptionEventStore, private readonly options: { maxBufferedEvents?: number; maxReadEvents?: number } = {}) {}
-  bind(scope: PerceptionEventScope, sourceGeneration: string, createdAt = Date.now()) { return this.store.bind(scope, sourceGeneration, createdAt); }
+  bind(scope: PerceptionEventScope, sourceGeneration: string, createdAt = perceptionWallMs()) { return this.store.bind(scope, sourceGeneration, createdAt); }
   append(subscriptionId: string, event: NewPerceptionEvent) {
     if (!event.type || event.type.length > 255 || !event.sourceGeneration || event.sourceGeneration.length > 256 || event.actionId !== undefined && event.actionId.length > 128 || event.frameId !== undefined && !Number.isSafeInteger(event.frameId) || !Number.isSafeInteger(event.observedAt) || !Array.isArray(event.evidenceRefs) || event.evidenceRefs.some(ref => typeof ref !== "string") || !["P0","P1","P2","P3","P4"].includes(event.priority)) throw new Error("PERCEPTION_EVENT_INVALID");
     return this.store.append(subscriptionId, event, this.options.maxBufferedEvents ?? 1024);

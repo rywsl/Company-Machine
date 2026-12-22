@@ -1,3 +1,4 @@
+import { perceptionWallMs } from "./perception-clock";
 import { canonicalJson, randomUuid } from "./legacy/foundation";
 import { createHash } from "node:crypto";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
@@ -58,7 +59,7 @@ export class PerceptionWakeScheduler {
   private turns = new Set<string>();
   private afterTurn = new Map<string, Array<() => void>>();
   private closed = false;
-  constructor(private readonly db: Database, private readonly events: PerceptionEventService, private readonly now: () => number = Date.now) {}
+  constructor(private readonly db: Database, private readonly events: PerceptionEventService, private readonly now: () => number = perceptionWallMs) {}
 
   private ensureReady(): Promise<void> {
     if (!this.ready) this.ready = Promise.resolve(this.db.exec(schema)).then(() => undefined);
@@ -244,7 +245,7 @@ export class PerceptionWakeScheduler {
 }
 
 /** Synchronous Operator startup probe for a persisted wait registration. */
-export function hasWaitingPerception(db: StateDatabase, scope: PerceptionWakeScope, now = Date.now()): boolean {
+export function hasWaitingPerception(db: StateDatabase, scope: PerceptionWakeScope, now = perceptionWallMs()): boolean {
   if (!validScope(scope)) return false;
   db.exec(schema);
   const rows = db.query<{ binding_json: string }>("SELECT binding_json FROM perception_wake_waits WHERE scope_key=?").all(scopeKey(scope));

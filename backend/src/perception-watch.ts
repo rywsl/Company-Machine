@@ -1,3 +1,4 @@
+import { perceptionWallMs } from "./perception-clock";
 export type PerceptionWatchState =
   | "RUNNING" | "PROGRESS" | "STALLED" | "TARGET_CLOSED" | "OBSERVATION_LOST"
   | "COMPLETION_CANDIDATE" | "VERIFIED" | "FAILED" | "TIMEOUT" | "CANCELLED";
@@ -91,7 +92,7 @@ export function samplePerceptionWatch(
   };
 }
 
-export function cancelPerceptionWatch(previous: PerceptionWatchSnapshot, now = Date.now()): PerceptionWatchSnapshot {
+export function cancelPerceptionWatch(previous: PerceptionWatchSnapshot, now = perceptionWallMs()): PerceptionWatchSnapshot {
   if (previous.terminal) return previous;
   return { ...previous, state: "CANCELLED", since: now, terminal: true, notify: true, reason: "task_or_authority_cancelled" };
 }

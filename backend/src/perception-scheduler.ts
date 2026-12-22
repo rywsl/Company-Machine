@@ -1,3 +1,4 @@
+import { perceptionMonotonicMs } from "./perception-clock";
 import { FactoryError } from "./legacy/errors";
 import type { PerceptionBudget } from "./perception-budget";
 import type { PerceptionLease } from "./perception-lease";
@@ -102,7 +103,7 @@ export class PerceptionScheduler {
   private gpu = 0;
   private memory = 0;
 
-  constructor(limits: Partial<Limits> = {}, private readonly now: () => number = () => performance.now()) {
+  constructor(limits: Partial<Limits> = {}, private readonly now: () => number = perceptionMonotonicMs) {
     this.limits = {
       concurrency: 2, gpuBytes: 0, memoryBytes: 512 * 1024 ** 2, maxPending: 64, starvationMs: 1000, ...limits,
     };

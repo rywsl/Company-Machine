@@ -1,20 +1,18 @@
+import { perceptionMonotonicMs } from "./perception-clock";
 import type { HarnessCostReceipt, HarnessEvent } from "./harness";
 import type { PerceptionRuntimeScope } from "./perception-runtime";
 import { PerceptionTrace, type TracePoint } from "./perception-trace";
 import { recordPerceptionHarnessEvent } from "./perception-harness";
-import { canonicalBytes, digestBytes } from "./legacy/foundation";
+import { canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
 
 export const MAO_TRACE_CLOCK = "mao-runtime:" + process.pid;
 export type MarkAction = (stage: "T3" | "T4" | "T5" | "T6", actionId: string, point: TracePoint) => void;
 
-function localPoint() {
-  return { atMs: performance.now(), clockDomain: MAO_TRACE_CLOCK };
-}
-
 /** One closure per actual mailbox invocation. A background job can still
  * send independent action evidence after its acknowledgement was returned. */
-export function traceTool(trace: PerceptionTrace | undefined, toolCallId: string) {
+export function traceTool(trace: PerceptionTrace | undefined, toolCallId: string, clock?: Clock) {
   if (!trace) return;
+  const localPoint = () => ({ atMs: perceptionMonotonicMs(clock), clockDomain: MAO_TRACE_CLOCK });
   trace.sample(() => trace.mark("T3", localPoint(), { toolCallId }));
   const markAction: MarkAction = (stage, actionId, point) => {
     trace.sample(() => trace.mark(stage, point, { toolCallId, actionId }));
@@ -40,6 +38,7 @@ export class PerceptionTraceAdapter {
   constructor(private readonly options: {
     startup?: "cold" | "warm";
     capacity?: number;
+    clock?: Clock;
   } = {}) {
     if (options.capacity !== undefined && (!Number.isSafeInteger(options.capacity) || options.capacity < 1))
       throw new RangeError("Invalid perception trace capacity");
@@ -58,7 +57,7 @@ export class PerceptionTraceAdapter {
   // These are deliberately not inferred from claim/start/close events.
   submitted(scope: PerceptionRuntimeScope, point: TracePoint) { this.recorder(scope).mark("T0", point); }
   delivered(scope: PerceptionRuntimeScope, point: TracePoint) { this.recorder(scope).mark("T8", point); }
-  tool(scope: PerceptionRuntimeScope, toolCallId: string) { return traceTool(this.recorder(scope), toolCallId); }
+  tool(scope: PerceptionRuntimeScope, toolCallId: string) { return traceTool(this.recorder(scope), toolCallId, this.options.clock); }
   harness(scope: PerceptionRuntimeScope, event: HarnessEvent) {
     if (!event.metadata?.perceptionTrace) return;
     const trace = this.recorder(scope);

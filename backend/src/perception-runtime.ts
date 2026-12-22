@@ -1,3 +1,4 @@
+import { perceptionWallMs } from "./perception-clock";
 import { DesktopExecution } from "./desktop-execution";
 import { ExecutionAuthority, type ExecutionApproval, type ExecutionGrant, type VerifiedExecutionScope } from "./execution-authority";
 import type { BoundExecutionExperience, ExecutionExperienceRef } from "./execution-experience";
@@ -277,7 +278,7 @@ export class PerceptionRuntime {
     this.authority = options.authority ?? new ExecutionAuthority(options.approval ?? { approve: async () => false });
     this.scheduler = options.scheduler ?? new PerceptionScheduler();
     this.sharing = options.sharing ?? new PerceptionSharing();
-    this.now = options.clock ?? Date.now;
+    this.now = options.clock ?? perceptionWallMs;
     this.tracing = options.tracing ?? (options.trace ? undefined : new PerceptionTraceAdapter());
   }
 
