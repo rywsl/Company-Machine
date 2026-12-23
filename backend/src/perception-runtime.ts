@@ -61,6 +61,8 @@ export type PerceptionRuntimeSnapshot = Readonly<{
   reusedStructure?: boolean;
   value: Readonly<{
     page: object;
+    /** Read-only component roles, fresh desktop evidence only. */
+    relations?: readonly unknown[];
     scope: object;
     decision: object;
     changes?: readonly PerceptionChange[];
@@ -85,7 +87,7 @@ export interface PerceptionRuntimeSession {
   readonly capabilities?: ExecutionCapabilities;
   observe(request: Args, control: PerceptionRuntimeControl): Promise<{status:string; snapshot?: PerceptionRuntimeSnapshot; evidence?: object}>;
   correct?(request: { frame: number; structureRevision: number; change: unknown },
-    control: PerceptionRuntimeControl): Promise<{ status: string; structureRevision?: number }>;
+    control: PerceptionRuntimeControl): Promise<{ status: string; structureRevision?: number; relation?: unknown }>;
   execute(plan: unknown, control: PerceptionRuntimeControl): Promise<{status:string}>;
   recover(request: {segmentId:string}, control: PerceptionRuntimeControl): Promise<{status:string}>;
   close(): Promise<void>;
@@ -194,9 +196,45 @@ function id(value: unknown): value is string {
 function count(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
+const roleId = (v: unknown): v is string => typeof v === "string" && /^role\.[a-f0-9]{32}$/.test(v);
+function roleName(v: unknown): v is string {
+  return id(v) && Buffer.byteLength(v) <= 96 && !/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(v);
+}
+function regionBox(value: unknown, width = 8192, height = 8192): value is number[] {
+  return Array.isArray(value) && value.length === 4 && value.every(count) &&
+    value[0] < value[2] && value[1] < value[3] && value[2] <= width && value[3] <= height;
+}
+function relationReceipt(value: unknown, change: Args) {
+  const code = "PERCEPTION_CORRECTION_FAILED";
+  fields(value, ["id","state","storage","via"]);
+  const { id, state, storage, via } = value;
+  requireValue(typeof state === "string" && (storage === "none" || storage === "lease" || storage === "project"), code);
+  if (change.op === "unrelate") {
+    requireValue(storage === "none" && via === undefined && ((state === "revoked" && id === change.id) ||
+      (state === "not_found" && id === undefined)), code);
+  } else {
+    requireValue(["verified","no_anchor","no_target","no_model","ambiguous","budget","limit"].includes(state) &&
+      (storage === "none" ? id === undefined : roleId(id)) &&
+      (state === "verified" ? via === "model" || via === "crop" : via === undefined && storage !== "project"), code);
+  }
+  return { state, storage, ...(id !== undefined && { id }), ...(via !== undefined && { via }) };
+}
 function validateCorrection(args: Args) {
   requireValue(args.kind !== "browser" && count(args.frame) && count(args.structureRevision));
   const { change } = args;
+  if ((change as Args)?.op === "relate") {
+    fields(change, ["op","anchor","box","name","vertical","horizontal"]);
+    const { anchor, box, name, horizontal, vertical } = change;
+    requireValue(regionBox(anchor) && regionBox(box) && roleName(name) &&
+      (horizontal === undefined || horizontal === "left" || horizontal === "center" || horizontal === "right") &&
+      (vertical === undefined || vertical === "top" || vertical === "center" || vertical === "bottom"));
+    return;
+  }
+  if ((change as Args)?.op === "unrelate") {
+    fields(change, ["op","id"]);
+    requireValue(roleId(change.id));
+    return;
+  }
   const mutable = ["box", "parent", "layer", "kind", "name", "purpose"];
   fields(change, ["op", "target", "revision", "replace", ...mutable]);
   const { op, box, target, parent, layer, replace, revision } = change;
@@ -681,6 +719,13 @@ export class PerceptionRuntime {
     requireValue(!execution.running && !entry.correcting, "EXECUTION_CONTROL_BUSY");
     const shown = entry.correction;
     const { frame, structureRevision, change } = args as { frame: number; structureRevision: number; change: Args };
+    const relation = change.op === "relate" || change.op === "unrelate";
+    if (relation) {
+      manager.assert(entry.id, entry.leaseScope, "pixels");
+      if (change.op === "relate") requireValue(entry.canvas?.width && entry.canvas.height &&
+        regionBox(change.anchor, entry.canvas.width, entry.canvas.height) &&
+        regionBox(change.box, entry.canvas.width, entry.canvas.height));
+    }
     const prior = (change.op === "revoke" ? change.revision : change.replace) as number | undefined;
     const stale = "PERCEPTION_CORRECTION_STALE";
     requireValue(shown && shown.frame === frame && shown.revision === structureRevision &&
@@ -707,7 +752,7 @@ export class PerceptionRuntime {
           requireValue(await permit.active() && fresh(), stale);
           // Reserve the full bounded receipt before authorizing a native edit.
           // A rejected or ambiguous write never restores old input decisions.
-          const usage = { newTokens: estimatePerceptionTokens({ status: "ok", structureRevision: 0x7fffffff }) };
+          const usage = { newTokens: relation ? 192 : estimatePerceptionTokens({ status: "ok", structureRevision: 0x7fffffff }) };
           requireValue(entry.budget.charge(usage, decisionId) && manager.charge(entry.id, usage, decisionId), "PERCEPTION_BUDGET");
           const signal = AbortSignal.any([controller.signal, cancel, permit.signal]);
           const control = this.control(entry, signal, permit.active);
@@ -720,6 +765,12 @@ export class PerceptionRuntime {
           const result = await session.correct!({ frame, structureRevision, change }, control);
           requireValue(await permit.active(), "PERCEPTION_REVOKED");
           if (result.status === "stale" || result.status === "source_changed") throw new FactoryError(stale, "请重新观察当前页面");
+          if (relation) {
+            requireValue(result.status === "ok" && result.structureRevision === structureRevision, "PERCEPTION_CORRECTION_FAILED");
+            const receipt = relationReceipt(result.relation, change);
+            if (receipt.storage === "project") requireValue(grant.permissions.experience && grant.permissions.persist, "PERCEPTION_CORRECTION_FAILED");
+            return { status: "ok", structureRevision, relation: receipt };
+          }
           requireValue(result.status === "ok" && count(result.structureRevision) &&
             result.structureRevision > structureRevision && result.structureRevision <= 0x7fffffff, "PERCEPTION_CORRECTION_FAILED");
           if (prior !== undefined) entry.written.delete(prior);
@@ -920,6 +971,24 @@ export class PerceptionRuntime {
         });
         if (delivered) response.image = delivered;
       }
+      if (value.relations?.length && request.consistency === "fresh" && entry.scope.kind === "desktop" &&
+          grant.permissions.pixels && !response.blocked && !snapshot.pendingChanges && !snapshot.continuityGap &&
+          !value.continuityGap && entry.execution.decisionRevision === revision && acknowledged === entry.harness.cursor) {
+        const bounds = entry.canvas;
+        requireValue(bounds?.width && bounds.height && Array.isArray(value.relations) && value.relations.length <= 16, "PERCEPTION_INVALID_SNAPSHOT");
+        const relations = value.relations.map(item => {
+          fields(item, ["id","name","anchor","box","via","can_act"]);
+          const { id, name, anchor, box, via, can_act } = item;
+          requireValue(roleId(id) && roleName(name) && regionBox(anchor, bounds.width, bounds.height) &&
+            regionBox(box, bounds.width, bounds.height) && (via === "model" || via === "crop") && can_act === false,
+            "PERCEPTION_INVALID_SNAPSHOT");
+          return { id, name, anchor: [...anchor], box: [...box], via, can_act: false };
+        });
+        // Optional annotations may never crowd out the observation itself.
+        const ceiling = Math.min(lease.budget.maxNewTokensPerDecision, entry.budget.budget.maxNewTokensPerDecision);
+        if (estimatePerceptionTokens({ ...response, relations }) <= ceiling - entry.budget.snapshot().decisionTokens)
+          response.relations = relations;
+      }
       requireValue(entry.budget.charge({ newTokens: estimatePerceptionTokens(response) }, decisionId) &&
         manager.charge(entry.id, { newTokens: estimatePerceptionTokens(response) }, decisionId), "PERCEPTION_BUDGET");
       if (entry.execution.decisionRevision !== revision ||
@@ -930,6 +999,7 @@ export class PerceptionRuntime {
           entry.manager.status(entry.id)?.status === "active", "PERCEPTION_REVOKED");
         const publish = !response.blocked && !snapshot.continuityGap && !value.continuityGap && !snapshot.pendingChanges &&
           entry.execution.decisionRevision === revision && !entry.correcting && !entry.execution.running;
+        if (!publish || entry.failure || entry.blockingWrites || acknowledged !== entry.harness.cursor) delete response.relations;
         if (publish || reset) {
           const previous = entry.correction;
           const { objects, active, suspended } = page as Args;

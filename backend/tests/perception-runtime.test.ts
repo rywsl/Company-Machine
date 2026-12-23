@@ -982,6 +982,53 @@ function correctionFixture(options: PerceptionRuntimeOptions = {}) {
 }
 const addRegion = { op: "add", box: [1, 1, 5, 5], kind: "button", name: "确认", layer: "ui" };
 
+test("component teaching separates receipt, visibility and action rights on fresh desktop frames", async () => {
+  const f = correctionFixture();
+  const id = "role." + "a".repeat(32);
+  const edit = { op: "relate", anchor: [1, 1, 12, 14], box: [14, 2, 23, 11], name: "Copy", vertical: "top" };
+  const match = { id, anchor: edit.anchor, box: edit.box, name: edit.name, via: "crop", can_act: false };
+  try {
+    const denied = await f.observe();
+    await expect(f.call(f.correct(denied.leaseId, edit))).rejects.toMatchObject({ code: "PERCEPTION_LEASE_DENIED" });
+    await f.call({ op: "stop", leaseId: denied.leaseId });
+    f.grant({ ...f.grants, permissions: { ...f.grants.permissions, pixels: true } });
+    const { leaseId } = await f.call(start);
+    const observe = () => f.call({ op: "observe", leaseId });
+    const first = await observe();
+    for (const invalid of [{ ...edit, via: "model" }, { ...edit, vertical: "middle" }, { ...edit, box: [8, 1, 25, 11] },
+      { ...edit, name: "a\n" }, { op: "unrelate", id: f.visible() }]) {
+      await expect(f.call(f.correct(leaseId, invalid))).rejects.toMatchObject({ code: "PERCEPTION_INVALID" });
+    }
+    f.session.correct = async request => ({ status: "ok", structureRevision: request.structureRevision,
+      relation: { id, state: (request.change as Args).op === "relate" ? "no_model" : "revoked",
+        storage: (request.change as Args).op === "relate" ? "lease" : "none" } });
+    expect(await f.call(f.correct(leaseId, edit))).toEqual({ status: "ok", structureRevision: 0,
+      relation: { id, state: "no_model", storage: "lease" } });
+    await expect(f.call({ op: "execute", leaseId, plan: plan(first) })).rejects.toMatchObject({ code: "EXECUTION_INVALID" });
+    await expect(f.call(f.correct(leaseId, edit))).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    f.runtime.beginDecision(scope, "next");
+    expect(await observe()).not.toHaveProperty("relations");
+    const read = f.session.observe;
+    let pendingChanges = false;
+    f.session.observe = async (...args) => {
+      const { snapshot } = await read(...args);
+      return { status: "ok", snapshot: { ...snapshot!, pendingChanges, value: { ...snapshot!.value, relations: [match] } } };
+    };
+    expect((await observe()).relations).toEqual([match]);
+    expect(await f.call({ op: "observe", leaseId, consistency: "latest" })).not.toHaveProperty("relations");
+    f.runtime.beginDecision(scope, "hidden");
+    pendingChanges = true;
+    expect(await observe()).not.toHaveProperty("relations");
+    pendingChanges = false;
+    match.can_act = true;
+    await expect(observe()).rejects.toMatchObject({ code: "PERCEPTION_INVALID_SNAPSHOT" });
+    match.can_act = false;
+    await observe();
+    expect(await f.call(f.correct(leaseId, { op: "unrelate", id }))).toMatchObject({ relation: { state: "revoked" } });
+    expect(f.counts.executed).toBe(0);
+  } finally { f.close(); }
+});
+
 test("desktop corrections require an annotated lease and a successfully delivered current observation", async () => {
   const f = correctionFixture();
   try {

@@ -215,6 +215,12 @@ For a missing region use `add` and an original-image `box`. For a false positive
 
 When a trusted host enables `visualExperience` and the lease also grants pixel, experience and persistence access, a correction backed by a trusted icon and its surroundings becomes a project candidate. After explicit host review through `approveExperience`, later authorized sessions for the same account, Operator and desktop can request `includePage: true` and inspect `page.objects[].annotations` for a unique match. Replacing a correction retires its earlier record and requires a new review. Revocation clears the corresponding evidence. A successful correction receipt confirms only the local edit. Project experience excludes raw images, stays out of training and grants no input privileges.
 
+#### Teach a relative location
+
+With pixel access, pass the bubble and icon boxes from one fresh desktop frame to `mcu.correct`. For an icon aligned with the top centre, use `change: { op: "relate", anchor: bubbleBox, box: copyBox, name: "Copy", horizontal: "center", vertical: "top" }`. Use the current `view.summary.frame` and `view.structureRevision`. The icon needs no existing reference.
+
+Check `relation.state` for current model confirmation (`verified`) or a failed search (`no_model`). Check `relation.storage` separately for the current lease (`lease`), a reviewed project role (`project`) or no saved rule (`none`). Subsequent fresh observations automatically return supported matches in `relations`. A role can occur on several rows. Confirm the intended message separately and never act on a predicted offset. To revoke, submit `change: { op: "unrelate", id: receipt.relation.id }` using a fresh observation.
+
 #### Continue after a desktop canvas change
 
 Discard earlier plans, region references and image IDs when the desktop width, height or `epoch` changes, or when the host reports a reset or continuity gap, even if the lease stays open. The reset view has `blocked: true` and `continuityGap: true`. It is read-only and contains no image or action evidence. While a fresh observation is required, `latest` cannot clear the block and `afterAction` returns `unknown_action`. Request `await mcu.observe({...target, consistency: "fresh", includePage: true})` in the foreground. Check for `ok`, no block, no gap and no pending changes before rechecking the target, requesting images or preparing a new plan.

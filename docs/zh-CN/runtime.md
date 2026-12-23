@@ -281,6 +281,22 @@ async function nameRegion(mcu, target, view, ref, name) {
 
 宿主启用 `visualExperience`，且租约另有像素、经验和持久化权限时，系统会把有可信图标和周边证据的纠正登记为本项目的候选。宿主通过 `approveExperience` 独立复核后，同一账号、工位和桌面上的后续会话可用 `includePage: true` 查看唯一匹配的 `page.objects[].annotations`。替换会使旧记录失效，新记录需要重新复核。撤销会清除对应经验。纠正成功只确认当前结构已修改。项目经验不包含原图，不用于训练，不授予输入权限。
 
+#### 教一次相对位置
+
+若按钮随聊天气泡变宽而移动，在具备像素权限时，把同帧原图的气泡框和按钮框一起交给宿主。示例中按钮跟随气泡顶部中央，图标可以还没有区域引用。
+
+```js
+const view = await mcu.observe({ ...target, consistency: "fresh" })
+const receipt = await mcu.correct({
+  ...target, frame: view.summary.frame, structureRevision: view.structureRevision,
+  change: { op: "relate", anchor: bubbleBox, box: copyBox, name: "复制",
+    horizontal: "center", vertical: "top" }
+})
+const next = await mcu.observe({ ...target, consistency: "fresh" })
+```
+
+先看 `receipt.relation.state`。只有 `verified` 表示模型已确认当前按钮，`no_model` 表示重查仍没有命中。再看 `storage`，`lease` 只在当前租约有效，`project` 可在原项目的相同授权上下文自动复用，`none` 表示未保存。之后直接看 `next.relations`。没有结果时不能按预期位置猜测。多行同名时仍要核对具体消息。撤销用新观察的帧与版本提交 `change: {op: "unrelate", id: receipt.relation.id}`。详见[组件关系](../../spec/system/perception-runtime.md#组件关系)。
+
 #### 桌面画布变化后如何继续
 
 桌面宽高或画布代次 `epoch` 改变，或出现 `reset`、连续性缺口时，即使租约未变，也要丢弃旧计划、区域引用和图片编号。重置页带 `blocked: true` 和 `continuityGap: true`，只供阅读，不含图片和动作证明。此时 `latest` 不能解除阻断，`afterAction` 返回 `unknown_action`。再调用 `await mcu.observe({...target, consistency: "fresh", includePage: true})`。确认状态为 `ok`，没有阻断、缺口和待处理变化后，再核对目标、申请图片或准备新计划。

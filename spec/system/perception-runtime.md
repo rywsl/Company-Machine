@@ -31,6 +31,7 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 - 实现：`backend/src/perception-sharing.ts#PerceptionSharing`
 - 实现：`backend/src/perception-runtime.ts#PerceptionRuntimeOptions`
 - 实现：`backend/src/perception-runtime.ts#PerceptionRuntimeSession`
+- 实现：`backend/src/perception-runtime.ts#relationReceipt`
 - 实现：`backend/src/perception-runtime.ts#validateCorrection`
 - 实现：`backend/src/perception-runtime.ts#correct`
 - 实现：`backend/src/perception-runtime.ts#invoke`
@@ -89,7 +90,7 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 | `mcu.perception.start`、`mcu.perception.update` | 用 `mode`、`purpose`、`focus`、`durationMs` 表达观察意图和期限 |
 | `mcu.perception.status`、`pause`、`resume`、`stop` | 对已有租约查询、暂停、重新授权恢复或结束 |
 | `mcu.observe` | 通过 `consistency`、`freshness`、`timeoutMs` 请求观察，动作后取证带 `actionId` 和 `require`，图片另用 `image` |
-| `mcu.correct` | 只在当前桌面租约内提交一次区域纠正，传 `frame`、`structureRevision` 和 `change` |
+| `mcu.correct` | 在当前桌面租约内提交一次区域纠正或组件关系教学，传 `frame`、`structureRevision` 和 `change` |
 | `mcu.watch` | 在 `watch` 中提供总超时、可选的停滞时限和通知条件。在外层传 `waitForWake: true` 请求回合结束后等待恢复 |
 | `mcu.events.read`、`mcu.events.ack` | `after` 为已读位置，`through` 为已处理的连续末序号 |
 | `mcu.execute`、`mcu.executeAsync` | 提交 `plan`，默认等待短计划的执行回执，异步请求先取执行编号 |
@@ -254,6 +255,8 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 | `update` | `target` 指定当前区域，至少修改 `box`、`kind`、`name`、`purpose`、`layer`、`parent` 中的一项 |
 | `hallucination` | `target` 指定当前可核实的误检区域 |
 | `revoke` | `revision` 指定要撤销的历史纠正修订 |
+| `relate` | 原图中的参照框 `anchor`、目标框 `box`、角色名 `name`，可选水平和垂直对齐 |
+| `unrelate` | 使用关系回执或当前命中的 `id` 撤销同作用域的关系 |
 
 外层 `kind` 指来源类型，`change.kind` 描述区域类别。`layer` 为 `unknown`、`ui`、`overlay` 或 `content`。`parent` 是已交付的父区域引用，`null` 表示解除父级关联。前三种操作可用 `replace` 指出被替换的纠正修订。`replace` 和撤销操作的 `revision` 须属于本租约。原画布内可使用本租约签发且仍处于 `active` 或 `suspended` 的修订。换画布后的修订须先通过下述迁移核验。
 
@@ -266,6 +269,14 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 预算不足时优先保留当前引用和几何信息，整项省略不适合展示的可选字段。完整名称和来源列表不截断。`deliveredPerceptionRefs` 只从成功生成的摘要中提取实际展示的引用，被删行、超预算或未交付的引用不可使用。
 
 运行时在交给宿主前预扣回执额度，并使已交付的旧决策依据和图片编号失效。成功返回 `{status: "ok", structureRevision}`。保存本次修订号供后续替换或撤销。即使原生结果不明，下一次也应使用 `fresh` 重新观察。写入与读回沿用当前决策预算。标注是否出现在新观察中、能否继续匹配、能否派发输入和业务是否完成分别核验。
+
+#### 组件关系
+
+关系教学还须有 `pixels` 权限。两个框属于同一张已交付的当前桌面原图。角色名最多 96 个 UTF-8 字节。`horizontal` 取 `left/center/right`，`vertical` 取 `top/center/bottom`，缺省时宿主由示例估计对齐边。教学只记录外观与相对位置，不在原生页补框。关系操作保持 `structureRevision` 不变，消耗旧决策依据，使用独立的 `role.` 编号。运行时预留 192 个回执字节。
+
+回执中的 `relation.state` 为 `verified` 时，`via` 区分整图模型命中 `model` 和局部模型复查命中 `crop`。其余状态包括参照未找到 `no_anchor`、图标证据不足 `no_target`、模型未确认 `no_model`、歧义 `ambiguous`、预算不足 `budget`、本地容量已满 `limit`、已撤销 `revoked`、记录不存在 `not_found`。`storage` 独立表示未保存 `none`、当前租约 `lease`、宿主审核后可在原项目复用 `project`。存储状态不能证明目标存在。未验证的提示不得持久复用。
+
+后续前台 `fresh` 自动查询，普通摘要模式也可在响应顶层取得 `relations`。每次最多 16 项，每项仅含 `id/name/anchor/box/via/can_act`。宿主以当前轮廓和目标图标复验位置，只接纳模型独立支持的目标。重查计入推理预算。缺口、阻断、待处理变化、无可信检测、冲突及超预算时省略相应结果。同一角色可对应多行，结果不建立消息实例身份，不改变有效页、动作依据或权限。角色没有可执行引用。项目复用沿用桌面经验授权，按项目、账号、隔离域、工位、桌面及窗口上下文隔离。训练流程不读取这些经验。
 
 #### 项目内复用
 
@@ -306,6 +317,8 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 `EVENT_GAP` 表示消费范围出现缺口。保留缺口记录，重建当前依据并核对相关动作的结果。事件持久化失败时，不得依赖缺失事件继续推进。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/perception-runtime.test.ts#component teaching separates receipt, visibility and action rights on fresh desktop frames`
 
 - 验收：`backend/tests/desktop-experience.test.ts#sync desktop experience persists approved evidence and isolates surfaces through revocation and purge`
 - 验收：`backend/tests/desktop-experience.test.ts#async desktop experience persists approved evidence and isolates surfaces through revocation and purge`
