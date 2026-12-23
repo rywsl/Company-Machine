@@ -985,7 +985,7 @@ const addRegion = { op: "add", box: [1, 1, 5, 5], kind: "button", name: "确认"
 test("component teaching separates receipt, visibility and action rights on fresh desktop frames", async () => {
   const f = correctionFixture();
   const id = "role." + "a".repeat(32);
-  const edit = { op: "relate", anchor: [1, 1, 12, 14], box: [14, 2, 23, 11], name: "Copy", vertical: "top" };
+  const edit = { op: "relate", anchor: [1, 1, 12, 14], box: [14, 2, 23, 11], name: "Copy", alignY: "top" };
   const match = { id, anchor: edit.anchor, box: edit.box, name: edit.name, via: "crop", can_act: false };
   try {
     const denied = await f.observe();
@@ -995,7 +995,7 @@ test("component teaching separates receipt, visibility and action rights on fres
     const { leaseId } = await f.call(start);
     const observe = () => f.call({ op: "observe", leaseId });
     const first = await observe();
-    for (const invalid of [{ ...edit, via: "model" }, { ...edit, vertical: "middle" }, { ...edit, box: [8, 1, 25, 11] },
+    for (const invalid of [{ ...edit, via: "model" }, { ...edit, alignY: "middle" }, { ...edit, box: [8, 1, 25, 11] },
       { ...edit, name: "a\n" }, { op: "unrelate", id: f.visible() }]) {
       await expect(f.call(f.correct(leaseId, invalid))).rejects.toMatchObject({ code: "PERCEPTION_INVALID" });
     }

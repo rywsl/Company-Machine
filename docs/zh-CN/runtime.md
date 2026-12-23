@@ -290,7 +290,7 @@ const view = await mcu.observe({ ...target, consistency: "fresh" })
 const receipt = await mcu.correct({
   ...target, frame: view.summary.frame, structureRevision: view.structureRevision,
   change: { op: "relate", anchor: bubbleBox, box: copyBox, name: "复制",
-    horizontal: "center", vertical: "top" }
+    alignX: "center", alignY: "top" }
 })
 const next = await mcu.observe({ ...target, consistency: "fresh" })
 ```

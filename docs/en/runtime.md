@@ -217,7 +217,7 @@ When a trusted host enables `visualExperience` and the lease also grants pixel, 
 
 #### Teach a relative location
 
-With pixel access, pass the bubble and icon boxes from one fresh desktop frame to `mcu.correct`. For an icon aligned with the top centre, use `change: { op: "relate", anchor: bubbleBox, box: copyBox, name: "Copy", horizontal: "center", vertical: "top" }`. Use the current `view.summary.frame` and `view.structureRevision`. The icon needs no existing reference.
+With pixel access, pass the bubble and icon boxes from one fresh desktop frame to `mcu.correct`. For an icon aligned with the top centre, use `change: { op: "relate", anchor: bubbleBox, box: copyBox, name: "Copy", alignX: "center", alignY: "top" }`. Use the current `view.summary.frame` and `view.structureRevision`. The icon needs no existing reference.
 
 Check `relation.state` for current model confirmation (`verified`) or a failed search (`no_model`). Check `relation.storage` separately for the current lease (`lease`), a reviewed project role (`project`) or no saved rule (`none`). Subsequent fresh observations automatically return supported matches in `relations`. A role can occur on several rows. Confirm the intended message separately and never act on a predicted offset. To revoke, submit `change: { op: "unrelate", id: receipt.relation.id }` using a fresh observation.
 

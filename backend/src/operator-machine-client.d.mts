@@ -23,7 +23,7 @@ type RegionFields = {
 type RegionUpdate = { [K in keyof RegionFields]: Pick<RegionFields, K> & Partial<RegionFields> }[keyof RegionFields];
 export type PerceptionCorrection =
   | { op: "relate"; anchor: RegionFields["box"]; box: RegionFields["box"]; name: string;
-      horizontal?: "left" | "center" | "right"; vertical?: "top" | "center" | "bottom" }
+      alignX?: "left" | "center" | "right"; alignY?: "top" | "center" | "bottom" }
   | { op: "unrelate"; id: string }
   | ({ op: "add"; replace?: number } & Pick<RegionFields, "box"> & Partial<RegionFields>)
   | ({ op: "update"; target: string; replace?: number } & RegionUpdate)

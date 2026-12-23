@@ -272,7 +272,7 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 
 #### 组件关系
 
-关系教学还须有 `pixels` 权限。两个框属于同一张已交付的当前桌面原图。角色名最多 96 个 UTF-8 字节。`horizontal` 取 `left/center/right`，`vertical` 取 `top/center/bottom`，缺省时宿主由示例估计对齐边。教学只记录外观与相对位置，不在原生页补框。关系操作保持 `structureRevision` 不变，消耗旧决策依据，使用独立的 `role.` 编号。运行时预留 192 个回执字节。
+关系教学还须有 `pixels` 权限。两个框属于同一张已交付的当前桌面原图。角色名最多 96 个 UTF-8 字节。`alignX` 取 `left/center/right`，`alignY` 取 `top/center/bottom`，缺省时宿主由示例估计对齐边。教学只记录外观与相对位置，不在原生页补框。关系操作保持 `structureRevision` 不变，消耗旧决策依据，使用独立的 `role.` 编号。运行时预留 192 个回执字节。
 
 回执中的 `relation.state` 为 `verified` 时，`via` 区分整图模型命中 `model` 和局部模型复查命中 `crop`。其余状态包括参照未找到 `no_anchor`、图标证据不足 `no_target`、模型未确认 `no_model`、歧义 `ambiguous`、预算不足 `budget`、本地容量已满 `limit`、已撤销 `revoked`、记录不存在 `not_found`。`storage` 独立表示未保存 `none`、当前租约 `lease`、宿主审核后可在原项目复用 `project`。存储状态不能证明目标存在。未验证的提示不得持久复用。
 

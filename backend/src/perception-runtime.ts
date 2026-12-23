@@ -223,11 +223,11 @@ function validateCorrection(args: Args) {
   requireValue(args.kind !== "browser" && count(args.frame) && count(args.structureRevision));
   const { change } = args;
   if ((change as Args)?.op === "relate") {
-    fields(change, ["op","anchor","box","name","vertical","horizontal"]);
-    const { anchor, box, name, horizontal, vertical } = change;
+    fields(change, ["op","anchor","box","name","alignY","alignX"]);
+    const { anchor, box, name, alignX, alignY } = change;
     requireValue(regionBox(anchor) && regionBox(box) && roleName(name) &&
-      (horizontal === undefined || horizontal === "left" || horizontal === "center" || horizontal === "right") &&
-      (vertical === undefined || vertical === "top" || vertical === "center" || vertical === "bottom"));
+      (alignX === undefined || alignX === "left" || alignX === "center" || alignX === "right") &&
+      (alignY === undefined || alignY === "top" || alignY === "center" || alignY === "bottom"));
     return;
   }
   if ((change as Args)?.op === "unrelate") {
