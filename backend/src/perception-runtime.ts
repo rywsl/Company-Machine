@@ -92,6 +92,9 @@ export type PerceptionRuntimeEvent = Readonly<{
 }>;
 export interface PerceptionRuntimeSession {
   readonly metered?: boolean;
+  readonly relationVersion?: 1 | 2;
+  resolveRelations?(snapshot: PerceptionRuntimeSnapshot, control: PerceptionRuntimeControl): Promise<readonly unknown[]>;
+  currentRelations?(snapshot: PerceptionRuntimeSnapshot, control: PerceptionRuntimeControl): Promise<boolean>;
   readonly capabilities?: ExecutionCapabilities;
   observe(request: Args, control: PerceptionRuntimeControl): Promise<{status:string; snapshot?: PerceptionRuntimeSnapshot; evidence?: object}>;
   correct?(request: { frame: number; structureRevision: number; change: unknown },
@@ -127,6 +130,9 @@ export type PerceptionRuntimeOptions = Readonly<{
   onEvent?(scope: VerifiedExecutionScope, event: PerceptionEvent): Promise<void> | void;
   /** Disable optional event and background observation details. Safety and wake notices remain available. */
   contextInjection?: boolean;
+  /** Paired is the normal correction path. Adaptive still samples unchanged
+   * screens periodically so a totally missed control can be discovered. */
+  contextImagePolicy?: "paired" | "adaptive";
 }>;
 
 type Live = () => boolean | Promise<boolean>;
@@ -146,6 +152,7 @@ type Binding = {
   images: PerceptionImageDelivery;
   controller: AbortController;
   pinnedDecision?: string;
+  lastImage?: { canvas: number; revision: number; skipped: number };
   unsubscribe?: () => void;
   timer?: ReturnType<typeof setTimeout>;
   expiry?: ReturnType<typeof setTimeout>;
@@ -185,6 +192,9 @@ type Binding = {
   waiting?: boolean;
   wakeThrough?: number;
   backgroundSnapshot?: {
+    resolveRelations?: (control: PerceptionRuntimeControl) => Promise<readonly unknown[]>;
+    currentRelations?: (control: PerceptionRuntimeControl) => Promise<boolean>;
+    resolved?: { decision: string; relations: Args[] };
     summary: PerceptionSummary;
     rows: ReturnType<typeof perceptionRows>;
     confirmCorrection?: (refs: readonly string[]) => void;
@@ -236,6 +246,56 @@ function regionBox(value: unknown, width = 8192, height = 8192): value is number
   return Array.isArray(value) && value.length === 4 && value.every(count) &&
     value[0] < value[2] && value[1] < value[3] && value[2] <= width && value[3] <= height;
 }
+const partKinds = ["icon", "region", "point", "segment", "polygon"];
+const revealKinds = ["always", "hover", "focus", "selected", "expanded", "unknown"];
+function validPoints(kind: unknown, points: unknown, box: number[]) {
+  if (points === undefined) return kind === "icon" || kind === "region";
+  return Array.isArray(points) && points.length <= 8 &&
+    (kind === "point" ? points.length === 1 : kind === "segment" ? points.length === 2 :
+      kind === "polygon" ? points.length >= 3 : points.length === 0) &&
+    points.every(p => Array.isArray(p) && p.length === 2 && p.every((v, k) => count(v) && v >= box[k] && v < box[k + 2]));
+}
+function validateTopology(change: Args, width = 8192, height = 8192) {
+  const {anchor, box, name, alignX, alignY, parents = [], peers = [], points, trigger, motion,
+    part = "icon", reveal = "always"} = change;
+  requireValue(regionBox(anchor, width, height) && regionBox(box, width, height) && roleName(name) &&
+    (alignX === undefined || ["left","center","right","relative"].includes(alignX as string)) &&
+    (alignY === undefined || ["top","center","bottom","relative"].includes(alignY as string)) &&
+    (motion === undefined || motion === "ordered" || motion === "reorder") &&
+    partKinds.includes(part as string) && revealKinds.includes(reveal as string) &&
+    Array.isArray(parents) && parents.length <= 4 && Array.isArray(peers) && peers.length <= 2 &&
+    [...parents, ...peers].every(b => regionBox(b, width, height)) && validPoints(part, points, box) &&
+    (trigger === undefined || (reveal !== "always" && regionBox(trigger, width, height))));
+}
+function checkedRelations(entry: Binding, items: readonly unknown[]): Args[] {
+  const {width, height} = entry.canvas ?? {};
+  const code = "PERCEPTION_INVALID_SNAPSHOT";
+  requireValue(width && height && Array.isArray(items) && items.length <= 16, code);
+  const bounds = (b: unknown) => regionBox(b, width, height);
+  return items.map(item => {
+    fields(item, ["id","name","anchor","box","via","can_act","part","owner","state","instance",
+      "instanceId","taught","trigger","points","reveal"]);
+    const { id, name, anchor, box, via, can_act, owner, state, instance, instanceId, taught, trigger, points, part, reveal } = item;
+    requireValue(roleId(id) && roleName(name) && bounds(anchor) && can_act === false, code);
+    if (state === undefined) {
+      fields(item, ["id","name","anchor","box","via","can_act"]);
+      requireValue(bounds(box) && (via === "model" || via === "crop"), code);
+    } else {
+      requireValue(entry.session.relationVersion === 2 && bounds(owner) && partKinds.includes(part as string) &&
+        ["verified","selection","latent_role","unverified_slot","ambiguous"].includes(state as string) &&
+        ["verified","unresolved","ambiguous","unique_visible"].includes(instance as string) &&
+        (instance === "verified" ? typeof instanceId === "string" && instanceId.startsWith(id + ".") &&
+          /^[1-9]\d{0,19}$/.test(instanceId.slice(id.length + 1)) : instanceId === undefined) &&
+        (taught === undefined || taught === true) && (reveal === undefined || revealKinds.includes(reveal as string)) &&
+        (trigger === undefined || bounds(trigger)) &&
+        (state !== "latent_role" || ["hover","focus","selected","expanded"].includes(reveal as string)) &&
+        (state === "verified" ? part === "icon" && bounds(box) && (via === "model" || via === "crop") && points === undefined :
+          via === undefined && (state === "selection" ? part !== "icon" && bounds(box) && validPoints(part, points, box) :
+            box === undefined && points === undefined)), code);
+    }
+    return structuredClone(item);
+  });
+}
 function relationReceipt(value: unknown, change: Args) {
   const code = "PERCEPTION_CORRECTION_FAILED";
   fields(value, ["id","state","storage","via"]);
@@ -245,7 +305,8 @@ function relationReceipt(value: unknown, change: Args) {
     requireValue(storage === "none" && via === undefined && ((state === "revoked" && id === change.id) ||
       (state === "not_found" && id === undefined)), code);
   } else {
-    requireValue(["verified","no_anchor","no_target","no_model","ambiguous","budget","limit"].includes(state) &&
+    requireValue(["verified","selection","no_anchor","no_target","no_model","ambiguous","budget","limit"].includes(state) &&
+      (state !== "selection" || (change.part !== undefined && change.part !== "icon" && storage === "lease")) &&
       (storage === "none" ? id === undefined : roleId(id)) &&
       (state === "verified" ? via === "model" || via === "crop" : via === undefined && storage !== "project"), code);
   }
@@ -255,11 +316,8 @@ function validateCorrection(args: Args) {
   requireValue(args.kind !== "browser" && count(args.frame) && count(args.structureRevision));
   const { change } = args;
   if ((change as Args)?.op === "relate") {
-    fields(change, ["op","anchor","box","name","alignY","alignX"]);
-    const { anchor, box, name, alignX, alignY } = change;
-    requireValue(regionBox(anchor) && regionBox(box) && roleName(name) &&
-      (alignX === undefined || alignX === "left" || alignX === "center" || alignX === "right") &&
-      (alignY === undefined || alignY === "top" || alignY === "center" || alignY === "bottom"));
+    fields(change, ["op","anchor","box","name","alignY","alignX","parents","peers","part","points","trigger","motion","reveal"]);
+    validateTopology(change);
     return;
   }
   if ((change as Args)?.op === "unrelate") {
@@ -770,9 +828,10 @@ export class PerceptionRuntime {
     const relation = change.op === "relate" || change.op === "unrelate";
     if (relation) {
       manager.assert(entry.id, entry.leaseScope, "pixels");
-      if (change.op === "relate") requireValue(entry.canvas?.width && entry.canvas.height &&
-        regionBox(change.anchor, entry.canvas.width, entry.canvas.height) &&
-        regionBox(change.box, entry.canvas.width, entry.canvas.height));
+      if (change.op === "relate") {
+        requireValue(entry.canvas?.width && entry.canvas.height);
+        validateTopology(change, entry.canvas.width, entry.canvas.height);
+      }
     }
     const prior = (change.op === "revoke" ? change.revision : change.replace) as number | undefined;
     const stale = "PERCEPTION_CORRECTION_STALE";
@@ -817,10 +876,13 @@ export class PerceptionRuntime {
           requireValue(await permit.active(), "PERCEPTION_REVOKED");
           if (result.status === "stale" || result.status === "source_changed") throw new FactoryError(stale, "请重新观察当前页面");
           if (relation) {
-            requireValue(result.status === "ok" && result.structureRevision === structureRevision, "PERCEPTION_CORRECTION_FAILED");
+            requireValue(result.status === "ok", "PERCEPTION_CORRECTION_FAILED");
             const receipt = relationReceipt(result.relation, change);
+            const changesWorld = session.relationVersion === 2 && (receipt.storage !== "none" || receipt.state === "revoked");
+            requireValue(result.structureRevision === structureRevision + Number(changesWorld) &&
+              result.structureRevision <= 0x7fffffff, "PERCEPTION_CORRECTION_FAILED");
             if (receipt.storage === "project") requireValue(grant.permissions.experience && grant.permissions.persist, "PERCEPTION_CORRECTION_FAILED");
-            return { status: "ok", structureRevision, relation: receipt };
+            return { status: "ok", structureRevision: result.structureRevision, relation: receipt };
           }
           requireValue(result.status === "ok" && count(result.structureRevision) &&
             result.structureRevision > structureRevision && result.structureRevision <= 0x7fffffff, "PERCEPTION_CORRECTION_FAILED");
@@ -999,6 +1061,12 @@ export class PerceptionRuntime {
             ? () => this.backgroundImageHost(entry, snapshot) : undefined;
           const visible = (page as Args).active;
           entry.backgroundSnapshot = {
+            ...(media && entry.scope.kind === "desktop" && grant.permissions.pixels && entry.session.resolveRelations && {
+              resolveRelations: (control: PerceptionRuntimeControl) => entry.session.resolveRelations!(snapshot, control),
+              ...(entry.session.currentRelations && {
+                currentRelations: (control: PerceptionRuntimeControl) => entry.session.currentRelations!(snapshot, control),
+              }),
+            }),
             get summary() { return summary ??= buildPerceptionContext(summaryInput); },
             get rows() {
               return rows ??= perceptionRows(page, frame, structureRevision,
@@ -1072,16 +1140,7 @@ export class PerceptionRuntime {
       if (value.relations?.length && request.consistency === "fresh" && entry.scope.kind === "desktop" &&
           grant.permissions.pixels && !response.blocked && !snapshot.pendingChanges && !snapshot.continuityGap &&
           !value.continuityGap && entry.execution.decisionRevision === revision && acknowledged === entry.harness.cursor) {
-        const bounds = entry.canvas;
-        requireValue(bounds?.width && bounds.height && Array.isArray(value.relations) && value.relations.length <= 16, "PERCEPTION_INVALID_SNAPSHOT");
-        const relations = value.relations.map(item => {
-          fields(item, ["id","name","anchor","box","via","can_act"]);
-          const { id, name, anchor, box, via, can_act } = item;
-          requireValue(roleId(id) && roleName(name) && regionBox(anchor, bounds.width, bounds.height) &&
-            regionBox(box, bounds.width, bounds.height) && (via === "model" || via === "crop") && can_act === false,
-            "PERCEPTION_INVALID_SNAPSHOT");
-          return { id, name, anchor: [...anchor], box: [...box], via, can_act: false };
-        });
+        const relations = checkedRelations(entry, value.relations);
         // Optional annotations may never crowd out the observation itself.
         const ceiling = Math.min(lease.budget.maxNewTokensPerDecision, entry.budget.budget.maxNewTokensPerDecision);
         if (estimatePerceptionTokens({ ...response, relations }) <= ceiling - entry.budget.snapshot().decisionTokens)
@@ -1214,6 +1273,7 @@ export class PerceptionRuntime {
     const ageMs = Math.ceil(cached.ageMs + Math.max(0, this.now() - cached.receivedAt));
     const observation = {
       ...JSON.parse(cached.summary.tail), ...cached.rows, ageMs,
+      ...(cached.resolved?.decision === decisionId && cached.resolved.relations.length && {relations: cached.resolved.relations}),
       structureRevision: cached.structureRevision, captureSequence: cached.captureSequence,
       observationSeq: cached.observationSeq, sourceGeneration: entry.grant.sourceGeneration,
       readOnly: true, ...(cached.pendingChanges && { pendingChanges: true }),
@@ -1440,6 +1500,44 @@ export class PerceptionRuntime {
         delivery.contextOverBudget = true;
       }
     }
+    // The host only resolves optional component evidence for an admitted
+    // decision. Never ask for a new capture or consume events from this path.
+    const pinned: Binding[] = [];
+    for (const {entry, cached} of sources) {
+      const observation = selected.get(entry.id)?.body.observation as Args | undefined;
+      if (!observation || !decisionId || !cached?.resolveRelations || entry.sampling ||
+          entry.backgroundSnapshot !== cached || entry.decisionId !== decisionId || entry.needsFresh ||
+          entry.blockingWrites || entry.failure || cached.signal.aborted) continue;
+      entry.pinnedDecision = decisionId;
+      clearTimeout(entry.timer);
+      pinned.push(entry);
+      const live = async () => entry.pinnedDecision === decisionId && entry.decisionId === decisionId &&
+        entry.backgroundSnapshot === cached && !entry.sampling && !entry.failure && !entry.blockingWrites &&
+        !entry.correcting && !entry.execution.running && !cached.signal.aborted && await this.live(entry);
+      try {
+        if (cached.resolved?.decision !== decisionId) {
+          const control = this.control(entry, cached.signal, live);
+          const values = await cached.resolveRelations({ ...control, background: true,
+            focus: entry.manager.status(entry.id)?.focus });
+          if (!await live()) continue;
+          cached.resolved = { decision: decisionId, relations: checkedRelations(entry, values) };
+        }
+        const all = cached.resolved.relations;
+        if (!all.length) continue;
+        for (let count = all.length; count >= 0; count--) {
+          if (count) observation.relations = all.slice(0, count);
+          else delete observation.relations;
+          if (count < all.length) observation.relationsOmitted = all.length - count;
+          if (fits()) break;
+          delivery.contextOverBudget = true;
+          if (!count) delete observation.relationsOmitted;
+        }
+      } catch {
+        // Optional evidence cannot replace or invalidate the mandatory notices.
+        delete observation.relations;
+        delete observation.relationsOmitted;
+      }
+    }
     let tail = serialize();
     const present = !!(selected.size || selectedWake || delivery.pending || delivery.blocked || delivery.gap || delivery.contextOverBudget);
     if (present) {
@@ -1463,6 +1561,7 @@ export class PerceptionRuntime {
         tail = serialize();
       }
     }
+    for (const entry of pinned) if (!selected.has(entry.id) && entry.pinnedDecision === decisionId) this.unpin(entry);
     const imageSources = [...selected.values()].flatMap(({ entry, body }) => {
       const source = sources.find(item => item.entry === entry);
       if (!body.observation || !source?.cached || !decisionId) return [];
@@ -1470,6 +1569,11 @@ export class PerceptionRuntime {
       // source can otherwise change during ACP setup and invalidate the turn.
       entry.pinnedDecision = decisionId;
       clearTimeout(entry.timer);
+      const seen = entry.lastImage;
+      if (this.options.contextImagePolicy === "adaptive" && seen && seen.canvas === entry.canvasVersion &&
+          seen.revision === source.cached.structureRevision && seen.skipped < 7 && !entry.anomaly &&
+          !source.cached.resolved?.relations.some(row => row.state === "ambiguous" ||
+            row.state === "unverified_slot" || row.instance === "ambiguous")) return [];
       return source.cached.imageHost ? [{ entry, cached: source.cached }] : [];
     });
     const attached = new Set<Binding>();
@@ -1485,6 +1589,7 @@ export class PerceptionRuntime {
       confirmed = true;
       for (const { entry, body } of selected.values()) {
         if (!body.observation || entry.pinnedDecision !== decisionId || attached.has(entry)) continue;
+        if (entry.lastImage) entry.lastImage.skipped++;
         // A transport with no media support may request the pinned image
         // explicitly. Never suspend a running watch for a fallback read.
         if (rendered || entry.watch || !entry.backgroundSnapshot?.imageHost) this.unpin(entry);
@@ -1496,6 +1601,7 @@ export class PerceptionRuntime {
             cached.decisionRevision !== entry.execution.decisionRevision || entry.execution.running ||
             entry.correcting || entry.manager.status(entry.id)?.status !== "active") continue;
         this.confirmPair(entry, cached, selected.get(entry.id)!.body.observation as Args);
+        entry.lastImage = { canvas: entry.canvasVersion, revision: cached.structureRevision, skipped: 0 };
         this.unpin(entry);
       }
     };
@@ -1505,6 +1611,14 @@ export class PerceptionRuntime {
       const entries = new Set([...selected.values()].map(item => item.entry));
       if (selectedWake && wakeEntry) entries.add(wakeEntry);
       if (!(await Promise.all([...entries].map(entry => this.live(entry)))).every(Boolean)) return false;
+      for (const {entry, cached} of sources) {
+        if (!(selected.get(entry.id)?.body.observation as Args | undefined)?.relations || !cached?.currentRelations) continue;
+        const live = async () => entry.backgroundSnapshot === cached && entry.decisionId === decisionId &&
+          !cached.signal.aborted && await this.live(entry);
+        try {
+          if (!await live() || !await cached.currentRelations(this.control(entry, cached.signal, live))) return false;
+        } catch { return false; }
+      }
       return [...entries].every(entry => {
         const page = batches.find(page => page.leaseId === entry.id);
         const source = sources.find(item => item.entry === entry);

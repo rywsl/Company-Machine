@@ -242,6 +242,10 @@ With pixel access, pass the bubble and icon boxes from one fresh desktop frame t
 
 Check `relation.state` for current model confirmation (`verified`) or a failed search (`no_model`). Check `relation.storage` separately for the current lease (`lease`), a reviewed project role (`project`) or no saved rule (`none`). Subsequent fresh observations automatically return supported matches in `relations`. A role can occur on several rows. Confirm the intended message separately and never act on a predicted offset. To revoke, submit `change: { op: "unrelate", id: receipt.relation.id }` using a fresh observation.
 
+Version 2 hosts support nested parts. Set `part` to `region`, `point`, `segment` or `polygon` and supply original-frame `points` for the last three. List enclosing `parents` from the inside out and neighboring `peers`. For a control observed after hovering, teach its visible box with `reveal: "hover"` and the actual `trigger` rectangle. Use the new revision after editing or revoking a rule, even on a static screen.
+
+Continuous perception includes available relations in the next admitted decision. A `latent_role` indicates a reveal condition. A `selection` is read-only. After an authorized hover, observe again and verify the current target. Only `instance: "verified"` confirms continuity. Input authority is separate.
+
 #### Continue after a desktop canvas change
 
 Discard earlier plans, region references and image IDs when the desktop width, height or `epoch` changes, or when the host reports a reset or continuity gap, even if the lease stays open. The reset view has `blocked: true` and `continuityGap: true`. It is read-only and contains no image or action evidence. While a fresh observation is required, `latest` cannot clear the block and `afterAction` returns `unknown_action`. Request `await mcu.observe({...target, consistency: "fresh", includePage: true})` in the foreground. Check for `ok`, no block, no gap and no pending changes before rechecking the target, requesting images or preparing a new plan.

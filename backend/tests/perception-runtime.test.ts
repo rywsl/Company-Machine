@@ -286,6 +286,75 @@ test("continuous structure without its paired image cannot authorize a desktop c
   } finally { f.close(); }
 });
 
+test("adaptive image delivery keeps first and periodic paired frames for correction", async () => {
+  const f = contextFixture({ contextImagePolicy: "adaptive", images(_scope, snapshot) {
+    const owner = snapshot.value.scope as Args;
+    return { leaseId: String(owner.leaseId), scopeId: String(owner.scopeId), sourceGeneration: snapshot.sourceGeneration,
+      frame: Number((snapshot.value.page as Args).frame), structureVersion: snapshot.structureRevision,
+      width: 2, height: 2, expiresAt: Date.now() + 5000, now: Date.now,
+      authorized: () => true, read: () => new Uint8Array(12), estimate: () => 21, charge: () => true, attach: png => png };
+  } });
+  f.grant({ ...approved, permissions: { ...approved.permissions, pixels: true } });
+  try {
+    await f.call({ ...start, mode: "continuous" });
+    await f.sampled();
+    const end = f.runtime.beginTurn(scope);
+    try {
+      const received: number[] = [];
+      for (let i = 0; i < 9; i++) {
+        const context = (await f.runtime.stepContext(scope))!;
+        expect(context.contextTail).toBeDefined();
+        if ((await context.contextImages?.())?.length) received.push(i);
+        context.confirmDelivery?.();
+      }
+      expect(received).toEqual([0, 8]);
+    } finally { end(); }
+  } finally { f.close(); }
+});
+
+test("topology resolution runs at the admitted step and never turns a hidden role into a target", async () => {
+  const f = contextFixture();
+  const source = f.session.observe;
+  const calls: number[] = [];
+  const latent = { id: "role." + "a".repeat(32), name: "Copy", anchor: [1, 2, 35, 21],
+    owner: [1, 1, 39, 27], trigger: [24, 4, 35, 19], state: "latent_role", part: "icon",
+    reveal: "hover", instance: "unresolved", can_act: false };
+  f.session.observe = async (args, control) => {
+    const result = await source(args, control);
+    Object.assign(result.snapshot!.value.page, { width: 40, height: 32 });
+    return result;
+  };
+  Object.assign(f.session, { relationVersion: 2 });
+  let approvedRule = true;
+  f.session.currentRelations = async () => approvedRule;
+  f.session.resolveRelations = async (snapshot, control) => {
+    expect(await control.active()).toBe(true);
+    calls.push(snapshot.captureSequence);
+    return calls.length === 1 ? [latent] : [{ ...latent, box: [23, 3, 31, 10] }];
+  };
+  try {
+    f.grant({ ...approved, permissions: { ...approved.permissions, pixels: true } });
+    await f.call({ ...start, mode: "continuous" });
+    await f.sampled(2);
+    expect(calls).toHaveLength(0);
+    const end = f.runtime.beginTurn(scope);
+    try {
+      const context = await f.runtime.stepContext(scope);
+      const observation = JSON.parse(context!.contextTail!).observation;
+      expect(calls).toEqual([observation.captureSequence]);
+      expect(observation.relations).toEqual([latent]);
+      expect(observation.relations[0]).not.toHaveProperty("ref");
+      expect(await context!.contextCurrent!()).toBe(true);
+      approvedRule = false;
+      expect(await context!.contextCurrent!()).toBe(false);
+      context!.confirmDelivery?.();
+      const next = await f.runtime.stepContext(scope);
+      expect(JSON.parse(next!.contextTail!).observation).not.toHaveProperty("relations");
+      expect(calls.length).toBe(2);
+    } finally { end(); }
+  } finally { f.close(); }
+});
+
 test("continuous sampling proceeds through model reasoning without starting decisions or draining events", async () => {
   const f = contextFixture();
   try {
@@ -1337,6 +1406,27 @@ function correctionFixture(options: PerceptionRuntimeOptions = {}) {
   return { ...f, grants, edits, issued, visible, hidden, correct, advance() { frame++; } };
 }
 const addRegion = { op: "add", box: [1, 1, 5, 5], kind: "button", name: "确认", layer: "ui" };
+
+test("native topology selection changes the revision and rejects invalid part geometry and stale edits", async () => {
+  const f = correctionFixture();
+  try {
+    f.grant({ ...f.grants, permissions: { ...f.grants.permissions, pixels: true } });
+    const { leaseId } = await f.observe();
+    Object.assign(f.session, { relationVersion: 2 });
+    const op = { op: "relate", part: "segment", name: "Edge", anchor: [0, 0, 23, 16],
+      box: [2, 2, 12, 12], points: [[2, 2], [10, 11]], motion: "ordered" };
+    for (const bad of [{ points: [[2, 2], [12, 12]] }, { trigger: [1, 1, 6, 7] },
+      { part: "polygon" }, { peers: [[1, 2, 30, 16]] }, { motion: "guess" }])
+      await expect(f.call(f.correct(leaseId, { ...op, ...bad }))).rejects.toMatchObject({ code: "PERCEPTION_INVALID" });
+    const apply = f.session.correct!;
+    f.session.correct = async (request, control) => ({ ...await apply(request, control),
+      relation: { id: "role." + "b".repeat(32), state: "selection", storage: "lease" } });
+    const request = f.correct(leaseId, op);
+    expect(await f.call(request)).toMatchObject({ structureRevision: 1, relation: { state: "selection" } });
+    await expect(f.call(request)).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    expect(f.edits.length).toBe(1);
+  } finally { f.close(); }
+});
 
 test("component teaching separates receipt, visibility and action rights on fresh desktop frames", async () => {
   const f = correctionFixture();

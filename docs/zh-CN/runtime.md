@@ -316,6 +316,10 @@ const next = await mcu.observe({ ...target, consistency: "fresh" })
 
 先看 `receipt.relation.state`。只有 `verified` 表示模型已确认当前按钮，`no_model` 表示重查仍没有命中。再看 `storage`，`lease` 只在当前租约有效，`project` 可在原项目的相同授权上下文自动复用，`none` 表示未保存。之后直接看 `next.relations`。没有结果时不能按预期位置猜测。多行同名时仍要核对具体消息。撤销用新观察的帧与版本提交 `change: {op: "unrelate", id: receipt.relation.id}`。详见[组件关系](../../spec/system/perception-runtime.md#组件关系)。
 
+第二版宿主支持嵌套部件。给 `relate` 加 `part: "region"` 可从实体内部选择一个区域。点、线段和多边形用 `point`、`segment`、`polygon`，并在 `points` 中给出原图坐标。可用 `parents` 从内向外指定父框，`peers` 指定相邻参照。教学和撤销后，即使屏幕不变也要使用新修订。
+
+若控件只在悬停后出现，在显现后教学并传 `reveal: "hover"` 和实际触发框 `trigger`。持续感知会在下一次正常决策中按预算附带关系。`latent_role` 仅表示显现条件，`selection` 表示只读选区。先经授权触发，再观察当前目标及可用性。只有 `instance: "verified"` 确认跨帧身份，动作仍须单独授权。
+
 #### 桌面画布变化后如何继续
 
 桌面宽高或画布代次 `epoch` 改变，或出现 `reset`、连续性缺口时，即使租约未变，也要丢弃旧计划、区域引用和图片编号。重置页带 `blocked: true` 和 `continuityGap: true`，只供阅读，不含图片和动作证明。此时 `latest` 不能解除阻断，`afterAction` 返回 `unknown_action`。再调用 `await mcu.observe({...target, consistency: "fresh", includePage: true})`。确认状态为 `ok`，没有阻断、缺口和待处理变化后，再核对目标、申请图片或准备新计划。
