@@ -41,6 +41,26 @@
 
 邮箱模拟和结构摘要断言只能核对 MAO 侧行为。强制重编码后的目标保持、混淆范围和跨会话持久性须分别查看原生回放与宿主存储证据。标注成功数不能代替上述核查。
 
+## 持续复核与事件唤醒
+
+用 `mcu.perception.start({surfaceId,mode:"continuous",purpose:"review"})` 开启已授权的持续复核。按需使用 `on_demand`。在 `PerceptionRuntime` 配置中提供 `images` 并授予像素权限后，支持图像的 ACP 可接收当前帧和结构。配置 `contextInjection:false` 可以单独关闭自动注入。
+
+对照 `observation.objects` 和同帧图片，发现确定的偏差后用当前 `frame`、`structureRevision` 和已展示的引用调用 `mcu.correct`。以 `consistency:"fresh",includePage:true` 核验。注意 `objectsOmitted`，避免把预算省略当成漏检。精确帧过期、画面变化或授权撤销后旧证据失效。精确帧保留时间应覆盖预期审阅延迟，并遵守宿主留存政策。用同一租约调用 `mcu.perception.update` 即可切回按需模式。
+
+需要长时间等待时，确认 `mcu.waitForWake` 可用，调用 `mcu.watch({surfaceId,leaseId,watch:{timeoutMs:90000},waitForWake:true})`，登记成功后结束本轮。恢复原会话后通过 `mcu.events.read` 读取，处理后用 `mcu.events.ack` 确认已读序号。
+
+### 使用本机 dsh 验收
+
+[验收程序](../../tools/validate-dsh-mcu-perception.ts) 使用真实 dsh、默认 V1.4 INT8 和固定摘要的 XCalc 录制帧。每种模式使用独立的临时会话目录和 SQLite 数据库。程序向 DeepSeek 提交测试图文并可能产生费用。没有连接业务桌面。
+
+准备 `DEEPSEEK_API_KEY`、`MCU_HOST_ROOT`（MCU 仓库）、`MCU_HOST_DLL`、`MCU_HOST_RUNTIME`、`MCU_V5_TIMED_INPUT`（含原始 `s0-000.rgb` 与 `s0-006.rgb`）及已核验的默认模型。从 MAO 根目录运行，使用新输出目录。
+
+```powershell
+bun --no-env-file tools/validate-dsh-mcu-perception.ts output/validation/xcalc-run
+```
+
+核对 `report.json` 中的结论、`requests.jsonl` 中的原生请求尝试与消息接收记录、`timeline.jsonl` 中的采样和工具回执。将同目录的 PNG、页面 JSON 与清单回执交叉核对。30 次变化采样期间不应新增模型请求。两种模式均需自行定位错误、修订、复读和提交清单。持续任务还要切回按需模式独立复读。等待任务需恢复原会话并只确认一次已处理的事件。结果仅覆盖这些录制帧和本次租约。
+
 ## 离线检查
 
 在 PowerShell 中从仓库根目录运行下列检查。浏览器用例限定为模拟文档与输入通道。完整仓库验证另用 `bun run verify:bun`。
