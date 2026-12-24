@@ -87,7 +87,7 @@ export function openDshPerception(step: HarnessPerceptionStep, model: string, of
       if (!active || !context?.contextTail || request.signal.aborted) return empty();
       const attachments = images && body.images === true && body.model === model ? await context.contextImages?.() : undefined;
       if (!active || request.signal.aborted || context.contextCurrent && !await context.contextCurrent()) return empty();
-      if (attachments?.length && context.confirmDelivery) pending = { receipt: randomUuid(), confirm: context.confirmDelivery };
+      if (context.confirmDelivery) pending = { receipt: randomUuid(), confirm: context.confirmDelivery };
       return Response.json({ text: harnessContextTail(context.contextTail), images: attachments, receipt: pending?.receipt });
     } catch { return empty(); }
     finally { busy = false; }

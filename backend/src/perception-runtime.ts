@@ -1465,24 +1465,30 @@ export class PerceptionRuntime {
     }
     const imageSources = [...selected.values()].flatMap(({ entry, body }) => {
       const source = sources.find(item => item.entry === entry);
-      if (!body.observation || !source?.cached?.imageHost || !decisionId) return [];
+      if (!body.observation || !source?.cached || !decisionId) return [];
+      // Freeze the selected sample only until dispatch. Even a text-only
+      // source can otherwise change during ACP setup and invalidate the turn.
       entry.pinnedDecision = decisionId;
       clearTimeout(entry.timer);
-      return [{ entry, cached: source.cached }];
+      return source.cached.imageHost ? [{ entry, cached: source.cached }] : [];
     });
     const attached = new Set<Binding>();
     let rendered = false;
     const contextImages = imageSources.length ? async () => {
       if (rendered) return;
       rendered = true;
-      const images = await this.contextImages(imageSources, decisionId, attached);
-      for (const { entry } of imageSources) if (!attached.has(entry) && entry.pinnedDecision === decisionId) this.unpin(entry);
-      return images;
+      return this.contextImages(imageSources, decisionId, attached);
     } : undefined;
     let confirmed = false;
     const confirmDelivery = () => {
       if (confirmed) return;
       confirmed = true;
+      for (const { entry, body } of selected.values()) {
+        if (!body.observation || entry.pinnedDecision !== decisionId || attached.has(entry)) continue;
+        // A transport with no media support may request the pinned image
+        // explicitly. Never suspend a running watch for a fallback read.
+        if (rendered || entry.watch || !entry.backgroundSnapshot?.imageHost) this.unpin(entry);
+      }
       for (const { entry, cached } of imageSources) {
         if (!attached.has(entry) || entry.pinnedDecision !== decisionId || this.entries.get(entry.id) !== entry ||
             entry.decisionId !== decisionId || entry.backgroundSnapshot !== cached || cached.signal.aborted ||
@@ -1858,7 +1864,7 @@ export class PerceptionRuntime {
     }
     requireValue(manager.status(leaseId)?.mode !== "off", "PERCEPTION_DISABLED");
     if (op === "observe" || op === "experience" || op === "correct") requireValue(entry.decisionId === decisionId, "PERCEPTION_BUDGET");
-    if (op === "observe" && !args.frameSource) this.unpin(entry);
+    if (op === "watch" || op === "observe" && !args.frameSource) this.unpin(entry);
     if (op === "correct") return this.correct(entry, args, decisionId);
     if (op === "watch") {
       manager.assert(leaseId, entry.leaseScope, "continuous");

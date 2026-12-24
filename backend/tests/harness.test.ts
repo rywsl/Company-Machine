@@ -1622,7 +1622,8 @@ describe("official Harness boundary", () => {
       expect(steps).toBe(1);
       const fallback = await invoke({ step: 3, images: false });
       expect(fallback.text).toContain(perceptionContextTailMarker);
-      expect(fallback.receipt).toBeUndefined();
+      expect(fallback.receipt).toBeDefined();
+      expect(delivered).toBe(1);
       expect(fallback.images).toBeUndefined();
     } finally { bridge.close(); }
     expect(existsSync(bridge.patch)).toBe(false);
