@@ -3,6 +3,8 @@ import { ManagedDatabase } from "../src/sqlite";
 import { PerceptionEventService, SyncPerceptionEventStore } from "../src/perception-events";
 import { executionCapabilities } from "../src/execution-capabilities";
 import { ExecutionAuthority } from "../src/execution-authority";
+import { estimatePerceptionTokens } from "../src/perception-context";
+import { harnessContextTail } from "../src/harness";
 import { PerceptionWakeScheduler } from "../src/perception-wake";
 import { PerceptionRuntime, type PerceptionRuntimeGrant, type PerceptionRuntimeOptions,
   type PerceptionRuntimeSession, type PerceptionRuntimeEvent } from "../src/perception-runtime";
@@ -74,6 +76,360 @@ function fixture(options: PerceptionRuntimeOptions = {}) {
     close() { runtime.close(); db.close(); },
   };
 }
+
+function contextFixture(options: PerceptionRuntimeOptions = {}) {
+  const f = fixture(options);
+  const original = f.session.observe;
+  const controls: { background?: boolean; includeChanges?: boolean; previousFrame?: number; previousCaptureSequence?: number }[] = [];
+  let samples = 0, issued = 0;
+  f.session.observe = async (args, control) => {
+    controls.push({ background: control.background, includeChanges: control.includeChanges,
+      previousFrame: control.previousFrame, previousCaptureSequence: control.previousCaptureSequence });
+    control.deferIssuance?.(() => { issued++; });
+    const result = await original(args, control);
+    const snapshot = result.snapshot!;
+    if (control.background) samples++;
+    return { ...result, snapshot: { ...snapshot, value: { ...snapshot.value,
+      page: { frame: (snapshot.value.page as Args).frame, objects: [
+        { role: "display", box: [2, 2, 30, 20], publicLabel: "private-text" },
+      ] }, changes: [{ index: 0, type: "added", priority: "focus", role: "display", box: [2, 2, 30, 20] }],
+    } } };
+  };
+  return { ...f, controls, issued: () => issued,
+    async sampled(count = 1) {
+      const until = Date.now() + 3000;
+      while (samples < count && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 5));
+      expect(samples).toBeGreaterThanOrEqual(count);
+      // Finish the authorization and immutable summary projection after the host read.
+      await new Promise(resolve => setTimeout(resolve, 0));
+    },
+  };
+}
+
+test("continuous context appends an authorized read-only observation without a wake or a foreground receipt", async () => {
+  let now = 1000;
+  const f = contextFixture({ clock: () => now });
+  try {
+    const { leaseId } = await f.call({ ...start, mode: "interactive" });
+    await f.sampled();
+    now += 25;
+    const observed = f.counts.observed;
+    const pages = await f.runtime.beforeTurn(scope);
+    const end = f.runtime.beginTurn(scope);
+    try {
+      const context = await f.runtime.contextTail(scope, pages);
+      expect(context).toMatchObject({ pending: false, blocked: false, gap: false });
+      const tail = JSON.parse(context.contextTail!);
+      expect(tail).toMatchObject({ leaseId, surfaceId: "surface", kind: "desktop", observation: {
+        frame: 1, ageMs: 26, structureRevision: 1, captureSequence: 1, observationSeq: 1,
+        sourceGeneration: "source", readOnly: true, changes: [{ role: "display", box: [2, 2, 30, 20] }],
+      } });
+      expect(context.contextTail).not.toMatch(/private-text|decisionId|scopeId|evidence|"image"/);
+      expect(f.counts.observed).toBe(observed);
+      expect(f.controls[0]).toMatchObject({ background: true, includeChanges: true });
+      expect(f.issued()).toBe(0);
+      expect(f.controls.every(control => control.previousCaptureSequence === undefined)).toBe(true);
+      await f.call({ op: "observe", leaseId });
+      expect(f.controls.at(-1)).toMatchObject({ background: false });
+      expect(f.controls.at(-1)!.previousFrame).toBeUndefined();
+      expect(f.issued()).toBe(1);
+    } finally { end(); }
+  } finally { f.close(); }
+});
+
+test("continuous context lazily pairs one authorized current frame with its structure at the Harness turn", async () => {
+  let reads = 0, charges = 0;
+  const f = contextFixture({ images(_scope, snapshot) {
+    const page = snapshot.value.page as Args;
+    const owner = snapshot.value.scope as Args;
+    return {
+      leaseId: String(owner.leaseId), scopeId: String(owner.scopeId), sourceGeneration: snapshot.sourceGeneration,
+      frame: Number(page.frame), structureVersion: snapshot.structureRevision,
+      width: 2, height: 2, expiresAt: Date.now() + 5000, now: Date.now,
+      authorized: () => true, read: () => { reads++; return new Uint8Array(12).fill(Number(page.frame)); },
+      estimate: () => 21, charge: () => { charges++; return true; }, attach: png => png,
+    };
+  } });
+  f.grant({ ...approved, permissions: { ...approved.permissions, pixels: true } });
+  try {
+    await f.call({ ...start, mode: "interactive" });
+    await f.sampled();
+    const pages = await f.runtime.beforeTurn(scope);
+    const end = f.runtime.beginTurn(scope);
+    try {
+      const context = await f.runtime.contextTail(scope, pages);
+      expect(JSON.parse(context.contextTail!).observation).toMatchObject({ frame: 1, structureRevision: 1, captureSequence: 1 });
+      expect(context.contextImages).toBeFunction();
+      expect(reads).toBe(0);
+      const images = await context.contextImages!();
+      expect(images).toHaveLength(1);
+      expect(images![0]).toMatchObject({ mimeType: "image/png", frame: 1, captureSequence: 1, structureRevision: 1 });
+      expect(Buffer.from(images![0].data, "base64").subarray(0, 8)).toEqual(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]));
+      expect(reads).toBe(1);
+      expect(charges).toBe(1);
+      expect(f.counts.observed).toBe(1);
+      expect(await context.contextImages!()).toBeUndefined();
+      expect(await context.contextCurrent!()).toBe(true);
+      f.grant(undefined);
+      expect(await context.contextCurrent!()).toBe(false);
+      expect(charges).toBe(1);
+    } finally { end(); }
+  } finally { f.close(); }
+});
+
+test("continuous frame reads return the exact appended structure and authorized PNG within the active turn", async () => {
+  let reads = 0;
+  const f = correctionFixture({ images(_scope, snapshot) {
+    const page = snapshot.value.page as Args;
+    const owner = snapshot.value.scope as Args;
+    return {
+      leaseId: String(owner.leaseId), scopeId: String(owner.scopeId), sourceGeneration: snapshot.sourceGeneration,
+      frame: Number(page.frame), structureVersion: snapshot.structureRevision,
+      width: 24, height: 16, expiresAt: Date.now() + 5000, now: Date.now,
+      authorized: () => true,
+      read: box => { reads++; return new Uint8Array((box[2] - box[0]) * (box[3] - box[1]) * 3).fill(180); },
+      estimate: () => 21, charge: () => true, attach: png => Buffer.from(png).toString("base64"),
+    };
+  } });
+  f.grant({ ...f.grants, permissions: { ...f.grants.permissions, pixels: true } });
+  try {
+    const { leaseId } = await f.call({ ...start, mode: "continuous" });
+    const until = Date.now() + 3000;
+    while (!f.counts.observed && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 5));
+    expect(f.counts.observed).toBeGreaterThan(0);
+    const pages = await f.runtime.beforeTurn(scope);
+    const end = f.runtime.beginTurn(scope);
+    try {
+      const context = await f.runtime.contextTail(scope, pages);
+      const appended = JSON.parse(context.contextTail!).observation;
+      expect(appended.objects).toHaveLength(2);
+      expect(appended.objects[1]).toMatchObject({ ref: f.hidden(), box: [8, 1, 12, 6] });
+      await expect(f.call({ op: "observe", leaseId, frameSource: "continuous", consistency: "fresh" }))
+        .rejects.toMatchObject({ code: "PERCEPTION_INVALID" });
+      expect(appended.pairedImageRead).toMatchObject({ tool: "mcu.observe", frameSource: "continuous",
+        arguments: { frameSource: "continuous", image: { relevant: true, level: 2 } } });
+      const observed = await f.call({ op: "observe", leaseId, frameSource: "continuous", image: { relevant: true, level: 2 } });
+      expect(observed).toMatchObject({ frame: appended.frame, captureSequence: appended.captureSequence,
+        structureRevision: appended.structureRevision, observation: { frame: appended.frame,
+          structureRevision: appended.structureRevision, captureSequence: appended.captureSequence } });
+      expect(observed.image).toMatchObject({ metadata: { frame: appended.frame,
+        captureSequence: appended.captureSequence, structureVersion: appended.structureRevision,
+        structureRevision: appended.structureRevision } });
+      const attachment = (observed.image as Record<string, unknown>).attachment;
+      expect(typeof attachment).toBe("string");
+      expect(Buffer.from(attachment as string, "base64").subarray(0, 8))
+        .toEqual(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]));
+      expect(reads).toBe(1);
+      expect(await f.call(f.correct(leaseId, { op: "update", target: f.visible(), name: "corrected" })))
+        .toEqual({ status: "ok", structureRevision: 1 });
+      expect(await f.call({ op: "observe", leaseId, consistency: "fresh" }))
+        .toMatchObject({ status: "ok", structureRevision: 1, blocked: false });
+    } finally { end(); }
+  } finally { f.close(); }
+});
+
+test("a delivered continuous frame and its paired image authorize correction against that exact structure revision", async () => {
+  const f = correctionFixture({ images(_scope, snapshot) {
+    const page = snapshot.value.page as Args;
+    const owner = snapshot.value.scope as Args;
+    return {
+      leaseId: String(owner.leaseId), scopeId: String(owner.scopeId), sourceGeneration: snapshot.sourceGeneration,
+      frame: Number(page.frame), structureVersion: snapshot.structureRevision,
+      width: Number(page.width), height: Number(page.height), expiresAt: Date.now() + 5000, now: Date.now,
+      authorized: () => true, read: box => new Uint8Array((box[2] - box[0]) * (box[3] - box[1]) * 3).fill(180),
+      estimate: () => 21, charge: () => true, attach: png => Buffer.from(png).toString("base64"),
+    };
+  } });
+  f.grant({ ...f.grants, permissions: { ...f.grants.permissions, pixels: true } });
+  try {
+    const { leaseId } = await f.call({ ...start, mode: "continuous" });
+    const until = Date.now() + 3000;
+    while (!f.counts.observed && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 5));
+    expect(f.counts.observed).toBeGreaterThan(0);
+    const pages = await f.runtime.beforeTurn(scope);
+    const end = f.runtime.beginTurn(scope);
+    try {
+      const context = await f.runtime.contextTail(scope, pages);
+      const observation = JSON.parse(context.contextTail!).observation;
+      expect(observation).toMatchObject({ frame: 3, structureRevision: 0, readOnly: true });
+      const correction = f.correct(leaseId, { op: "update", target: f.visible(), name: "corrected" });
+      await expect(f.call(correction)).rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+      const images = await context.contextImages!();
+      expect(images).toHaveLength(1);
+      expect(images![0]).toMatchObject({ frame: 3, structureRevision: 0 });
+      context.confirmDelivery?.();
+      expect(await f.call(correction)).toEqual({ status: "ok", structureRevision: 1 });
+      const verified = await f.call({ op: "observe", leaseId });
+      expect(verified).toMatchObject({ status: "ok", structureRevision: 1, blocked: false });
+    } finally { end(); }
+  } finally { f.close(); }
+});
+
+test("continuous structure without its paired image cannot authorize a desktop correction", async () => {
+  const f = correctionFixture();
+  f.grant({ ...f.grants, permissions: { ...f.grants.permissions, pixels: true } });
+  try {
+    const { leaseId } = await f.call({ ...start, mode: "continuous" });
+    const until = Date.now() + 3000;
+    while (!f.counts.observed && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 5));
+    expect(f.counts.observed).toBeGreaterThan(0);
+    const pages = await f.runtime.beforeTurn(scope);
+    const end = f.runtime.beginTurn(scope);
+    try {
+      const context = await f.runtime.contextTail(scope, pages);
+      expect(context.contextTail).toContain('"observation"');
+      expect(context.contextImages).toBeUndefined();
+      context.confirmDelivery?.();
+      await expect(f.call(f.correct(leaseId, { op: "update", target: f.visible(), name: "unsupported" })))
+        .rejects.toMatchObject({ code: "PERCEPTION_CORRECTION_STALE" });
+    } finally { end(); }
+  } finally { f.close(); }
+});
+
+test("continuous sampling proceeds through model reasoning without starting decisions or draining events", async () => {
+  const f = contextFixture();
+  try {
+    const { leaseId } = await f.call({ ...start, mode: "continuous" });
+    await f.sampled();
+    await f.runtime.beforeTurn(scope);
+    const beforeTurn = f.counts.observed;
+    const end = f.runtime.beginTurn(scope);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 220));
+      expect(f.counts.observed).toBeGreaterThan(beforeTurn);
+      const atStep = f.counts.observed;
+      const step = await f.runtime.stepContext(scope);
+      expect(JSON.parse(step!.contextTail!).observation.captureSequence).toBe(atStep);
+      expect(f.counts.observed).toBe(atStep);
+      expect(f.issued()).toBe(0);
+      const fresh = await f.call({ op: "observe", leaseId });
+      expect(fresh).toMatchObject({ status: "ok", blocked: false });
+      expect(f.controls.at(-1)).toMatchObject({ background: false });
+    } finally { end(); }
+    await f.sampled(f.controls.length);
+    expect(f.controls.at(-1)).toMatchObject({ background: true });
+  } finally { f.close(); }
+});
+
+test("context injection can be disabled while sampling and reliable wake notices remain available", async () => {
+  const f = contextFixture({ contextInjection: false });
+  try {
+    const { leaseId } = await f.call({ ...start, mode: "interactive" });
+    await f.sampled();
+    expect(f.controls[0].includeChanges).toBe(false);
+    let pages = await f.runtime.beforeTurn(scope);
+    let end = f.runtime.beginTurn(scope);
+    expect((await f.runtime.contextTail(scope, pages)).contextTail).toBeUndefined();
+    end();
+    f.emit({ type: "FAILED", priority: "P1", requiresAck: true });
+    pages = await f.runtime.beforeTurn(scope);
+    end = f.runtime.beginTurn(scope);
+    try {
+      const wake = { leaseId: String(leaseId), surfaceId: "surface", kind: "desktop" as const, eventTypes: ["FAILED"], through: 1 };
+      const context = await f.runtime.contextTail(scope, pages, wake);
+      expect(JSON.parse(context.contextTail!)).toEqual({ delivery: {
+        pending: true, blocked: true, gap: false, contextOverBudget: false,
+      }, wake });
+      await expect(f.call({ op: "ack", leaseId, through: 1 })).rejects.toBeDefined();
+      expect(await f.call({ op: "events", leaseId })).toMatchObject({ events: [{ type: "FAILED" }], lastSequence: 1 });
+      await f.call({ op: "ack", leaseId, through: 1 });
+    } finally { end(); }
+  } finally { f.close(); }
+});
+
+test("cached background context is discarded on pause, mode changes, closure, expiration and changed authorization", async () => {
+  for (const action of ["pause", "off", "intent", "stop", "expire", "revoke", "source"] as const) {
+    let now = 1000;
+    const f = contextFixture({ clock: () => now });
+    try {
+      const { leaseId } = await f.call({ ...start, mode: "interactive" });
+      await f.sampled();
+      const pages = await f.runtime.beforeTurn(scope);
+      expect(pages[0].contextTail).toContain('"observation"');
+      if (action === "expire") now += 10_001;
+      else if (action === "revoke") f.grant();
+      else if (action === "source") f.grant({ ...approved, sourceGeneration: "replacement" });
+      else if (action === "off" || action === "intent") await f.call({ op: "update", leaseId,
+        ...(action === "off" ? { mode: "off" } : { purpose: "changed" }) });
+      else await f.call({ op: action, leaseId });
+      const end = f.runtime.beginTurn(scope);
+      try {
+        const context = await f.runtime.contextTail(scope, pages);
+        expect(context.contextTail ?? "").not.toContain('"observation"');
+        expect(context.contextTail ?? "").not.toContain('"changes"');
+      } finally { end(); }
+    } finally { f.close(); }
+  }
+});
+
+test("continuous context, merged sources and subsequent tools debit one decision allowance", async () => {
+  for (const contextInjection of [true, false]) {
+    const f = contextFixture({ contextInjection });
+    f.grant({ ...approved, budget: { ...approved.budget, maxNewTokensPerDecision: 1100 } });
+    try {
+      const { leaseId } = await f.call({ ...start, mode: "interactive" });
+      await f.call({ ...start, mode: "interactive", kind: "browser" });
+      await f.sampled(2);
+      const pages = await f.runtime.beforeTurn(scope);
+      expect(pages).toHaveLength(2);
+      const end = f.runtime.beginTurn(scope);
+      try {
+        const context = await f.runtime.contextTail(scope, pages);
+        if (contextInjection) {
+          expect(context.contextTail).toBeDefined();
+          expect(estimatePerceptionTokens(harnessContextTail(context.contextTail))).toBeLessThanOrEqual(1100);
+          const body = JSON.parse(context.contextTail!);
+          const observations = (body.batches ?? [body]).filter((item: Args) => item.observation);
+          expect(observations.length).toBeGreaterThan(0);
+          expect(new Set(observations.map((item: Args) => item.leaseId)).size).toBe(observations.length);
+          if (observations.length < 2) expect(body.delivery.contextOverBudget).toBe(true);
+          await expect(f.call({ op: "observe", leaseId })).rejects.toMatchObject({ code: "PERCEPTION_BUDGET" });
+        } else {
+          expect(context.contextTail).toBeUndefined();
+          expect(await f.call({ op: "observe", leaseId })).toMatchObject({ status: "ok" });
+        }
+      } finally { end(); }
+    } finally { f.close(); }
+  }
+});
+
+test("event previews survive a failed dispatch and cannot confirm their visible or omitted sequence", async () => {
+  const f = fixture();
+  try {
+    const { leaseId } = await f.call(start);
+    for (let i = 0; i < 6; i++) f.emit({ type: "FAILED", priority: "P1", requiresAck: true });
+    const pages = await f.runtime.beforeTurn(scope);
+    const end = f.runtime.beginTurn(scope);
+    try {
+      const context = await f.runtime.contextTail(scope, pages);
+      expect(JSON.parse(context.contextTail!)).toMatchObject({ eventsOmitted: 2, events: [{ sequence: 1 }, { sequence: 2 }, { sequence: 3 }, { sequence: 4 }] });
+      await expect(f.call({ op: "ack", leaseId, through: 1 })).rejects.toBeDefined();
+      await expect(f.call({ op: "ack", leaseId, through: 6 })).rejects.toBeDefined();
+    } finally { end(); }
+    const retry = await f.runtime.beforeTurn(scope);
+    expect(retry[0].events).toHaveLength(6);
+    expect(retry[0].events[0].sequence).toBe(1);
+    expect(await f.call({ op: "events", leaseId })).toMatchObject({ lastSequence: 6 });
+    await f.call({ op: "ack", leaseId, through: 6 });
+  } finally { f.close(); }
+});
+
+test("a critical event between preparation and dispatch removes the old background observation", async () => {
+  const f = contextFixture();
+  try {
+    await f.call({ ...start, mode: "interactive" });
+    await f.sampled();
+    const pages = await f.runtime.beforeTurn(scope);
+    f.emit({ type: "takeover", priority: "P0" });
+    const end = f.runtime.beginTurn(scope);
+    try {
+      const context = await f.runtime.contextTail(scope, pages);
+      expect(context).toMatchObject({ pending: true, blocked: true });
+      expect(context.contextTail).not.toContain('"observation"');
+      await expect(f.runtime.beforeTurn(scope)).rejects.toThrow("between Harness turns");
+    } finally { end(); }
+  } finally { f.close(); }
+});
 
 test("perception runtime requires a trusted host and rejects guest grants and cross-attempt leases", async () => {
   await expect(new PerceptionRuntime().invoke(scope, start, () => true)).rejects.toMatchObject({ code: "PERCEPTION_DISABLED" });

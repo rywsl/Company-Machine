@@ -790,15 +790,17 @@ export class OperatorCoordinator {
         if (perception && (this.closed || this.cancelledRuns.has(runId) || !this.options.store.ownsRunningUnitRun(unitRun.id, owner.token))) return;
         terminal = false;
         const cursor = perceptionSession(taskContext, resume?.sessionId);
-        const notice = resume ? { ...wake, ...resume.wake, pending: true } : wake;
         const session = await turn.start(transport, {
-          task: this.taskFor(operatorLocale, unit, runId, { ...productionTask, ...(notice && { perceptionWake: notice }) }, sources, materials, materialInputs?.files ?? [], permissionFeedback, questionAnswers, claimed!.outputs, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
+          task: this.taskFor(operatorLocale, unit, runId, productionTask, sources, materials, materialInputs?.files ?? [], permissionFeedback, questionAnswers, claimed!.outputs, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
+          ...(wake?.contextTail && { contextTail: wake.contextTail, contextCurrent: wake.contextCurrent }),
+          ...(wake?.contextImages && { contextImages: wake.contextImages }),
+          ...(wake?.perceptionStep && { perceptionStep: wake.perceptionStep }),
           ...(resume && { resumeId: resume.sessionId, requireSessionResume: true }),
           promptLocale: operatorLocale,
           contract: operatorContract(operatorLocale, {
             mode: developer ? "developer" : "production", mailbox: !!operatorMailbox, machines: !!this.options.authoredMachines,
             skills: !!skills, pinned: selectedSkills.length > 0, trial: selectedSkills.some(skill => skill.trial),
-            feedback: permissionFeedback.length > 0, resuming: !!resume, execution: productionTask.execution,
+            feedback: permissionFeedback.length > 0, resuming: false, execution: productionTask.execution,
           }),
           model,
           thinkingEffort: profile.thinkingEffort,
@@ -823,6 +825,7 @@ export class OperatorCoordinator {
           machineWorkspace,
           materialFiles: profile.image && materialStage ? { inputs: materialInputs?.mounts ?? [] } : undefined,
         });
+        wake?.confirmDelivery?.();
         startup = undefined;
         cursor.observe(session.officialSessionId);
         if (foremanActionRequested || program?.yielding || this.closed || this.cancelledRuns.has(runId)) return;
@@ -906,7 +909,7 @@ export class OperatorCoordinator {
           await turn.wait(session.close());
           return { sessionId: cursor.confirmed() };
         }
-      });
+      }, resume?.wake);
       if (!program?.ready && !program?.finished) {
         try {
           await drivePerceptionTurns(perception, unit, claimed, taskContext, {

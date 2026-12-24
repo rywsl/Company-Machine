@@ -1,3 +1,4 @@
+import { openDshPerception } from "./dsh-perception";
 import { prompts } from "./prompt-library";
 import { rememberThinkingOptions } from "./thinking-capabilities";
 import { operatorAcpPermission } from "./operator-acp-permission";
@@ -527,10 +528,12 @@ class AcpSession implements HarnessSession {
   private locale = getActivePlatformSettings().promptLocale;
   private mayContinueText = false;
   private foremanMode?: HarnessSessionRequest["foremanMode"];
+  private promptImageSupported = false;
 
   get promptSubmitted(): boolean { return this.promptStarted; }
 
-  constructor(private readonly process: AcpProcess, private readonly definition: HarnessDefinition, private readonly workerMcp?: ObjectiveWorkerMcp) {
+  constructor(private readonly process: AcpProcess, private readonly definition: HarnessDefinition, private readonly workerMcp?: ObjectiveWorkerMcp,
+    private readonly perception?: ReturnType<typeof openDshPerception>) {
     this.reader = process.stdout.getReader();
   }
 
@@ -552,6 +555,8 @@ class AcpSession implements HarnessSession {
       clientCapabilities,
     });
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent did not negotiate protocol version 1");
+    const agentCapabilities = object(initialized.agentCapabilities);
+    this.promptImageSupported = object(agentCapabilities?.promptCapabilities)?.image === true;
     const additionalDirectories = request.externalForeman
       ? request.foremanMailbox ? [request.containerImage ? foremanMailboxTarget + "/requests" : join(request.foremanMailbox, "requests")] : []
       : [
@@ -711,13 +716,36 @@ class AcpSession implements HarnessSession {
     }
     this.receivedConfiguration.clear();
     this.workerMcp?.bind(this.id);
-    this.promptStarted = true;
     this.promptLibrary = request.promptLibrary ?? prompts;
     this.locale = request.promptLocale ?? getActivePlatformSettings().promptLocale;
     this.mayContinueText = request.continueTruncatedText === true && !request.resumeId && !this.workerMcp;
+    const prompt: Record<string, unknown>[] = [{ type: "text",
+      text: harnessPrompt(request.contract, request.task, request.promptLocale, request.promptLibrary, request.contextTail) }];
+    if (this.promptImageSupported && request.contextImages) {
+      const images = await request.contextImages();
+      if (images && images.length > 4) throw new Error("ACP perception image count exceeds its limit");
+      for (const item of images ?? []) {
+        if (!item || item.mimeType !== "image/png" || typeof item.data !== "string" || item.data.length > 16_000_000 ||
+            !item.data || Buffer.from(item.data, "base64").toString("base64") !== item.data) {
+          throw new Error("ACP perception image is invalid");
+        }
+        const metadata = [item.frame, item.captureSequence, item.structureRevision];
+        const hasMetadata = metadata.some(value => value !== undefined);
+        if (hasMetadata && metadata.some(value => !Number.isSafeInteger(value) || (value as number) < 0)) {
+          throw new Error("ACP perception image binding is invalid");
+        }
+        prompt.push({ type: "image", mimeType: item.mimeType, data: item.data,
+          ...(hasMetadata && { _meta: { maoPerception: { ...(item.leaseId && { leaseId: item.leaseId }), frame: item.frame,
+            captureSequence: item.captureSequence, structureRevision: item.structureRevision } } }),
+        });
+      }
+    }
+    if (request.contextCurrent && !await request.contextCurrent()) throw new Error("Perception context expired before dispatch");
+    this.perception?.bind(this.id, this.promptImageSupported);
+    this.promptStarted = true;
     await this.write({ jsonrpc: "2.0", id: PROMPT_ID, method: "session/prompt", params: {
       sessionId: this.id,
-      prompt: [{ type: "text", text: harnessPrompt(request.contract, request.task, request.promptLocale, request.promptLibrary) }],
+      prompt,
     } });
     await request.onOfficialSession?.(this.id);
   }
@@ -1101,6 +1129,7 @@ class AcpSession implements HarnessSession {
       await this.process.kill();
     } finally {
       void this.reader.cancel().catch(() => {});
+      this.perception?.close();
       this.reader.releaseLock();
       void Promise.resolve().then(() => this.process.stdin?.end?.()).catch(() => {});
     }
@@ -1122,7 +1151,12 @@ export class AcpTransport implements HarnessTransport {
     configureAcpModel(this.definition, request, launchEnv);
     if (this.definition.id === "codex" && request.externalForeman) launchEnv.INITIAL_AGENT_MODE = "agent";
     else if (this.definition.id === "codex" && unattendedCodexForeman(request)) launchEnv.INITIAL_AGENT_MODE = "agent-full-access";
-    const process = await this.spawn(command, {
+    const perception = request.perceptionStep && this.definition.id === "deepseek-harness" &&
+      !request.externalForeman && !request.foremanMode && !request.containerImage && !request.objectiveWorkerMcp &&
+      command.includes("--profile") && command.includes("acp")
+      ? openDshPerception(request.perceptionStep, request.model, !launchEnv.DEEPSEEK_BASE_URL) : undefined;
+    if (perception) command.push("--patch", perception.patch);
+    const launch = () => this.spawn(command, {
       runtimeId: this.definition.id,
       ...(this.definition.id === "zcode" ? { zcodeModel: request.model } : {}),
       cwd: request.cwd, env: launchEnv, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage, network: request.network,
@@ -1134,7 +1168,8 @@ export class AcpTransport implements HarnessTransport {
       trustedForeman: request.trustedForeman, operatorHarnessAccess: request.operatorHarnessAccess, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts, machineWorkspace: request.machineWorkspace,
       ...(request.objectiveWorkerMcp && { objectiveWorkerMailbox: request.objectiveWorkerMcp.root }),
     });
-    const session = new AcpSession(process, this.definition, request.objectiveWorkerMcp);
+    const process = await Promise.resolve().then(launch).catch(error => { perception?.close(); throw error; });
+    const session = new AcpSession(process, this.definition, request.objectiveWorkerMcp, perception);
     try {
       const startup = session.initialize(request, nativeModel, this.definition);
       await (signal ? waitForHarness(startup, signal) : startup);

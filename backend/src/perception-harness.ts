@@ -5,12 +5,17 @@
  */
 import type { PerceptionEvent, PerceptionEventService } from "./perception-events";
 import type { HarnessEvent } from "./harness";
+import { buildPerceptionContext } from "./perception-context";
+import { perceptionWallMs } from "./perception-clock";
 export type { PerceptionEvent } from "./perception-events";
 
 export type PerceptionHarnessTransport = "official-cli" | "acp";
 export type PerceptionHarnessCapabilities = Readonly<{
   transport: PerceptionHarnessTransport;
   eventWakeup: "between-turns";
+  contextInjection: "turn-boundary-tail";
+  /** Optional append to steps that the official local dsh already scheduled. */
+  nativeStepTail?: "local-dsh-acp";
   midTurnMessageInjection: false;
   inFlightCancel: "close-session";
   resume: boolean;
@@ -28,6 +33,8 @@ export function perceptionHarnessCapabilities(input: {
   return Object.freeze({
     transport: input.transport,
     eventWakeup: "between-turns",
+    contextInjection: "turn-boundary-tail",
+    ...(input.transport === "acp" && input.id === "deepseek-harness" && { nativeStepTail: "local-dsh-acp" as const }),
     midTurnMessageInjection: false,
     inFlightCancel: "close-session",
     resume: input.supportsResume,
@@ -107,10 +114,17 @@ export function validatePerceptionDecision(
 export type PerceptionEventRead = Awaited<ReturnType<PerceptionEventService["read"]>>;
 export type PerceptionEventStore = Pick<PerceptionEventService, "read" | "ack" | "hasBlockingEvents">;
 export type PerceptionWakeBoundary = Readonly<{
+  /** Added by the runtime, never supplied by an Agent. */
+  leaseId?: string;
+  eventCursor?: number;
+  contextVersion?: number;
   events: readonly PerceptionEvent[];
   nextTurnWake: boolean;
   inputBlocked: boolean;
   eventGap?: PerceptionEventRead["gap"];
+  /** JSON-only dynamic context to append after the stable task prompt. */
+  contextTail?: string;
+  contextOverBudget?: boolean;
   readThrough?: number;
   acknowledgedThrough?: number;
 }>;
@@ -126,6 +140,10 @@ export async function deliverPerceptionWakeBoundary(input: {
   sourceGeneration: string;
   onEvent?: (event: PerceptionEvent) => void | Promise<void>;
   limit?: number;
+  contextMaxTokens?: number;
+  injectContext?: boolean;
+  /** Uses the same host clock that stamped the stored observation. */
+  clock?: () => number;
 }): Promise<PerceptionWakeBoundary> {
   const page = await input.store.read(input.subscriptionId, input.afterSequence, input.limit ?? 128);
   // A persisted acknowledgement is the only safe initial cursor. The store
@@ -133,32 +151,83 @@ export async function deliverPerceptionWakeBoundary(input: {
   // like a sequence gap even though no pending event was lost.
   const afterSequence = Math.max(input.afterSequence, page.acknowledgedThrough);
   const events = [...page.events].sort((left, right) => left.sequence - right.sequence);
+  const buildTail = (items: readonly PerceptionEvent[], gap?: PerceptionEventRead["gap"], blocked = false) => {
+    if (input.injectContext !== true) return { tail: undefined, overBudget: false };
+    const details = items.slice(0, 4).map(event => ({
+      eventId: event.eventId, sequence: event.sequence, type: event.type, priority: event.priority,
+      requiresAck: event.requiresAck,
+      ...(Number.isSafeInteger(event.frameId) && event.frameId! > 0 ? { frameId: event.frameId } : {}),
+      ...(typeof event.actionId === "string" && event.actionId.length > 0 && event.actionId.length <= 128
+        ? { actionId: event.actionId } : {}),
+      ...(event.evidenceRefs.length && { evidenceRefs: event.evidenceRefs.slice(0, 8) }),
+    }));
+    const frame = [...items].reverse().find(event => event.frameId !== undefined)?.frameId;
+    const oldest = items[0]?.observedAt;
+    for (let n = details.length; n >= 0; n--) {
+      const summary = buildPerceptionContext({
+        frame, ageMs: oldest === undefined ? 0 : Math.max(0, (input.clock ?? perceptionWallMs)() - oldest),
+        pendingEventDetails: details.slice(0, n),
+        eventsOmitted: Math.max(0, items.length - n),
+        ...(gap && { eventGap: gap }), ...(blocked && { blocked: true }),
+        maxTokens: input.contextMaxTokens ?? 2048,
+        maxSummaryTokens: Math.min(input.contextMaxTokens ?? 2048, 1024),
+      });
+      if (!summary.overBudget) return { tail: summary.tail || undefined, overBudget: n < details.length };
+    }
+    return { tail: undefined, overBudget: true };
+  };
   if (page.gap) {
-    return Object.freeze({ events, nextTurnWake: true, inputBlocked: true, ...(page.gap ? { eventGap: page.gap } : {}) });
+    const context = buildTail([], page.gap, true);
+    return Object.freeze({ events, nextTurnWake: true, inputBlocked: true,
+      ...(page.gap ? { eventGap: page.gap } : {}), ...(context.tail && { contextTail: context.tail }),
+      ...(context.overBudget && { contextOverBudget: true }) });
   }
   let expected = afterSequence + 1;
   for (const event of events) {
     if (event.sequence !== expected || event.sourceGeneration !== input.sourceGeneration) {
-      return Object.freeze({ events, nextTurnWake: true, inputBlocked: true });
+      const gap = { code: "EVENT_GAP" as const, from: expected, to: Math.max(expected, event.sequence - 1) };
+      const context = buildTail([], gap, true);
+      return Object.freeze({ events, nextTurnWake: true, inputBlocked: true,
+        eventGap: gap, ...(context.tail && { contextTail: context.tail }), ...(context.overBudget && { contextOverBudget: true }) });
     }
     expected += 1;
   }
   if (page.highWatermark > afterSequence && !events.length) {
-    return Object.freeze({ events, nextTurnWake: true, inputBlocked: true });
+    const gap = { code: "EVENT_GAP" as const, from: afterSequence + 1, to: page.highWatermark };
+    const context = buildTail(events, gap, true);
+    return Object.freeze({ events, nextTurnWake: true, inputBlocked: true,
+      eventGap: gap, ...(context.tail && { contextTail: context.tail }), ...(context.overBudget && { contextOverBudget: true }) });
   }
+  const context = buildTail(events, undefined,
+    await input.store.hasBlockingEvents(input.subscriptionId) || events.some(event => event.priority === "P0" || event.priority === "P1"));
   const decisionEvents = events.filter((event) => event.priority !== "P4" || event.requiresAck);
-  if (decisionEvents.length && !input.onEvent) return Object.freeze({ events, nextTurnWake: true, inputBlocked: true });
-  for (const event of decisionEvents) await input.onEvent!(event);
-  const acknowledgedThrough = events.length ? events.at(-1)!.sequence : undefined;
+  if (input.onEvent) for (const event of decisionEvents) await input.onEvent(event);
+  // Context delivery never acknowledges decision events. A real handler can
+  // consume them explicitly, while an event-only P4 prefix is safe to consume
+  // locally. This preserves at-least-once delivery for Agent event tools.
+  let acknowledgedThrough: number | undefined;
+  if (input.onEvent) {
+    acknowledgedThrough = events.length ? events.at(-1)!.sequence : undefined;
+  } else {
+    const auto = events.find(event => event.priority !== "P4" || event.requiresAck);
+    const prefix = auto ? events.slice(0, events.indexOf(auto)) : events;
+    acknowledgedThrough = prefix.length ? prefix.at(-1)!.sequence : undefined;
+  }
   if (acknowledgedThrough !== undefined) await input.store.ack(input.subscriptionId, acknowledgedThrough);
   const storeBlocked = await input.store.hasBlockingEvents(input.subscriptionId);
+  const unhandled = !input.onEvent && decisionEvents.length > 0;
   return Object.freeze({
     events,
     nextTurnWake: page.highWatermark > (acknowledgedThrough ?? afterSequence)
-      || events.some((event) => event.priority === "P1" || event.priority === "P2" || event.priority === "P3"),
-    inputBlocked: storeBlocked || events.some((event) => event.priority === "P0" || event.priority === "P1"),
-    ...(events.length ? { readThrough: events.at(-1)!.sequence } : {}),
-    acknowledgedThrough: acknowledgedThrough ?? page.acknowledgedThrough,
+      || events.some((event) => event.priority === "P1" || event.priority === "P2" || event.priority === "P3") || unhandled,
+    inputBlocked: storeBlocked || events.some((event) => event.priority === "P0" || event.priority === "P1") || unhandled,
+    ...(context.tail && { contextTail: context.tail }),
+    ...(context.overBudget && { contextOverBudget: true }),
+    // A preview is not an event-tool receipt. Omitted details and a failed
+    // Harness dispatch must never extend the Agent's acknowledgement range.
+    ...(input.onEvent && events.length ? { readThrough: events.at(-1)!.sequence } : {}),
+    ...(acknowledgedThrough !== undefined || page.acknowledgedThrough > input.afterSequence
+      ? { acknowledgedThrough: acknowledgedThrough ?? page.acknowledgedThrough } : {}),
   });
 }
 
@@ -308,6 +377,11 @@ export function createPerceptionHarnessScheduler(input: {
   initialCursor?: number;
   onEvent?: (event: PerceptionEvent) => void | Promise<void>;
   usageRecorder?: HarnessUsageRecorder;
+  contextMaxTokens?: number;
+  /** Disable automatic dynamic-tail construction while retaining event wakeups. */
+  injectContext?: boolean;
+  /** Host wall clock shared with the event source and perception runtime. */
+  clock?: () => number;
 }) {
   let cursor = input.initialCursor ?? 0;
   let readThrough = cursor;
@@ -317,9 +391,11 @@ export function createPerceptionHarnessScheduler(input: {
     get cursor() { return cursor; },
     async beforeTurn(): Promise<PerceptionWakeBoundary> {
       if (turnActive) throw new Error("Perception events may only be drained between Harness turns");
-      const result = await deliverPerceptionWakeBoundary({ ...input, afterSequence: cursor });
+      const result = await deliverPerceptionWakeBoundary({ ...input, afterSequence: cursor,
+        contextMaxTokens: input.contextMaxTokens, injectContext: input.injectContext !== false });
       if (result.readThrough !== undefined) readThrough = Math.max(readThrough, result.readThrough);
       if (result.acknowledgedThrough !== undefined) cursor = Math.max(cursor, result.acknowledgedThrough);
+      readThrough = Math.max(readThrough, cursor);
       return result;
     },
     /** Explicit Agent event-tool read. This is demand-driven and never polls. */

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { AcpTransport } from "../src/acp";
-import { harnessEndpointEnv, officialHarness, officialHarnesses, type HarnessSessionRequest } from "../src/harness";
+import { harnessEndpointEnv, harnessPrompt, officialHarness, officialHarnesses, perceptionContextTailMarker, type HarnessSessionRequest } from "../src/harness";
 import { replay } from "./harness-matrix/replay";
 
 const endpoint = "https://upstream.invalid/v1";
@@ -55,6 +55,27 @@ test("seeds the requested upstream model before ACP startup for every official H
       case "zcode": expect(options.zcodeModel).toBe(model); break;
     }
   }
+});
+
+test("ACP appends optional perception context after an unchanged stable prompt prefix", async () => {
+  const sim = replay("pi", (rpc, ctx) => {
+    if (rpc.method === "session/new") {
+      ctx.reply({ sessionId: ctx.sessionId, configOptions: [] });
+      return true;
+    }
+    if (rpc.method === "session/prompt") { ctx.finish(); return true; }
+  });
+  const transport = new AcpTransport(officialHarness("pi")!, sim.acpSpawn);
+  const contextTail = JSON.stringify({ events: [{ eventId: "wake-event", sequence: 7, type: "FAILED" }] });
+  await finish(await transport.start({ ...request, requireModelSelection: false, contextTail }));
+  sim.check();
+  const prompt = sim.calls.find(call => call.method === "session/prompt")?.params as { prompt?: { type: string; text: string }[] } | undefined;
+  const text = prompt?.prompt?.[0]?.text;
+  expect(text).toBeDefined();
+  const marker = `[${perceptionContextTailMarker}]`;
+  const stable = text!.slice(0, text!.indexOf(marker));
+  expect(stable).toBe(`${harnessPrompt(request.contract, request.task, request.promptLocale)}\n\n`);
+  expect(text!.endsWith(`${contextTail}\n[/${perceptionContextTailMarker}]`)).toBe(true);
 });
 
 test("negotiates an unlisted exact upstream ID on new and restored modern and legacy ACP sessions", async () => {

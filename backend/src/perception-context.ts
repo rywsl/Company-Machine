@@ -17,7 +17,8 @@ export type PerceptionChange = Readonly<{
   interacted?: boolean;
 }>;
 export type PerceptionContextInput = Readonly<{
-  frame: number;
+  /** Omit for an event-only tail that has no observation frame. */
+  frame?: number;
   previous?: number;
   revision?: number;
   previousRevision?: number;
@@ -29,12 +30,29 @@ export type PerceptionContextInput = Readonly<{
   ageMs: number;
   changes?: readonly PerceptionChange[];
   pendingEvents?: readonly string[];
+  /** Ordered, host-authored event details for a dynamic turn tail. */
+  pendingEventDetails?: readonly PerceptionEventContext[];
+  eventsOmitted?: number;
+  eventGap?: Readonly<{ code: "EVENT_GAP"; from: number; to: number }>;
+  blocked?: boolean;
+  /** Force a compact observation receipt even when no delta was found. */
+  includeObservation?: boolean;
   unchangedObjects?: number;
   page?: unknown;
   maxTokens?: number;
   maxChanges?: number;
   maxSummaryTokens?: number;
   estimate?: (text: string) => number;
+}>;
+export type PerceptionEventContext = Readonly<{
+  eventId: string;
+  sequence: number;
+  type: string;
+  priority: "P0" | "P1" | "P2" | "P3" | "P4";
+  requiresAck: boolean;
+  frameId?: number;
+  actionId?: string;
+  evidenceRefs?: readonly string[];
 }>;
 export type PerceptionSummary = Readonly<{
   tail: string;
@@ -74,6 +92,32 @@ function count(value: number) {
   return value;
 }
 
+const eventPriorities = new Set(["P0", "P1", "P2", "P3", "P4"]);
+
+function eventDetails(input: PerceptionContextInput): PerceptionEventContext[] {
+  const ids = new Set<string>(), sequences = new Set<number>();
+  return [...(input.pendingEventDetails ?? [])].filter(Boolean).sort((a, b) => a.sequence - b.sequence).flatMap((event): PerceptionEventContext[] => {
+    if (!event || !Number.isSafeInteger(event.sequence) || event.sequence < 1 ||
+        typeof event.eventId !== "string" || !event.eventId.trim() || event.eventId.length > 128 ||
+        typeof event.type !== "string" || !event.type.trim() || event.type.length > 128 ||
+        !eventPriorities.has(event.priority) || typeof event.requiresAck !== "boolean") return [];
+    if (ids.has(event.eventId) || sequences.has(event.sequence)) return [];
+    ids.add(event.eventId);
+    sequences.add(event.sequence);
+    const refs = Array.isArray(event.evidenceRefs)
+      ? event.evidenceRefs.filter((ref): ref is string => typeof ref === "string" && ref.length > 0 && ref.length <= 512).slice(0, 8)
+      : [];
+    return [{
+      eventId: event.eventId, sequence: event.sequence, type: event.type, priority: event.priority,
+      requiresAck: event.requiresAck,
+      ...(Number.isSafeInteger(event.frameId) && event.frameId! > 0 ? { frameId: event.frameId } : {}),
+      ...(typeof event.actionId === "string" && event.actionId.length > 0 && event.actionId.length <= 128
+        ? { actionId: event.actionId } : {}),
+      ...(refs.length ? { evidenceRefs: refs } : {}),
+    }];
+  }).slice(0, 32);
+}
+
 // UTF-8 bytes are a conservative fallback until a provider supplies an estimate.
 // This estimate never substitutes for the provider's actual usage receipt.
 export function estimatePerceptionTokens(value: unknown): number {
@@ -109,8 +153,8 @@ function initialStructure(structure: unknown): PerceptionChange[] {
   });
 }
 
-function currentRef(ref: unknown, frame: number, revision?: number): ref is string {
-  return typeof ref === "string" && ref.length <= 61 && Number.isSafeInteger(frame) && frame > 0 &&
+function currentRef(ref: unknown, frame: number | undefined, revision?: number): ref is string {
+  return typeof ref === "string" && ref.length <= 61 && typeof frame === "number" && Number.isSafeInteger(frame) && frame > 0 &&
     Number.isSafeInteger(revision) && revision! >= 0 && ref.startsWith("r_6_" + frame + "_" + revision + "_") &&
     /^r_6_[1-9]\d*_\d+_(?:0_[1-9]\d*|1_[1-9]\d*_(?:[0-9]|1[0-5]))$/.test(ref);
 }
@@ -139,14 +183,38 @@ function annotation(change: PerceptionChange, input: PerceptionContextInput) {
     }) };
 }
 
+/** Current visual rows remain useful even when the delta is empty. Project
+ * only geometry, scoped references and verified workspace annotations. */
+export function perceptionRows(structure: unknown, frame: number, revision: number, budget: number) {
+  const page = structure as { width?: number; height?: number; objects?: Partial<PerceptionChange>[] };
+  if (!Array.isArray(page?.objects) || !Number.isSafeInteger(page.width) || !Number.isSafeInteger(page.height)) return;
+  const objects = [];
+  for (const [index, row] of page.objects.slice(0, 512).entries()) {
+    if (!row || typeof row !== "object") continue;
+    const change: PerceptionChange = { ...row, index, type: "added", priority: "unknown" };
+    const shape = geometry(change);
+    if (!shape.box || shape.box[2] > page.width! || shape.box[3] > page.height!) continue;
+    const safe = { ...shape, ...annotation(change, { structure, frame, revision, ageMs: 0 }) };
+    const bytes = estimatePerceptionTokens(safe) + 1;
+    if (bytes > budget) break;
+    budget -= bytes;
+    objects.push(safe);
+  }
+  return { width: page.width, height: page.height, objects, objectCount: page.objects.length,
+    objectsOmitted: page.objects.length - objects.length };
+}
+
 /** Only the bounded, serialized tail is a delivery receipt. Page expansion
  * and the final decision budget are checked separately by the runtime. */
 export function deliveredPerceptionRefs(summary: PerceptionSummary): readonly string[] {
   if (!summary.tail || summary.overBudget) return [];
-  const { frame, revision, changes } = JSON.parse(summary.tail);
+  const { frame, structureRevision, revision = structureRevision, changes, objects } = JSON.parse(summary.tail);
   const refs = new Set<string>();
   for (const { type, ref } of changes) {
     if (["added", "changed", "text_changed"].includes(type) && currentRef(ref, frame, revision)) refs.add(ref);
+  }
+  if (Array.isArray(objects)) for (const row of objects) {
+    if (currentRef(row?.ref, frame, revision)) refs.add(row.ref);
   }
   return [...refs];
 }
@@ -187,18 +255,25 @@ export function buildPerceptionContext(input: PerceptionContextInput): Perceptio
   if (!Number.isFinite(input.ageMs) || input.ageMs < 0) throw new RangeError("Invalid perception age");
   const events = [...new Set(input.pendingEvents ?? [])];
   if (events.some((id) => typeof id !== "string" || !id.trim())) throw new TypeError("Invalid perception event ID");
+  const details = eventDetails(input);
+  const gap = input.eventGap && Number.isSafeInteger(input.eventGap.from) && input.eventGap.from > 0 &&
+    Number.isSafeInteger(input.eventGap.to) && input.eventGap.to >= input.eventGap.from ? input.eventGap : undefined;
+  if (input.blocked !== undefined && typeof input.blocked !== "boolean") throw new TypeError("Invalid perception blocked state");
+  const eventsOmitted = (input.eventsOmitted === undefined ? 0 : count(input.eventsOmitted)) +
+    (input.pendingEventDetails?.length ?? 0) - details.length;
   const baseline = input.continuityGap || input.baseline === "reset" ? "reset" :
     input.baseline === "initial" || (input.previous === undefined && input.structure !== undefined) ? "initial" : undefined;
-  const revisionChanged = !baseline && (input.revisionChanged === true || (input.previous === input.frame &&
+  const revisionChanged = input.frame !== undefined && !baseline && (input.revisionChanged === true || (input.previous === input.frame &&
     input.previousRevision !== undefined && input.revision !== undefined && input.previousRevision !== input.revision));
   const source = input.changes ?? (baseline ? initialStructure(input.structure) : []);
   const relevant = source.filter((change) => order.includes(change.priority));
   relevant.sort((a, b) => order.indexOf(a.priority) - order.indexOf(b.priority));
   const annotated = relevant.map(change => annotation(change, input));
   const teaching = annotated.some(Boolean);
+  const frame = input.frame === undefined ? undefined : count(input.frame);
   const body = {
-    frame: count(input.frame),
-    previous: baseline || input.previous === undefined || (revisionChanged && teaching) ? undefined : count(input.previous),
+    ...(frame !== undefined && { frame }),
+    previous: frame === undefined || baseline || input.previous === undefined || (revisionChanged && teaching) ? undefined : count(input.previous),
     ...(baseline && { baseline }),
     ...(baseline === "reset" && { continuityGap: true }),
     ...((teaching || revisionChanged) && input.revision !== undefined && { revision: count(input.revision) }),
@@ -208,15 +283,19 @@ export function buildPerceptionContext(input: PerceptionContextInput): Perceptio
     unchangedObjects: baseline || input.unchangedObjects === undefined || (revisionChanged && teaching)
       ? undefined : count(input.unchangedObjects),
     pendingEvents: events,
+    ...(details.length && { events: details }),
+    ...(eventsOmitted > 0 && { eventsOmitted }),
+    ...(gap && { eventGap: gap }),
+    ...(input.blocked === true && { blocked: true }),
     changes: [] as PublishedChange[],
   };
-  let tail = events.length || baseline || revisionChanged ? JSON.stringify(body) : "";
+  let tail = input.includeObservation || events.length || details.length || eventsOmitted || gap || input.blocked === true || baseline || revisionChanged ? JSON.stringify(body) : "";
   let added = tokens(tail);
   if (added > budget || pageTokens > limit) {
     // Leave safety events pending for the authoritative channel. Never truncate
     // IDs or split a JSON object into a seemingly valid partial observation.
     return { tail: "", pageTokens, newTokens: pageTokens, visualTokens: 0, images: 0,
-      omitted: relevant.length + events.length, overBudget: true };
+      omitted: relevant.length + events.length + details.length, overBudget: true };
   }
   const seen = new Set<string>();
   for (const [i, change] of relevant.entries()) {
@@ -265,7 +344,8 @@ export function buildPerceptionContext(input: PerceptionContextInput): Perceptio
     }
   }
   return { tail, pageTokens, newTokens: pageTokens + added, visualTokens: 0, images: 0,
-    omitted: relevant.length - body.changes.length, overBudget: !!relevant.length && !body.changes.length && !tail };
+    omitted: relevant.length - body.changes.length + Math.max(0, details.length - (body.events?.length ?? 0)),
+    overBudget: !!relevant.length && !body.changes.length && !tail };
 }
 
 export function appendPerceptionTail<T>(

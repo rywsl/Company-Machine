@@ -11,7 +11,7 @@ import { SqliteStore } from "../src/db";
 import { EventBus } from "../src/event-bus";
 import { executionCapabilities } from "../src/execution-capabilities";
 import { privateA2ATool } from "../src/foreman-trace-detail";
-import { officialHarness, type OfficialSpawn } from "../src/harness";
+import { officialHarness, perceptionContextTailMarker, type OfficialSpawn } from "../src/harness";
 import { request } from "../src/legacy/factoryctl";
 import { OperatorCoordinator } from "../src/operator";
 import { operatorMachines } from "../src/operator-machines";
@@ -27,6 +27,15 @@ import { pendingUnitCalls, unitRecoveryHold, type RecoveryCall } from "../src/un
 
 type Store = SqliteStore | Awaited<ReturnType<typeof openAsyncBusinessStore>>;
 type Args = Record<string, unknown>;
+function promptTail(prompt: string) {
+  const open = `[${perceptionContextTailMarker}]`;
+  const close = `[/${perceptionContextTailMarker}]`;
+  const start = prompt.lastIndexOf(open);
+  const end = prompt.lastIndexOf(close);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return JSON.parse(prompt.slice(start + open.length, end).trim()) as Args;
+}
 const surfaceId = "canvas";
 const intent = { surfaceId, mode: "on_demand", purpose: "review" };
 const grant: PerceptionRuntimeGrant = {
@@ -341,7 +350,18 @@ test("Operator watch waits without model polling and resumes the same official s
       expect(prompts).toHaveLength(2);
       expect(prompts[1]).toContain("resume");
       expect(prompts[1]).toContain(sessionId);
-      expect(prompts[1].at(-1)).toContain("perceptionWake");
+      const firstPrompt = prompts[0].at(-1)!;
+      const resumedPrompt = prompts[1].at(-1)!;
+      const stablePrefix = resumedPrompt.slice(0, resumedPrompt.indexOf(`[${perceptionContextTailMarker}]`));
+      const firstStablePrefix = firstPrompt.includes(`[${perceptionContextTailMarker}]`)
+        ? firstPrompt.slice(0, firstPrompt.indexOf(`[${perceptionContextTailMarker}]`)) : firstPrompt;
+      expect(stablePrefix).toBe(`${firstStablePrefix}\n\n`);
+      const resumedTail = promptTail(resumedPrompt);
+      expect(resumedTail).toMatchObject({
+        events: [{ type: "VERIFIED", sequence: 1, requiresAck: true }],
+        delivery: { pending: true, blocked: true, gap: false, contextOverBudget: false },
+        wake: { leaseId, surfaceId, kind: "desktop", eventTypes: ["VERIFIED"], through: 1 },
+      });
       expect(replies[1]).toMatchObject({ ok: true, result: { mcu: { waitForWake: true }, perceptionWake: { eventTypes: ["VERIFIED"], leaseId, surfaceId } } });
       expect(replies[2]).toMatchObject({ ok: true, result: { events: [{ type: "VERIFIED" }] } });
       expect(replies[3]).toMatchObject({ ok: true, result: { blocked: false } });
@@ -409,8 +429,11 @@ test("Operator restart restores a durable watch with a fresh lease before resumi
       expect(calls[0]).toContain(sessionId);
       expect(opened).toBeDefined();
       expect(opened).not.toBe(oldLease);
-      expect(calls[0].at(-1)).toContain(opened!);
-      expect(calls[0].at(-1)).toContain("FAILED");
+      const resumedTail = promptTail(calls[0].at(-1)!);
+      expect(resumedTail).toMatchObject({
+        events: [{ type: "FAILED", sequence: 1, requiresAck: true }],
+        wake: { leaseId: opened!, surfaceId, kind: "desktop", eventTypes: ["FAILED"], through: 1 },
+      });
       expect(closed).toBe(1);
     } finally { await coordinator.close(); runtime.close(); wake.close(); }
   });
@@ -524,6 +547,8 @@ test("Operator MCU corrections require desktop annotation rights and a current o
         annotate = true;
         const { leaseId } = await value("mcu.perception.start", intent);
         const first = await observe(leaseId);
+        expect((await call("mcu.observe", { surfaceId, leaseId, frameSource: "continuous" })).error?.code)
+          .toBe("PERCEPTION_BACKGROUND_UNAVAILABLE");
         const bad = await Promise.all([
           call("desktop.annotate", { ...first.basis, change: add }),
           call("mcu.correct", { ...readOnly.basis, change: add }),
@@ -621,7 +646,7 @@ test("Operator MCU SDK exposes the declared methods and keeps interrupt reachabl
   }
 });
 
-test("Operator MCU turn boundaries disclose only flags and unwind on failure", async () => {
+test("Operator MCU turn boundaries deliver an explicit wake boundary and unwind on failure", async () => {
   const tracing = new PerceptionTraceAdapter();
   const runtime = new PerceptionRuntime({ tracing });
   const unit = { id: "u", name: "test", businessSystemId: "b", kind: "operator" as const, status: "running" as const,
@@ -640,7 +665,7 @@ test("Operator MCU turn boundaries disclose only flags and unwind on failure", a
     expect(cost).toEqual(receipt);
     sequence.push("cost");
   };
-  runtime.beforeTurn = async () => {
+    runtime.beforeTurn = async () => {
     sequence.push("read");
     return [{ events: [], nextTurnWake: true, inputBlocked: true, eventGap: { code: "EVENT_GAP", from: 1, to: 9 } }];
   };
@@ -649,7 +674,10 @@ test("Operator MCU turn boundaries disclose only flags and unwind on failure", a
     return () => { sequence.push("end"); };
   };
   await expect(withPerceptionTurn(runtime, unit, attempt, async (wake, traceEvent, traceCost) => {
-    expect(wake).toEqual({ pending: true, blocked: true, gap: true });
+    expect(wake).toMatchObject({ pending: true, blocked: true, gap: true });
+    expect(JSON.parse(wake!.contextTail!)).toEqual({
+      delivery: { pending: true, blocked: true, gap: true, contextOverBudget: false },
+    });
     sequence.push("drive");
     traceEvent!({ type: "tool.started", metadata: { command: "mcu.execution.interrupt" } });
     traceEvent!({ type: "raw", metadata: { terminal: true, outcome: "interrupted", stopReason: "cancelled" } });
@@ -678,7 +706,8 @@ test("Operator MCU contracts explain lease and execution boundaries in every loc
       for (const token of ["mcu.operations", "mcu.perception.start", "mcu.observe", "includePage:true", "mcu.execute",
         "plan.scope", "plan.basis", "mcu.events.read", "mcu.events.ack", "mcu.perception.stop",
         "mcu.watch", "mcu.waitForWake", "waitForWake:true", "perceptionWake", "mcu.correct", "structureRevision",
-        "annotate", "hallucination", "revoke"]) expect(text).toContain(token);
+        "annotate", "hallucination", "revoke", 'mode:"continuous"', 'frameSource:"continuous"',
+        "MAO_PERCEPTION_CONTEXT_V1", "observation.objects"]) expect(text).toContain(token);
     }
   }
 });

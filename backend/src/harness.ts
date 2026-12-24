@@ -101,6 +101,24 @@ export type HarnessClientCapabilities = {
   };
 };
 
+/** A single frame attachment supplied by the perception runtime. It is sent
+ * only over ACP when the Agent advertises prompt image support. */
+export type HarnessContextImage = Readonly<{
+  leaseId?: string;
+  mimeType: "image/png";
+  data: string;
+  frame?: number;
+  captureSequence?: number;
+  structureRevision?: number;
+}>;
+
+export type HarnessPerceptionStep = () => Promise<{
+  contextTail?: string;
+  contextCurrent?: () => Promise<boolean>;
+  contextImages?: () => Promise<readonly HarnessContextImage[] | undefined>;
+  confirmDelivery?: () => void;
+} | undefined>;
+
 export type HarnessMcpServer = Record<string, unknown>;
 
 export interface HarnessDefinition {
@@ -129,6 +147,14 @@ export interface HarnessSessionRequest {
   promptLocale?: import("./platform-settings").PlatformLocale;
   task: string;
   contract: string;
+  /** Host-authored perception JSON appended after the complete stable task. */
+  contextTail?: string;
+  contextCurrent?: () => Promise<boolean>;
+  /** A passive callback for native Harness steps that already exist. */
+  perceptionStep?: HarnessPerceptionStep;
+  /** Lazily rendered at dispatch so unsupported transports do not consume
+   * image budget. Images are never converted to filesystem references. */
+  contextImages?: () => Promise<readonly HarnessContextImage[] | undefined>;
   model: string;
   requireModelSelection?: boolean;
   /** Requested reasoning depth. Official transports may expose this as a CLI or ACP option. */
@@ -329,8 +355,17 @@ function withPerceptionCapabilities(definition: Omit<HarnessDefinition, "percept
  * The official CLI and ACP process supplies its own system prompt. MAO context
  * supplements that prompt and must not replace the Harness's native guidance.
  */
-export function harnessPrompt(contract: string, task: string, locale = getActivePlatformSettings().promptLocale, library = prompts): string {
-  return [library.render("shared.harness", locale), contract, task].join("\n\n");
+export const perceptionContextTailMarker = "MAO_PERCEPTION_CONTEXT_V1";
+
+/** Keep the complete stable prompt untouched and append dynamic data once. */
+export function harnessContextTail(contextTail?: string): string {
+  return contextTail?.trim() ? `\n\n[${perceptionContextTailMarker}]\n${contextTail}\n[/${perceptionContextTailMarker}]` : "";
+}
+
+export function harnessPrompt(contract: string, task: string, locale = getActivePlatformSettings().promptLocale,
+  library = prompts, contextTail?: string): string {
+  const stable = [library.render("shared.harness", locale), contract, task].join("\n\n");
+  return stable + harnessContextTail(contextTail);
 }
 
 export function harnessCatalog(profiles: readonly { runtime?: unknown; image?: unknown; executionMode?: unknown; execution_mode?: unknown }[] = [], settings = getActivePlatformSettings()) {
@@ -437,7 +472,7 @@ function codexCliForemanContainer(request: HarnessSessionRequest): boolean {
 }
 
 export function officialCliInvocation(definition: HarnessDefinition, request: HarnessSessionRequest): string[] {
-  const prompt = harnessPrompt(request.contract, request.task, request.promptLocale, request.promptLibrary);
+  const prompt = harnessPrompt(request.contract, request.task, request.promptLocale, request.promptLibrary, request.contextTail);
   const executable = resolveHarnessExecutable(definition, request.containerImage);
   if (definition.id === "codex") {
     const reasoning = request.thinkingEffort ? ["-c", `model_reasoning_effort=${JSON.stringify(request.thinkingEffort)}`] : [];
@@ -838,6 +873,7 @@ export class OfficialCliTransport implements HarnessTransport {
       if (!supportsContainerMounts()) throw new Error(piContainerMountRequirement);
       if (request.resumeId || request.requireSessionResume) throw new Error("Pi sessions with a custom Base URL in a container are scoped to one launch");
     }
+    if (request.contextCurrent && !await request.contextCurrent()) throw new Error("Perception context expired before dispatch");
     const process = await this.spawn(officialCliInvocation(this.definition, request), {
       // The prompt is passed as a CLI argument. Keeping stdin open makes
       // Codex wait for an additional interactive prompt indefinitely.

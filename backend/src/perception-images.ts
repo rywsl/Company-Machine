@@ -55,6 +55,11 @@ export type PerceptionImageResult<T> = Readonly<{
   attachment: T;
   usage: PerceptionImageUsage;
 }>;
+export type PerceptionPngCapture = Readonly<{
+  metadata: PerceptionImageMetadata;
+  png: Uint8Array;
+  usage: PerceptionImageUsage;
+}>;
 
 function requireImage(ok: unknown): asserts ok {
   if (!ok) throw new FactoryError("PERCEPTION_IMAGE_DENIED", "Invalid, stale or unauthorized perception image");
@@ -202,7 +207,26 @@ export class PerceptionImageDelivery {
     this.epoch++;
   }
 
+  /** Produce a bounded, authorized PNG for a Harness turn. The host still
+   * owns pixels and accounting. Callers can attach the returned bytes through
+   * a negotiated media protocol without exposing a filesystem path. */
+  capturePng(host: PerceptionImageHost<unknown>, request: PerceptionImageRequest): PerceptionPngCapture | undefined {
+    const frame = this.render(host, request, false);
+    if (frame) return { metadata: frame.metadata, png: frame.png, usage: frame.usage };
+  }
+
   deliver<T>(request: PerceptionImageRequest, host: PerceptionImageHost<T>): PerceptionImageResult<T> | undefined {
+    const frame = this.render(host, request, true);
+    if (!frame) return;
+    const { metadata, png, refs, usage, key, authorize } = frame;
+    const attachment = host.attach(png, metadata.width, metadata.height);
+    metadata.tiles.forEach(authorize);
+    if (this.issued.size >= 64) this.issued.delete(this.issued.keys().next().value!);
+    this.issued.set(key, { metadata, refs });
+    return { metadata, attachment, usage };
+  }
+
+  private render(host: PerceptionImageHost<unknown>, request: PerceptionImageRequest, deduplicate: boolean) {
     if (request.relevant !== true || request.level === 0) return;
     const epoch = this.epoch;
     const source = sourceOf(host);
@@ -230,19 +254,17 @@ export class PerceptionImageDelivery {
     for (const [id, entry] of this.issued) {
       if (entry.metadata.expiresAt <= now) this.issued.delete(id);
     }
-    if (this.issued.has(key)) return;
+    // An explicit tool read may reuse a digest. A direct turn attachment
+    // must actually accompany the current structure even for static pixels.
+    if (deduplicate && this.issued.has(key)) return;
     const visualTokens = host.estimate(width, height, detail);
     requireImage(Number.isSafeInteger(visualTokens) && visualTokens > 0);
     const usage = Object.freeze({ visualTokens, images: 1 });
     tiles.forEach(authorize);
     if (host.charge(usage) !== true) return;
     tiles.forEach(authorize);
-    const attachment = host.attach(png, width, height);
-    tiles.forEach(authorize);
     const metadata: PerceptionImageMetadata = Object.freeze({ ...source, ...view, detail, digest, inputAllowed: false });
-    if (this.issued.size >= 64) this.issued.delete(this.issued.keys().next().value!);
-    this.issued.set(key, { metadata, refs });
-    return { metadata, attachment, usage };
+    return { metadata, png, usage, refs, key, authorize };
   }
 
   /** A decision on a printed number only asks the host to re-observe the

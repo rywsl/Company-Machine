@@ -6,7 +6,9 @@ import type { ExecutionCapabilities } from "./execution-capabilities";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, canonicalJson, digestBytes, randomUuid } from "./legacy/foundation";
 import { PerceptionBudgetLedger } from "./perception-budget";
-import { buildPerceptionContext, deliveredPerceptionRefs, estimatePerceptionTokens, type PerceptionChange } from "./perception-context";
+import { buildPerceptionContext, deliveredPerceptionRefs, estimatePerceptionTokens, perceptionRows, type PerceptionChange,
+  type PerceptionSummary } from "./perception-context";
+import { harnessContextTail, type HarnessContextImage } from "./harness";
 import type { NewPerceptionEvent, PerceptionEventService, PerceptionPriority } from "./perception-events";
 import { createPerceptionHarnessScheduler, type PerceptionEvent, type PerceptionWakeBoundary } from "./perception-harness";
 import { PerceptionImageDelivery, type PerceptionImageHost, type PerceptionImageRequest } from "./perception-images";
@@ -20,6 +22,9 @@ import type { PerceptionWakeScheduler } from "./perception-wake";
 
 type Args = Record<string, unknown>;
 export type PerceptionRuntimeScope = Omit<VerifiedExecutionScope, "kind" | "surfaceId">;
+export type PerceptionRuntimeWake = Readonly<{
+  leaseId: string; surfaceId: string; kind: "desktop" | "browser"; eventTypes: readonly string[]; through: number;
+}>;
 export type PerceptionRuntimeGrant = PerceptionLeaseGrant & ExecutionGrant & Readonly<{
   isolationDomain: string;
   memoryBytes?: number;
@@ -42,6 +47,9 @@ export type PerceptionRuntimeControl = Readonly<{
   previousRevision?: number;
   previousCaptureSequence?: number;
   includePage?: boolean;
+  /** Ask a host to return a read-only delta from a background capture. */
+  includeChanges?: boolean;
+  deferCorrection?(commit: (refs: readonly string[]) => void): void;
   deferIssuance?(commit: (refs?: readonly string[]) => void): void;
   experts?: readonly string[];
   focus?: readonly string[];
@@ -117,6 +125,8 @@ export type PerceptionRuntimeOptions = Readonly<{
   trace?(scope: VerifiedExecutionScope): PerceptionTrace;
   tracing?: PerceptionTraceAdapter;
   onEvent?(scope: VerifiedExecutionScope, event: PerceptionEvent): Promise<void> | void;
+  /** Disable optional event and background observation details. Safety and wake notices remain available. */
+  contextInjection?: boolean;
 }>;
 
 type Live = () => boolean | Promise<boolean>;
@@ -135,6 +145,7 @@ type Binding = {
   execution: DesktopExecution;
   images: PerceptionImageDelivery;
   controller: AbortController;
+  pinnedDecision?: string;
   unsubscribe?: () => void;
   timer?: ReturnType<typeof setTimeout>;
   expiry?: ReturnType<typeof setTimeout>;
@@ -157,6 +168,7 @@ type Binding = {
   frame?: number;
   canvas?: { width?: number; height?: number; epoch?: number };
   canvasVersion: number;
+  contextVersion: number;
   pendingBaseline?: boolean;
   baselineRefs?: { frame: number; revision: number; refs: Set<string> };
   migration?: { previous: Set<number>; ceiling: number };
@@ -172,12 +184,32 @@ type Binding = {
   watch?: { request: PerceptionWatchRequest; sample: PerceptionWatchSnapshot; terminalThrough?: number };
   waiting?: boolean;
   wakeThrough?: number;
+  backgroundSnapshot?: {
+    summary: PerceptionSummary;
+    rows: ReturnType<typeof perceptionRows>;
+    confirmCorrection?: (refs: readonly string[]) => void;
+    prior: Set<number>;
+    imageHost?: PerceptionImageHost<unknown>;
+    frame: number;
+    structureRevision: number;
+    captureSequence: number;
+    observationSeq: number;
+    receivedAt: number;
+    ageMs: number;
+    signal: AbortSignal;
+    canvasVersion: number;
+    decisionRevision: number;
+    previous?: number;
+    previousRevision?: number;
+    previousCaptureSequence?: number;
+    pendingChanges: boolean;
+  };
 };
 
 const intent = ["mode", "purpose", "focus", "durationMs"];
 const operations: Record<string, string[]> = {
   start: intent, update: intent, pause: [], resume: [], status: [], stop: [],
-  observe: ["consistency", "freshness", "timeoutMs", "actionId", "require", "image", "targetId", "perception", "includePage"],
+  observe: ["consistency", "freshness", "timeoutMs", "actionId", "require", "image", "targetId", "perception", "includePage", "frameSource"],
   watch: ["watch", "waitForWake"], events: ["after"], ack: ["through"], execute: ["plan", "async", "perception"],
   executeAsync: ["plan", "perception"], executionStatus: ["executionId"], interrupt: ["executionId"],
   recover: ["recovery"], experience: ["experience"],
@@ -275,6 +307,11 @@ function validate(args: Args) {
     if (durationMs !== undefined) requireValue(count(durationMs) && durationMs > 0);
   }
   if (op === "observe") {
+    if (args.frameSource !== undefined) requireValue(args.frameSource === "continuous" &&
+      args.consistency === undefined && args.freshness === undefined && args.targetId === undefined &&
+      args.perception === undefined && (args.image === undefined || !!args.image &&
+        (args.image as Args).level === 2 && (args.image as Args).relevant === true &&
+        (args.image as Args).regions === undefined && !(args.image as Args).mosaic));
     if (args.includePage !== undefined) requireValue(typeof args.includePage === "boolean");
     if (args.consistency !== undefined) requireValue(typeof args.consistency === "string" && ["latest","fresh","afterAction"].includes(args.consistency));
     if (args.timeoutMs !== undefined) requireValue(count(args.timeoutMs) && args.timeoutMs > 0 && args.timeoutMs <= 2 ** 31 - 1);
@@ -371,12 +408,15 @@ export class PerceptionRuntime {
     clearTimeout(entry.timer);
     clearTimeout(entry.watchDeadline);
     entry.controller.abort();
+    entry.pinnedDecision = undefined;
     entry.correction = undefined;
     entry.baselineRefs = undefined;
     entry.execution.invalidate();
     this.scheduler.cancel(entry.id);
     this.sharing.revoke(entry.id);
     entry.images.clear();
+    entry.backgroundSnapshot = undefined;
+    entry.contextVersion++;
   }
 
   private dispose(entry: Binding, cancelled = false) {
@@ -454,6 +494,7 @@ export class PerceptionRuntime {
 
   private failEvents(entry: Binding) {
     entry.failure = true;
+    entry.backgroundSnapshot = undefined;
     clearTimeout(entry.timer);
     if (entry.waiting) void this.options.wake?.release(attemptScope(entry.scope)).catch(() => {});
     entry.execution.invalidate();
@@ -464,6 +505,8 @@ export class PerceptionRuntime {
     if (!this.entries.has(entry.id)) return;
     const blocking = event.priority === "P0" || event.priority === "P1" || event.requiresAck === true;
     if (blocking) {
+      this.unpin(entry);
+      entry.backgroundSnapshot = undefined;
       entry.anomaly = true;
       entry.needsFresh = true;
       entry.blockingWrites++;
@@ -604,9 +647,12 @@ export class PerceptionRuntime {
       this.budgets.set(sharedBudgetKey, { scope: sharedBudgetScope, ledger: budget, decisionId });
       const created: Binding = {
         scope, active, grant, leaseScope, manager, budget, decisionId, session, id: lease.leaseId, subscription, execution,
-        written: new Set(), canvasVersion: 0,
+        written: new Set(), canvasVersion: 0, contextVersion: 0,
         harness: createPerceptionHarnessScheduler({
           store: events, sourceGeneration: grant.sourceGeneration, subscriptionId: subscription,
+          contextMaxTokens: grant.budget.maxNewTokensPerDecision,
+          injectContext: this.options.contextInjection !== false,
+          clock: this.now,
           initialCursor, usageRecorder: this.tracing?.recorder(scope) ?? this.options.trace?.(scope),
           onEvent: this.options.onEvent ? event => this.options.onEvent!(scope, event) : undefined,
         }),
@@ -653,7 +699,7 @@ export class PerceptionRuntime {
       };
       entry.watchDeadline = timer(due - this.now(), timeout);
     }
-    if (entry.sampling || entry.failure || (lease.mode === "watch" && entry.watch?.sample.terminal)) return;
+    if (entry.pinnedDecision || entry.sampling || entry.failure || (lease.mode === "watch" && entry.watch?.sample.terminal)) return;
     const { intervalMs } = this.scheduler.plan(lease, { stableFrames: entry.stable, changed: !entry.stable,
       anomaly: entry.anomaly && !entry.execution.running });
     if (intervalMs === null) return;
@@ -662,6 +708,8 @@ export class PerceptionRuntime {
       const previous = entry.controller;
       void this.observe(entry, {}, true).catch(error => {
         if (previous.signal.aborted || !this.entries.has(entry.id)) return;
+        entry.backgroundSnapshot = undefined;
+        entry.correction = undefined;
         this.sampleWatch(entry, { observationAvailable: false });
         if (error instanceof FactoryError && error.code === "PERCEPTION_BUDGET") {
           entry.manager.pause(entry.id);
@@ -735,6 +783,7 @@ export class PerceptionRuntime {
     const fresh = () => !entry.needsFresh && entry.correction === shown && entry.frame === frame &&
       entry.structure === structureRevision && shown.decisionRevision === execution.decisionRevision;
     requireValue(fresh(), stale);
+    this.unpin(entry);
     entry.correcting = true;
     try {
       return await this.scheduler.run({
@@ -760,6 +809,8 @@ export class PerceptionRuntime {
           execution.invalidate();
           revision = execution.decisionRevision;
           entry.correction = undefined;
+          entry.backgroundSnapshot = undefined;
+          entry.contextVersion++;
           entry.needsFresh = true;
           entry.images.clear();
           const result = await session.correct!({ frame, structureRevision, change }, control);
@@ -864,11 +915,14 @@ export class PerceptionRuntime {
       requireValue(manager.charge(entry.id, { gpuMemoryBytes: grant.gpuBytes, retainedEvidenceBytes: grant.memoryBytes }), "PERCEPTION_BUDGET");
       const experts = this.scheduler.claimExperts(entry.id, entry.frame ?? 0, plan.experts);
       let commit: ((refs?: readonly string[]) => void) | undefined;
+      let confirmCorrection: ((refs: readonly string[]) => void) | undefined;
       const control = {
         ...this.control(entry, cancel, active), experts, focus: plan.focus, global: plan.global,
         background, forceCapture: entry.needsFresh, previousFrame: entry.delivered, previousRevision: entry.deliveredRevision,
         previousCaptureSequence: entry.deliveredCaptureSequence,
         includePage: args.includePage === true,
+        includeChanges: background && this.options.contextInjection !== false,
+        deferCorrection: (issue: (refs: readonly string[]) => void) => { confirmCorrection = issue; },
         deferIssuance: (issue: (refs?: readonly string[]) => void) => { commit = issue; },
         shareable: background && ["continuous", "watch"].includes(lease.mode) && grant.sharingPolicy === "capture",
         watch: entry.watch?.request,
@@ -878,6 +932,9 @@ export class PerceptionRuntime {
       if (!entry.session.metered) {
         requireValue(control.charge!("capture") && (!plan.inference || control.charge!("inference")), "PERCEPTION_BUDGET");
       }
+      // Any new foreground capture can invalidate the native pixel handle,
+      // even if the requested expansion or budget check later fails.
+      if (!background) entry.backgroundSnapshot = undefined;
       const read = entry.session.observe({ ...request, timeoutMs: Math.ceil(remaining()) }, control);
       entry.observing = read.then(() => {}, () => {});
       const result = await read;
@@ -886,6 +943,7 @@ export class PerceptionRuntime {
       if (result.status === "busy") return { status: "busy" };
       const snapshot = result.snapshot;
       if (result.status !== "ok" || !snapshot) {
+        entry.backgroundSnapshot = undefined;
         entry.correction = undefined;
         this.sampleWatch(entry, { observationAvailable: false });
         if (result.status === "revoked" || result.status === "source_changed") this.dispose(entry);
@@ -903,7 +961,7 @@ export class PerceptionRuntime {
         basis.eventCursor === control.eventCursor && owner.leaseId === entry.id && owner.surfaceId === lease.surfaceId &&
         owner.agentId === lease.agentId && owner.taskId === lease.taskId && id(owner.scopeId), "PERCEPTION_SOURCE_CHANGED");
       const frame = (page as Args).frame;
-      requireValue(count(frame) && count(snapshot.observationSeq) && count(snapshot.captureSequence), "PERCEPTION_INVALID_SNAPSHOT");
+      requireValue(count(frame) && count(structureRevision) && count(snapshot.observationSeq) && count(snapshot.captureSequence), "PERCEPTION_INVALID_SNAPSHOT");
       if (entry.correction && (entry.correction.frame !== frame || entry.correction.revision !== structureRevision ||
         snapshot.pendingChanges || snapshot.continuityGap || value.continuityGap)) entry.correction = undefined;
       entry.stable = entry.structure === structureRevision ? entry.stable + 1 : 0;
@@ -916,7 +974,47 @@ export class PerceptionRuntime {
           acknowledged === entry.harness.cursor);
         requireValue(await active(), "PERCEPTION_REVOKED");
       }
-      if (background) return { status: result.status };
+      if (background) {
+        // Retain a bounded, immutable projection only. This cannot publish a
+        // decision, issue references, or advance the foreground delta baseline.
+        entry.backgroundSnapshot = undefined;
+        if (this.options.contextInjection !== false && entry.execution.decisionRevision === revision &&
+            canvasVersion === entry.canvasVersion && !entry.failure && !entry.blockingWrites) {
+          const ageMs = Number((freshness as Args).structureAgeMs ?? 0);
+          requireValue(Number.isFinite(ageMs) && ageMs >= 0, "PERCEPTION_INVALID_SNAPSHOT");
+          const summaryInput = {
+            frame, previous: entry.delivered, structure: page, changes: value.changes,
+            revision: structureRevision, previousRevision: entry.deliveredRevision,
+            revisionChanged: value.revisionChanged, baseline: value.baseline,
+            continuityGap: reset || snapshot.continuityGap || value.continuityGap,
+            unchangedObjects: value.unchangedObjects, ageMs, includeObservation: true,
+            maxTokens: lease.budget.maxNewTokensPerDecision,
+          };
+          // Keep just the most recent sample. Projection and media setup are
+          // lazy so discarded samples never pay prompt serialization costs.
+          let summary: PerceptionSummary | undefined;
+          let rows: ReturnType<typeof perceptionRows>;
+          let imageHost: PerceptionImageHost<unknown> | undefined;
+          const media = !reset && !snapshot.pendingChanges && !snapshot.continuityGap && !value.continuityGap
+            ? () => this.backgroundImageHost(entry, snapshot) : undefined;
+          const visible = (page as Args).active;
+          entry.backgroundSnapshot = {
+            get summary() { return summary ??= buildPerceptionContext(summaryInput); },
+            get rows() {
+              return rows ??= perceptionRows(page, frame, structureRevision,
+                Math.min(16_384, Math.floor(lease.budget.maxNewTokensPerDecision * 0.55)));
+            },
+            get imageHost() { return imageHost ??= media?.(); },
+            confirmCorrection, prior: new Set(Array.isArray(visible) ? visible.filter(n => entry.written.has(n)) : []),
+            frame, structureRevision, captureSequence: snapshot.captureSequence,
+            observationSeq: snapshot.observationSeq, receivedAt: this.now(), ageMs, signal,
+            canvasVersion, decisionRevision: revision, previous: entry.delivered,
+            previousRevision: entry.deliveredRevision, previousCaptureSequence: entry.deliveredCaptureSequence,
+            pendingChanges: snapshot.pendingChanges === true,
+          };
+        }
+        return { status: result.status };
+      }
       const events = await this.options.events!.read(entry.subscription, entry.harness.cursor, 32);
       requireValue(await active(), "PERCEPTION_REVOKED");
       const context = {
@@ -1039,6 +1137,7 @@ export class PerceptionRuntime {
         entry.delivered = frame;
         entry.deliveredRevision = structureRevision;
         entry.deliveredCaptureSequence = snapshot.captureSequence;
+        entry.backgroundSnapshot = undefined;
         this.scheduler.mark(entry.id, "delivery");
       });
       return response;
@@ -1053,9 +1152,366 @@ export class PerceptionRuntime {
       const batch = await entry.harness.beforeTurn();
       await this.finishWake(entry);
       requireValue(await this.live(entry, true), "PERCEPTION_REVOKED");
-      batches.push(entry.failure ? { ...batch, inputBlocked: true, nextTurnWake: true } : batch);
+      const body: Args = batch.contextTail ? JSON.parse(batch.contextTail) : {};
+      const background = this.backgroundContext(entry);
+      if (background?.tail) body.observation = JSON.parse(background.tail);
+      const contextTail = Object.keys(body).length ? JSON.stringify({
+        leaseId: entry.id, surfaceId: entry.scope.surfaceId, kind: entry.scope.kind, ...body,
+      }) : undefined;
+      batches.push({ ...batch, leaseId: entry.id, eventCursor: entry.cursor, contextVersion: entry.contextVersion, contextTail,
+        ...(background?.overBudget && { contextOverBudget: true }),
+        ...(entry.failure && { inputBlocked: true, nextTurnWake: true }),
+      });
     }
     return batches;
+  }
+
+  private backgroundContext(entry: Binding): Pick<PerceptionSummary, "tail" | "overBudget"> | undefined {
+    const cached = entry.backgroundSnapshot;
+    const lease = entry.manager.status(entry.id);
+    if (this.options.contextInjection === false || entry.sampling || !cached || !lease || lease.status !== "active" ||
+        !["continuous", "watch", "interactive"].includes(lease.mode) || cached.signal.aborted ||
+        cached.signal !== entry.controller.signal || cached.canvasVersion !== entry.canvasVersion ||
+        cached.decisionRevision !== entry.execution.decisionRevision || entry.execution.running || entry.correcting ||
+        entry.failure || entry.blockingWrites || entry.needsFresh || cached.previous !== entry.delivered ||
+        cached.previousRevision !== entry.deliveredRevision || cached.previousCaptureSequence !== entry.deliveredCaptureSequence) return;
+    if (cached.summary.overBudget || !cached.summary.tail) return { tail: "", overBudget: true };
+    return { overBudget: false, tail: JSON.stringify({
+      ...JSON.parse(cached.summary.tail), ...cached.rows, ageMs: Math.ceil(cached.ageMs + Math.max(0, this.now() - cached.receivedAt)),
+      structureRevision: cached.structureRevision, captureSequence: cached.captureSequence,
+      observationSeq: cached.observationSeq, sourceGeneration: entry.grant.sourceGeneration,
+      readOnly: true, ...(cached.pendingChanges && { pendingChanges: true }),
+      ...(cached.imageHost && { pairedImageRead: {
+        tool: "mcu.observe", frameSource: "continuous",
+        arguments: { frameSource: "continuous", image: { relevant: true, level: 2 } },
+      } }),
+      ...(cached.summary.omitted && { omitted: cached.summary.omitted }),
+    }) };
+  }
+
+  private confirmPair(entry: Binding, cached: NonNullable<Binding["backgroundSnapshot"]>, observation: Args) {
+    if (!entry.grant.permissions.annotate || !entry.session.correct || entry.scope.kind !== "desktop" ||
+        cached.pendingChanges || entry.needsFresh || entry.failure || entry.blockingWrites) return;
+    const refs = deliveredPerceptionRefs({ ...cached.summary, tail: JSON.stringify(observation) });
+    cached.confirmCorrection?.(refs);
+    entry.correction = { frame: cached.frame, revision: cached.structureRevision,
+      decisionRevision: cached.decisionRevision, refs: new Set(refs), prior: new Set(cached.prior) };
+  }
+
+  private observeBackground(entry: Binding, args: Args, decisionId: string,
+    deferDelivery: (publish: () => void) => void): Args {
+    const cached = entry.backgroundSnapshot;
+    const lease = entry.manager.status(entry.id);
+    requireValue(args.includePage !== true, "PERCEPTION_BACKGROUND_PAGE_UNAVAILABLE");
+    requireValue(this.options.contextInjection !== false && entry.pinnedDecision === decisionId && cached && lease && lease.status === "active" &&
+      ["continuous", "watch", "interactive"].includes(lease.mode) && !cached.signal.aborted &&
+      cached.signal === entry.controller.signal && cached.canvasVersion === entry.canvasVersion &&
+      cached.decisionRevision === entry.execution.decisionRevision && !entry.execution.running && !entry.correcting &&
+      !entry.failure && !entry.blockingWrites && !entry.needsFresh &&
+      cached.previous === entry.delivered && cached.previousRevision === entry.deliveredRevision &&
+      cached.previousCaptureSequence === entry.deliveredCaptureSequence && entry.decisionId === decisionId,
+    "PERCEPTION_BACKGROUND_UNAVAILABLE");
+    const ageMs = Math.ceil(cached.ageMs + Math.max(0, this.now() - cached.receivedAt));
+    const observation = {
+      ...JSON.parse(cached.summary.tail), ...cached.rows, ageMs,
+      structureRevision: cached.structureRevision, captureSequence: cached.captureSequence,
+      observationSeq: cached.observationSeq, sourceGeneration: entry.grant.sourceGeneration,
+      readOnly: true, ...(cached.pendingChanges && { pendingChanges: true }),
+      ...(cached.summary.omitted && { omitted: cached.summary.omitted }),
+    };
+    const response: Args = {
+      leaseId: entry.id, status: "ok", frame: cached.frame, observation,
+      captureSequence: cached.captureSequence, observationSeq: cached.observationSeq,
+      structureRevision: cached.structureRevision, sourceGeneration: entry.grant.sourceGeneration,
+      freshness: { structureAgeMs: ageMs }, blocked: false,
+    };
+    const image = args.image as PerceptionImageRequest | undefined;
+    if (image?.relevant && image.level) {
+      const source = cached.imageHost;
+      requireValue(source && entry.grant.permissions.pixels && this.options.images, "PERCEPTION_PIXELS_DENIED");
+      const manager = entry.manager;
+      manager.assert(entry.id, entry.leaseScope, "pixels");
+      const group = this.budgets.get(budgetKey(entry.scope));
+      const charge = (usage: { visualTokens: number; images: number }) => {
+        const budgetUsage = { visualTokens: usage.visualTokens, images: usage.images };
+        if (this.entries.get(entry.id) !== entry || entry.backgroundSnapshot !== cached ||
+            entry.decisionId !== decisionId || group?.decisionId !== decisionId || group.ledger !== entry.budget ||
+            entry.manager.status(entry.id)?.status !== "active" || !entry.budget.canCharge(budgetUsage, decisionId) ||
+            !manager.canCharge(entry.id, budgetUsage, decisionId) || !source.charge(budgetUsage)) return false;
+        return entry.budget.charge(budgetUsage, decisionId) && manager.charge(entry.id, budgetUsage, decisionId);
+      };
+      const capture = entry.images.capturePng({
+        ...source,
+        authorized: (box, ref) => {
+          if (this.entries.get(entry.id) !== entry || entry.backgroundSnapshot !== cached ||
+              entry.decisionId !== decisionId || entry.manager.status(entry.id)?.status !== "active") return false;
+          try { manager.assert(entry.id, entry.leaseScope, "pixels"); } catch { return false; }
+          return source.authorized(box, ref);
+        },
+        charge,
+      }, image);
+      requireValue(capture && capture.metadata.leaseId === entry.id &&
+        capture.metadata.sourceGeneration === entry.grant.sourceGeneration &&
+        capture.metadata.frame === cached.frame && capture.metadata.structureVersion === cached.structureRevision,
+      "PERCEPTION_PIXELS_DENIED");
+      response.image = {
+        metadata: { ...capture.metadata, captureSequence: cached.captureSequence,
+          structureRevision: cached.structureRevision },
+        attachment: Buffer.from(capture.png).toString("base64"), usage: capture.usage,
+      };
+      deferDelivery(() => {
+        requireValue(this.entries.get(entry.id) === entry && entry.pinnedDecision === decisionId &&
+          entry.backgroundSnapshot === cached && !cached.signal.aborted && entry.decisionId === decisionId &&
+          entry.manager.status(entry.id)?.status === "active", "PERCEPTION_BACKGROUND_UNAVAILABLE");
+        this.confirmPair(entry, cached, observation);
+        this.unpin(entry);
+      });
+    }
+    // Inline image bytes already debit the visual budget. Charge only the
+    // metadata and structural evidence as text, never a base64 copy.
+    const usage = { newTokens: estimatePerceptionTokens({ ...response,
+      image: response.image && { ...(response.image as Args), attachment: undefined } }) };
+    requireValue(entry.budget.canCharge(usage, decisionId) && entry.manager.canCharge(entry.id, usage, decisionId) &&
+      entry.budget.charge(usage, decisionId) && entry.manager.charge(entry.id, usage, decisionId), "PERCEPTION_BUDGET");
+    return response;
+  }
+
+  private backgroundImageHost(entry: Binding, snapshot: PerceptionRuntimeSnapshot): PerceptionImageHost<unknown> | undefined {
+    if (!entry.grant.permissions.pixels || !this.options.images) return;
+    let host;
+    try { host = this.options.images(entry.scope, snapshot); }
+    catch { return; }
+    const { page, scope } = snapshot.value;
+    const frame = (page as Args).frame;
+    const owner = scope as Args;
+    if (!host || host.leaseId !== entry.id || host.scopeId !== owner.scopeId ||
+        host.sourceGeneration !== entry.grant.sourceGeneration || snapshot.sourceGeneration !== entry.grant.sourceGeneration ||
+        host.frame !== frame || host.structureVersion !== snapshot.structureRevision ||
+        entry.canvas?.width !== undefined && host.width !== entry.canvas.width ||
+        entry.canvas?.height !== undefined && host.height !== entry.canvas.height) return;
+    return host;
+  }
+
+  private contextImages(sources: readonly { entry: Binding; cached: NonNullable<Binding["backgroundSnapshot"]> }[],
+    decisionId: string | undefined, attached: Set<Binding>): Promise<readonly HarnessContextImage[] | undefined> {
+    return Promise.resolve().then(async () => {
+      const images: HarnessContextImage[] = [];
+      for (const { entry, cached } of sources.slice(0, 4)) {
+        if (!await this.live(entry) || entry.pinnedDecision !== decisionId ||
+            this.entries.get(entry.id) !== entry || entry.backgroundSnapshot !== cached || !cached.imageHost ||
+            !entry.grant.permissions.pixels || cached.pendingChanges || cached.signal.aborted ||
+            cached.signal !== entry.controller.signal || cached.canvasVersion !== entry.canvasVersion ||
+            cached.decisionRevision !== entry.execution.decisionRevision || entry.execution.running || entry.correcting ||
+            entry.failure || entry.blockingWrites || entry.needsFresh || entry.manager.status(entry.id)?.status !== "active") continue;
+        const group = this.budgets.get(budgetKey(entry.scope));
+        if (!decisionId || entry.decisionId !== decisionId || group?.decisionId !== decisionId) continue;
+        const snapshot = cached;
+        const source = cached.imageHost;
+        const manager = entry.manager;
+        const leaseScope = entry.leaseScope;
+        const charge = (usage: { visualTokens: number; images: number }) => {
+          if (this.entries.get(entry.id) !== entry || entry.backgroundSnapshot !== snapshot ||
+              entry.decisionId !== decisionId || group.decisionId !== decisionId ||
+              entry.manager.status(entry.id)?.status !== "active") return false;
+          const budgetUsage = { visualTokens: usage.visualTokens, images: usage.images };
+          // entry.budget is the attempt ledger also stored as group.ledger.
+          // Charge it once, then debit the lease-specific manager ledger.
+          if (!entry.budget.canCharge(budgetUsage, decisionId) || !manager.canCharge(entry.id, budgetUsage, decisionId) ||
+              group.ledger !== entry.budget || !source.charge(budgetUsage)) return false;
+          return entry.budget.charge(budgetUsage, decisionId) && manager.charge(entry.id, budgetUsage, decisionId);
+        };
+        let capture;
+        try {
+          manager.assert(entry.id, leaseScope, "pixels");
+          capture = entry.images.capturePng({
+            ...source,
+            authorized: (box, ref) => {
+              if (this.entries.get(entry.id) !== entry || entry.backgroundSnapshot !== snapshot ||
+                  entry.decisionId !== decisionId || entry.manager.status(entry.id)?.status !== "active") return false;
+              try { manager.assert(entry.id, leaseScope, "pixels"); } catch { return false; }
+              return source.authorized(box, ref);
+            },
+            charge,
+          }, { relevant: true, level: 2 });
+        } catch {
+          continue;
+        }
+        if (!capture || capture.metadata.leaseId !== entry.id || capture.metadata.sourceGeneration !== entry.grant.sourceGeneration ||
+            capture.metadata.frame !== cached.frame || capture.metadata.structureVersion !== cached.structureRevision) continue;
+        attached.add(entry);
+        images.push({ leaseId: entry.id, mimeType: "image/png", data: Buffer.from(capture.png).toString("base64"),
+          frame: cached.frame, captureSequence: cached.captureSequence, structureRevision: cached.structureRevision });
+      }
+      return images.length ? images : undefined;
+    });
+  }
+
+  /** Select and charge the final serialized tail once, after beginTurn has
+   * established the decision window shared with every subsequent tool read. */
+  async contextTail(scope: PerceptionRuntimeScope, batches: readonly PerceptionWakeBoundary[], wake?: PerceptionRuntimeWake) {
+    const budget = this.budgets.get(budgetKey(scope));
+    const decisionId = budget?.decisionId;
+    const delivery = {
+      pending: batches.some(page => page.nextTurnWake) || !!wake,
+      blocked: batches.some(page => page.inputBlocked),
+      gap: batches.some(page => page.eventGap),
+      contextOverBudget: batches.some(page => page.contextOverBudget),
+    };
+    const sourceEntries = new Map<string, Binding>();
+    for (const page of batches) {
+      const entry = page.leaseId && this.entries.get(page.leaseId);
+      if (entry && matches(entry.scope, scope)) sourceEntries.set(entry.id, entry);
+    }
+    const wakeEntry = wake && this.entries.get(wake.leaseId);
+    if (wakeEntry && matches(wakeEntry.scope, scope)) sourceEntries.set(wakeEntry.id, wakeEntry);
+    const authorized = new Map(await Promise.all([...sourceEntries.values()].map(async entry =>
+      [entry.id, await this.live(entry, true)] as const)));
+    const sources: { entry: Binding; body: Args; observation?: unknown; cached?: Binding["backgroundSnapshot"] }[] = [];
+    const eligible = (entry: Binding) => authorized.get(entry.id) && this.entries.get(entry.id) === entry &&
+      ["active", "paused"].includes(entry.manager.status(entry.id)?.status ?? "");
+    for (const page of batches) {
+      if (!page.leaseId) continue;
+      const entry = this.entries.get(page.leaseId);
+      if (!entry || !matches(entry.scope, scope) || !eligible(entry)) {
+        delivery.blocked = true;
+        continue;
+      }
+      if (entry.failure || entry.blockingWrites || entry.needsFresh) delivery.blocked = true;
+      if (entry.cursor !== page.eventCursor || entry.blockingWrites) {
+        delivery.pending = true;
+        delivery.blocked = true;
+      }
+      if (entry.contextVersion !== page.contextVersion) continue;
+      if (this.options.contextInjection === false || entry.manager.status(entry.id)?.status !== "active") continue;
+      const body: Args = page.contextTail ? JSON.parse(page.contextTail) : {};
+      delete body.observation;
+      const observation = this.backgroundContext(entry);
+      if (observation?.overBudget) delivery.contextOverBudget = true;
+      const cached = observation?.tail ? entry.backgroundSnapshot : undefined;
+      sources.push({ entry, body: { ...body, leaseId: entry.id, surfaceId: entry.scope.surfaceId, kind: entry.scope.kind },
+        ...(observation?.tail && { observation: JSON.parse(observation.tail), cached }),
+      });
+    }
+    const remaining = budget?.ledger ? Math.max(0, budget.ledger.budget.maxNewTokensPerDecision - budget.ledger.snapshot().decisionTokens) : 0;
+    const selected = new Map<string, { entry: Binding; body: Args }>();
+    let selectedWake: PerceptionRuntimeWake | undefined;
+    const serialize = (probe = false) => {
+      const bodies = [...selected.values()].map(source => source.body);
+      return JSON.stringify({
+        ...(bodies.length === 1 ? bodies[0] : bodies.length ? { batches: bodies } : {}),
+        delivery: { ...delivery, ...(probe && { contextOverBudget: false }) },
+        ...(selectedWake && { wake: selectedWake }),
+      });
+    };
+    const cost = (tail: string) => estimatePerceptionTokens(harnessContextTail(tail));
+    const fits = () => cost(serialize(true)) <= remaining;
+    if (wake) {
+      // Wake metadata only identifies the source to re-read. It grants no
+      // acknowledgement or input rights, even when optional details are off.
+      const target = this.entries.get(wake.leaseId);
+      if (target && matches(target.scope, scope) && eligible(target)) {
+        selectedWake = wake;
+        if (!fits()) { selectedWake = undefined; delivery.contextOverBudget = true; }
+      } else delivery.blocked = true;
+    }
+    // Retain events before optional observations. Whole events are omitted
+    // from the end of the ordered preview and remain in the authoritative queue.
+    for (const source of sources) {
+      const { entry } = source;
+      if (!Object.keys(source.body).some(key => !["leaseId", "surfaceId", "kind"].includes(key))) continue;
+      let body = { ...source.body };
+      selected.set(entry.id, { entry, body });
+      while (!fits() && Array.isArray(body.events) && body.events.length) {
+        body = { ...body, events: body.events.slice(0, -1), eventsOmitted: Number(body.eventsOmitted ?? 0) + 1 };
+        selected.set(entry.id, { entry, body });
+        delivery.contextOverBudget = true;
+      }
+      if (!fits()) { selected.delete(entry.id); delivery.contextOverBudget = true; }
+    }
+    for (const source of sources) {
+      if (!source.observation) continue;
+      const previous = selected.get(source.entry.id);
+      const body = { ...(previous?.body ?? { leaseId: source.entry.id, surfaceId: source.entry.scope.surfaceId,
+        kind: source.entry.scope.kind }), observation: source.observation };
+      selected.set(source.entry.id, { entry: source.entry, body });
+      if (!fits()) {
+        if (previous) selected.set(source.entry.id, previous);
+        else selected.delete(source.entry.id);
+        delivery.contextOverBudget = true;
+      }
+    }
+    let tail = serialize();
+    const present = !!(selected.size || selectedWake || delivery.pending || delivery.blocked || delivery.gap || delivery.contextOverBudget);
+    if (present) {
+      const tokens = cost(tail);
+      const charges = [...selected.values()].map(source => ({ entry: source.entry, tokens: estimatePerceptionTokens(JSON.stringify(source.body)) }));
+      const overhead = tokens - charges.reduce((total, charge) => total + charge.tokens, 0);
+      const target = selectedWake && this.entries.get(selectedWake.leaseId) || charges[0]?.entry ||
+        [...sourceEntries.values()].find(entry => eligible(entry) && entry.manager.status(entry.id)?.status === "active");
+      const targetCharge = charges.find(charge => charge.entry === target);
+      if (targetCharge) targetCharge.tokens += overhead;
+      else if (target) charges.push({ entry: target, tokens: overhead });
+      const current = this.budgets.get(budgetKey(scope));
+      const ready = current === budget && current?.decisionId === decisionId && target && charges.every(({entry, tokens}) =>
+        this.entries.get(entry.id) === entry && entry.decisionId === decisionId &&
+        entry.manager.canCharge(entry.id, { newTokens: tokens }, decisionId));
+      if ((selected.size || selectedWake || target) && (!ready || !budget?.ledger?.charge({ newTokens: tokens }, decisionId) ||
+          !charges.every(({entry, tokens}) => entry.manager.charge(entry.id, { newTokens: tokens }, decisionId)))) {
+        selected.clear();
+        selectedWake = undefined;
+        delivery.contextOverBudget = true;
+        tail = serialize();
+      }
+    }
+    const imageSources = [...selected.values()].flatMap(({ entry, body }) => {
+      const source = sources.find(item => item.entry === entry);
+      if (!body.observation || !source?.cached?.imageHost || !decisionId) return [];
+      entry.pinnedDecision = decisionId;
+      clearTimeout(entry.timer);
+      return [{ entry, cached: source.cached }];
+    });
+    const attached = new Set<Binding>();
+    let rendered = false;
+    const contextImages = imageSources.length ? async () => {
+      if (rendered) return;
+      rendered = true;
+      const images = await this.contextImages(imageSources, decisionId, attached);
+      for (const { entry } of imageSources) if (!attached.has(entry) && entry.pinnedDecision === decisionId) this.unpin(entry);
+      return images;
+    } : undefined;
+    let confirmed = false;
+    const confirmDelivery = () => {
+      if (confirmed) return;
+      confirmed = true;
+      for (const { entry, cached } of imageSources) {
+        if (!attached.has(entry) || entry.pinnedDecision !== decisionId || this.entries.get(entry.id) !== entry ||
+            entry.decisionId !== decisionId || entry.backgroundSnapshot !== cached || cached.signal.aborted ||
+            cached.signal !== entry.controller.signal || cached.canvasVersion !== entry.canvasVersion ||
+            cached.decisionRevision !== entry.execution.decisionRevision || entry.execution.running ||
+            entry.correcting || entry.manager.status(entry.id)?.status !== "active") continue;
+        this.confirmPair(entry, cached, selected.get(entry.id)!.body.observation as Args);
+        this.unpin(entry);
+      }
+    };
+    // ACP negotiation can take longer than a lease. Revalidate the entire
+    // selection at the transport boundary, including text-only sources.
+    const contextCurrent = async () => {
+      const entries = new Set([...selected.values()].map(item => item.entry));
+      if (selectedWake && wakeEntry) entries.add(wakeEntry);
+      if (!(await Promise.all([...entries].map(entry => this.live(entry)))).every(Boolean)) return false;
+      return [...entries].every(entry => {
+        const page = batches.find(page => page.leaseId === entry.id);
+        const source = sources.find(item => item.entry === entry);
+        return this.entries.get(entry.id) === entry && entry.decisionId === decisionId &&
+          entry.manager.status(entry.id)?.status === "active" &&
+          (!page || page.contextVersion === entry.contextVersion && page.eventCursor === entry.cursor) &&
+          (!selected.get(entry.id)?.body.observation || !!source?.cached &&
+            source.cached === entry.backgroundSnapshot && !entry.failure && !entry.blockingWrites &&
+            !entry.needsFresh && source.cached.decisionRevision === entry.execution.decisionRevision);
+      });
+    };
+    return { ...delivery, ...(present && { contextTail: tail, contextCurrent }),
+      ...(contextImages && { contextImages }), ...(selected.size && { confirmDelivery }) };
   }
 
   private async finishWake(entry: Binding) {
@@ -1193,18 +1649,50 @@ export class PerceptionRuntime {
     }
   }
 
+  private unpin(entry: Binding) {
+    if (!entry.pinnedDecision) return;
+    entry.pinnedDecision = undefined;
+    this.schedule(entry);
+  }
+
+  /** Called only by an existing, admitted Harness step. No event draining,
+   * capture request, prompt submission or model polling happens here. */
+  async stepContext(scope: PerceptionRuntimeScope) {
+    if (!this.injectsSteps || this.closed) return;
+    const pages: PerceptionWakeBoundary[] = [];
+    let active = false;
+    for (const entry of this.entries.values()) {
+      if (!matches(entry.scope, scope)) continue;
+      active = true;
+      this.unpin(entry);
+      if (!entry.backgroundSnapshot || entry.sampling) continue;
+      pages.push({ leaseId: entry.id, contextVersion: entry.contextVersion, eventCursor: entry.cursor,
+        events: [], nextTurnWake: false, inputBlocked: entry.failure || !!entry.blockingWrites || entry.needsFresh });
+    }
+    if (active) this.beginDecision(scope, `step:${++this.turnSequence}`);
+    if (pages.length) return this.contextTail(scope, pages);
+  }
+
+  get injectsSteps() { return this.options.contextInjection !== false; }
+
   beginTurn(scope: PerceptionRuntimeScope) {
     const ends: (() => void)[] = [];
     const end = () => { for (const finish of ends.splice(0)) finish(); };
     try {
       if (this.options.wake) ends.push(this.options.wake.beginTurn(scope));
+      ends.push(() => {
+        for (const entry of this.entries.values()) if (matches(entry.scope, scope)) this.unpin(entry);
+      });
       for (const entry of this.entries.values()) {
-        if (matches(entry.scope, scope)) ends.push(entry.harness.beginTurn());
+        if (matches(entry.scope, scope)) {
+          ends.push(entry.harness.beginTurn());
+        }
       }
       this.beginDecision(scope, `turn:${++this.turnSequence}`);
       return end;
     } catch (error) { end(); throw error; }
   }
+
 
   private status(entry: Binding, decisionId: string) {
     const lease = entry.manager.status(entry.id)!;
@@ -1370,6 +1858,7 @@ export class PerceptionRuntime {
     }
     requireValue(manager.status(leaseId)?.mode !== "off", "PERCEPTION_DISABLED");
     if (op === "observe" || op === "experience" || op === "correct") requireValue(entry.decisionId === decisionId, "PERCEPTION_BUDGET");
+    if (op === "observe" && !args.frameSource) this.unpin(entry);
     if (op === "correct") return this.correct(entry, args, decisionId);
     if (op === "watch") {
       manager.assert(leaseId, entry.leaseScope, "continuous");
@@ -1417,7 +1906,9 @@ export class PerceptionRuntime {
         manager.charge(leaseId, { newTokens: estimatePerceptionTokens(output) }, decisionId), "PERCEPTION_BUDGET");
       return output;
     }
-    if (op === "observe") return { leaseId, ...await this.observe(entry, args, false, deferDelivery) };
+    if (op === "observe") return args.frameSource === "continuous"
+      ? this.observeBackground(entry, args, decisionId, deferDelivery!)
+      : { leaseId, ...await this.observe(entry, args, false, deferDelivery) };
     requireValue(op === "execute" || op === "executeAsync" || op === "recover");
     requireValue(!entry.failure, "PERCEPTION_EVENT_PERSISTENCE_FAILED");
     requireValue(await this.canAct(entry), "PERCEPTION_INPUT_DENIED");

@@ -118,6 +118,15 @@ export class PerceptionBudgetLedger {
 
   /** Check and apply a complete usage delta atomically. Returns false unchanged on rejection. */
   charge(usage: PerceptionBudgetUsage, decisionId?: string): boolean {
+    return this.applyUsage(usage, decisionId, true);
+  }
+
+  /** Validate a shared delivery before charging its component lease ledgers. */
+  canCharge(usage: PerceptionBudgetUsage, decisionId?: string): boolean {
+    return this.applyUsage(usage, decisionId, false);
+  }
+
+  private applyUsage(usage: PerceptionBudgetUsage, decisionId: string | undefined, commit: boolean): boolean {
     if (decisionId !== undefined && decisionId !== this.decisionId) return false;
     const at = this.now();
     if (!Number.isFinite(at)) return false;
@@ -150,6 +159,7 @@ export class PerceptionBudgetLedger {
       this.leaseSeconds + delta.leaseSeconds <= this.currentBudget.maxLeaseDurationMs / 1000 &&
       this.taskCost + delta.taskCost <= this.currentBudget.maxTaskCost;
     if (!within) return false;
+    if (!commit) return true;
 
     this.visualTokens = visualTokens;
     this.images = images;

@@ -153,7 +153,7 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on SQLite`
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on async SQLite`
-- 验收：`backend/tests/operator-perception.test.ts#Operator MCU turn boundaries disclose only flags and unwind on failure`
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU turn boundaries deliver an explicit wake boundary and unwind on failure`
 - 验收：`backend/tests/operator-perception.test.ts#Operator coordinators advertise MCU only on the local Harness and release the session after dispatch`
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU corrections require desktop annotation rights and a current observation in the same mailbox`
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU tool arguments and result deltas stay out of public logs`

@@ -1,9 +1,9 @@
 import type { AttemptBrowserVision } from "./browser-vision";
-import type { HarnessCostReceipt, HarnessEvent } from "./harness";
+import type { HarnessCostReceipt, HarnessEvent, HarnessContextImage, HarnessPerceptionStep } from "./harness";
 import { FactoryError } from "./legacy/errors";
 import type { BusinessUnit, UnitRun } from "./models";
 import type { PerceptionHarnessCapabilities } from "./perception-harness";
-import type { PerceptionRuntime, PerceptionRuntimeScope } from "./perception-runtime";
+import type { PerceptionRuntime, PerceptionRuntimeScope, PerceptionRuntimeWake } from "./perception-runtime";
 import { trackUnitCall } from "./unit-recovery";
 
 const intent = ["mode", "purpose", "focus", "durationMs"];
@@ -15,7 +15,7 @@ const operations = {
   "mcu.perception.stop": ["stop"],
   "mcu.perception.pause": ["pause"],
   "mcu.perception.resume": ["resume"],
-  "mcu.observe": ["observe", "perception", "consistency", "freshness", "timeoutMs", "actionId", "require", "image", "targetId", "includePage"],
+  "mcu.observe": ["observe", "perception", "consistency", "freshness", "timeoutMs", "actionId", "require", "image", "targetId", "includePage", "frameSource"],
   "mcu.correct": ["correct", "frame", "structureRevision", "change"],
   "mcu.watch": ["watch", "watch", "waitForWake"],
   "mcu.events.read": ["events", "after"],
@@ -32,9 +32,18 @@ export function perceptionTools(harness?: PerceptionHarnessCapabilities, support
   return { operations: Object.keys(operations), waitForWake: supportsWake && harness?.resume === true, ...(harness && { harness }) };
 }
 
-export type OperatorWake = {
-  leaseId: string; surfaceId: string; kind: "desktop" | "browser"; eventTypes: readonly string[]; through: number;
-};
+export type OperatorWake = PerceptionRuntimeWake;
+export type PerceptionTurnWake = Readonly<{
+  pending: boolean;
+  blocked: boolean;
+  gap: boolean;
+  contextTail?: string;
+  contextCurrent?: () => Promise<boolean>;
+  contextImages?: () => Promise<readonly HarnessContextImage[] | undefined>;
+  confirmDelivery?: () => void;
+  perceptionStep?: HarnessPerceptionStep;
+}>;
+
 type Resume = { sessionId: string; wake: OperatorWake };
 type WaitingTask = { waiting?: boolean; perceptionWake?: OperatorWake | { pending: boolean; blocked: boolean; gap: boolean } };
 
@@ -203,8 +212,9 @@ export async function invokePerception(
 /** Only an actual local Harness dispatch can consume a wake boundary. */
 export async function withPerceptionTurn<T>(
   runtime: PerceptionRuntime | undefined, unit: BusinessUnit, attempt: UnitRun,
-  drive: (wake?: { pending: boolean; blocked: boolean; gap: boolean }, traceEvent?: (event: HarnessEvent) => void,
+  drive: (wake?: PerceptionTurnWake, traceEvent?: (event: HarnessEvent) => void,
     traceCost?: (receipt: HarnessCostReceipt) => void) => Promise<T>,
+  wake?: OperatorWake,
 ) {
   const scope = perceptionScope(unit, attempt);
   if (!runtime || !scope) return drive();
@@ -221,11 +231,10 @@ export async function withPerceptionTurn<T>(
         tracing.cancelPending(scope);
       }
     });
-    return await drive(batches.length ? {
-      pending: batches.some(page => page.nextTurnWake),
-      blocked: batches.some(page => page.inputBlocked),
-      gap: batches.some(page => page.eventGap),
-    } : undefined, traceEvent, tracing && (receipt => tracing.sessionCost(scope, receipt)));
+    const context = await runtime.contextTail(scope, batches, wake);
+    const step = runtime.injectsSteps ? { perceptionStep: () => runtime.stepContext(scope) } : undefined;
+    return await drive(batches.length || wake || step ? { ...context, ...step } : undefined,
+      traceEvent, tracing && (receipt => tracing.sessionCost(scope, receipt)));
   } finally {
     end();
   }

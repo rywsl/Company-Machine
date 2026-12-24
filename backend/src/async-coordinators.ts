@@ -1463,7 +1463,6 @@ export class AsyncOperatorCoordinator {
         if (resume && execution.resumeId !== resume.sessionId) throw new Error("operator-session-resume-mismatch");
         if (resume) wakeRound++;
         const cursor = perceptionSession(taskContext, resume?.sessionId);
-        const notice = resume ? { ...wake, ...resume.wake, pending: true } : wake;
         if(store.harnessHost) {
           await verifyOwnership();
           const hasCredential = !!(credentialName && credentials[credentialName]?.trim());
@@ -1476,17 +1475,20 @@ export class AsyncOperatorCoordinator {
             kernel: (await store.getBusinessRun(claimed.runId))?.metadata.kernel, context: {
             projectSources: sourceMounts?.facts ?? (project ? projectSourceFacts({ ...project, sources }, !profile.image) : []),
             materials: context,
-            productionTask: { ...productionTask, ...(notice && { perceptionWake: notice }) },
+            productionTask,
             runtimeRevision: revision,
             ...(permissionFeedback.length ? { permissionFeedback } : {}),
             ...(questionAnswers.length ? { questionAnswers, previousOutputs: claimed.outputs } : {}),
             ...(resourceBindings.length ? { resourceBindings } : {}),
           } }),
+          ...(wake?.contextTail && { contextTail: wake.contextTail, contextCurrent: wake.contextCurrent }),
+          ...(wake?.contextImages && { contextImages: wake.contextImages }),
+          ...(wake?.perceptionStep && { perceptionStep: wake.perceptionStep }),
           promptLocale: operatorLocale,
           contract: operatorContract(operatorLocale, {
             mode: developer ? "developer" : "production", mailbox: !!mailbox, machines: !!this.options.authoredMachines,
             skills: !!skills, pinned: selectedSkills.length > 0, trial: selectedSkills.some(skill => skill.trial),
-            feedback: permissionFeedback.length > 0, resuming: resuming || !!resume, execution: productionTask.execution,
+            feedback: permissionFeedback.length > 0, resuming, execution: productionTask.execution,
           }),
           model,
           resumeId: resume?.sessionId ?? (definition.supportsResume && !continuingProgram ? execution.resumeId : undefined),
@@ -1540,6 +1542,7 @@ export class AsyncOperatorCoordinator {
           if (!outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
         });
         if (!session || signalWaiting) return;
+        wake?.confirmDelivery?.();
         cursor.observe(session.officialSessionId);
         if (session.officialSessionId) await store.appendEvent("operator.harness.opened", { runId: claimed.runId,
           unitRunId: claimed.id, attempt: claimed.attempt, transport: transport instanceof AcpTransport ? "acp" : "official-cli", officialSessionId: session.officialSessionId });
@@ -1634,7 +1637,7 @@ export class AsyncOperatorCoordinator {
           }
           await store.completeUnitRun(claimed.id, "completed", [...machineOutputs], undefined, claimId);
         } };
-      });
+      }, resume?.wake);
       if (!program?.ready && !program?.finished) {
         try {
           await drivePerceptionTurns(perception, unit, claimed, taskContext, {

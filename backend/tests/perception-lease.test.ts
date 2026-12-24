@@ -106,6 +106,21 @@ test("budget rejects atomically at decision, rolling, resource, and task limits"
   expect(f.manager.charge(lease.leaseId, { taskCost: 0.3 })).toBe(true);
 });
 
+test("budget preflight validates a decision without consuming its allowance", async () => {
+  const f = fixture();
+  const lease = await f.manager.start({ scope, mode: "continuous", purpose: "watch", focus: [] });
+  f.manager.beginDecision(lease.leaseId, "turn");
+  expect(f.manager.canCharge(lease.leaseId, { newTokens: 8 }, "turn")).toBe(true);
+  expect(f.manager.canCharge(lease.leaseId, { newTokens: 8 }, "turn")).toBe(true);
+  expect(f.manager.canCharge(lease.leaseId, { newTokens: 8 }, "old")).toBe(false);
+  expect(f.manager.charge(lease.leaseId, { newTokens: 8 }, "turn")).toBe(true);
+  expect(f.manager.canCharge(lease.leaseId, { newTokens: 3 }, "turn")).toBe(false);
+  expect(f.manager.charge(lease.leaseId, { newTokens: 2 }, "turn")).toBe(true);
+  f.manager.pause(lease.leaseId);
+  expect(f.manager.canCharge(lease.leaseId, { newTokens: 0 }, "turn")).toBe(false);
+  f.manager.close();
+});
+
 test("budget remains charged across intent updates and renewal", async () => {
   const f = fixture();
   const lease = await f.start();

@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, foremanContainerNetwork, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, harnessPrompt, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
+import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, foremanContainerNetwork, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, harnessPrompt, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, perceptionContextTailMarker, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
+import { openDshPerception } from "../src/dsh-perception";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine, defaultAcpSpawn } from "../src/acp";
 import { hostHarness, localHarnessCommand, managedWindowsExecutable, windowsProcessPath } from "../src/harness-local";
@@ -339,11 +340,16 @@ test("Foreman platform contract prioritizes declared business operations over en
   }
 });
 
-test("preserves the official Harness prompt prefix and appends MAO context", () => {
+test("preserves every stable Harness prefix byte and appends dynamic perception context at the prompt tail", () => {
   const prompt = harnessPrompt("MAO contract", "user task", "en-US");
   expect(prompt).toMatch(/^Keep the official Harness default system prompt, native tool instructions, and session capabilities active\./);
   expect(prompt).toContain("MAO contract");
   expect(prompt.endsWith("user task")).toBe(true);
+  const tail = JSON.stringify({ events: [{ sequence: 3, eventId: "wake-3", type: "FAILED" }] });
+  const injected = harnessPrompt("MAO contract", "user task", "en-US", undefined, tail);
+  expect(injected.slice(0, injected.indexOf(`[${perceptionContextTailMarker}]`))).toBe(`${prompt}\n\n`);
+  expect(injected.endsWith(`${tail}\n[/${perceptionContextTailMarker}]`)).toBe(true);
+  expect(injected.lastIndexOf(tail)).toBeGreaterThan(injected.indexOf("user task"));
 });
 
 test("Harness endpoints reject credential-bearing query strings", () => {
@@ -1581,6 +1587,88 @@ describe("official Harness boundary", () => {
     expect(messages[2].params.prompt[0].text).toContain("构建项目");
     expect(events[0]).toMatchObject({ type: "text.delta", sessionId: "s-1", text: "hello" });
     expect(events.at(-1)?.type).toBe("session.finished");
+    await session.close();
+  });
+
+  test("local dsh appends one authorized pair per native step and confirms only the matching session receipt", async () => {
+    let steps = 0, delivered = 0;
+    const bridge = openDshPerception(async () => {
+      steps++;
+      return { contextTail: '{"frame":4}', contextImages: async () => [{ mimeType: "image/png", data: "YWJj" }],
+        confirmDelivery() { delivered++; } };
+    }, "deepseek-flash");
+    try {
+      const overlay = JSON.parse(readFileSync(bridge.patch, "utf8"));
+      const { endpoint, token } = overlay.at(-1).insert[0].config;
+      const invoke = async (extra: Record<string, unknown> = {}) => {
+        const response = await fetch(endpoint, { method: "POST", headers: { authorization: "Bearer " + token },
+          body: JSON.stringify({ sessionId: "main", turn: 1, step: 2, images: true, model: "deepseek-flash", ...extra }) });
+        return await response.json() as { text?: string; receipt?: string; images?: unknown[] };
+      };
+      bridge.bind("main", true);
+      expect(await invoke({ sessionId: "foreign" })).toEqual({});
+      expect(await invoke({ step: 1 })).toEqual({});
+      expect(steps).toBe(0);
+      const pair = await invoke();
+      expect(pair.text).toContain(perceptionContextTailMarker);
+      expect(pair.images).toHaveLength(1);
+      expect(pair.receipt).toBeDefined();
+      expect(await invoke()).toEqual({});
+      await invoke({ receipt: "wrong" });
+      expect(delivered).toBe(0);
+      await invoke({ receipt: pair.receipt });
+      await invoke({ receipt: pair.receipt });
+      expect(delivered).toBe(1);
+      expect(steps).toBe(1);
+      const fallback = await invoke({ step: 3, images: false });
+      expect(fallback.text).toContain(perceptionContextTailMarker);
+      expect(fallback.receipt).toBeUndefined();
+      expect(fallback.images).toBeUndefined();
+    } finally { bridge.close(); }
+    expect(existsSync(bridge.patch)).toBe(false);
+  });
+
+  test("appends negotiated ACP perception images after the stable text prompt", async () => {
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1,
+        agentCapabilities: { promptCapabilities: { image: true } } } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "image-session" } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ]);
+    let rendered = 0;
+    const contextTail = JSON.stringify({ observation: { frame: 7, captureSequence: 12, structureRevision: 3 } });
+    const session = await fixture.transport.start({ ...acpRequest, contextTail, contextImages: async () => {
+      rendered++;
+      return [{ mimeType: "image/png", data: Buffer.from("png fixture").toString("base64"),
+        frame: 7, captureSequence: 12, structureRevision: 3 }];
+    } });
+    await collectPrompt(session);
+    const prompt = fixture.writes.find(({ method }) => method === "session/prompt")?.params?.prompt as
+      Array<Record<string, unknown> & { text?: string }>;
+    expect(prompt).toHaveLength(2);
+    expect(prompt[0].text).toContain(contextTail);
+    expect(prompt[1]).toMatchObject({ type: "image", mimeType: "image/png",
+      _meta: { maoPerception: { frame: 7, captureSequence: 12, structureRevision: 3 } } });
+    expect(rendered).toBe(1);
+    await session.close();
+  });
+
+  test("does not render perception images when the ACP Agent does not advertise image prompts", async () => {
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "text-only-session" } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ]);
+    let rendered = 0;
+    const session = await fixture.transport.start({ ...acpRequest, contextImages: async () => {
+      rendered++;
+      return [{ mimeType: "image/png", data: "cG5n" }];
+    } });
+    await collectPrompt(session);
+    const prompt = fixture.writes.find(({ method }) => method === "session/prompt")?.params?.prompt as
+      Array<Record<string, unknown> & { text?: string }>;
+    expect(prompt).toHaveLength(1);
+    expect(rendered).toBe(0);
     await session.close();
   });
 

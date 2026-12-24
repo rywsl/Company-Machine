@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   appendPerceptionTail, buildPerceptionContext, compactPerceptionHistory, deliveredPerceptionRefs, estimatePerceptionTokens,
-  type PerceptionHistoryEntry,
+  perceptionRows, type PerceptionHistoryEntry,
 } from "../src/perception-context";
 import {
   PerceptionImageDelivery, type PerceptionImageHost, type PerceptionImageRequest, type PerceptionImageUsage,
@@ -308,6 +308,37 @@ test("numbers mosaics and revalidates the original reference without accepting c
   delivery.clear();
   expect(() => delivery.reacquire(metadata, "01", host, verify)).toThrow();
   expect(calls).toEqual(["r2"]);
+});
+
+test("current structure projects unchanged rows while hiding private fields and over-budget targets", () => {
+  const base = { box: [1, 2, 9, 10], role: "button", source: "vision", can_act: false, label: "private" };
+  const a = "r_6_7_2_0_1", b = "r_6_7_2_0_2";
+  const page = { frame: 7, revision: 2, width: 16, height: 16, active: [2],
+    objects: [{ ...base, ref: a }, { ...base, ref: b, sources: [2], name: "Confirmed" }] };
+  const rows = perceptionRows(page, 7, 2, 128)!;
+  expect(rows).toMatchObject({ objectCount: 2, objectsOmitted: 1, objects: [{ ref: a, box: base.box }] });
+  expect(JSON.stringify(rows)).not.toContain("private");
+  const summary = buildPerceptionContext({ frame: 7, revision: 2, ageMs: 0, changes: [], includeObservation: true });
+  expect(deliveredPerceptionRefs({ ...summary, tail: JSON.stringify({
+    frame: 7, structureRevision: 2, changes: [], ...rows,
+  }) })).toEqual([a]);
+  expect(perceptionRows(page, 7, 2, 500)!.objects[1]).toMatchObject({ ref: b, name: "Confirmed" });
+  expect(JSON.stringify(perceptionRows(page, 7, 3, 500))).not.toContain(a);
+});
+
+test("event tails sort and deduplicate details while reporting every omitted event", () => {
+  const event = (sequence: number) => ({ eventId: "event-" + sequence, sequence, type: "FAILED",
+    priority: "P1" as const, requiresAck: true });
+  const summary = buildPerceptionContext({ ageMs: 0, maxSummaryTokens: 8000, maxTokens: 8000,
+    pendingEventDetails: [event(2), event(1), event(2), { ...event(3), sequence: -1 }], eventsOmitted: 2 });
+  expect(JSON.parse(summary.tail)).toMatchObject({
+    events: [event(1), event(2)], eventsOmitted: 4,
+  });
+  expect(JSON.parse(summary.tail)).not.toHaveProperty("frame");
+  const capped = buildPerceptionContext({ ageMs: 0, maxSummaryTokens: 20_000, maxTokens: 20_000,
+    pendingEventDetails: Array.from({ length: 40 }, (_, i) => event(40 - i)) });
+  expect(JSON.parse(capped.tail).events).toHaveLength(32);
+  expect(JSON.parse(capped.tail).eventsOmitted).toBe(8);
 });
 
 test("rejects invalid regions and rechecks authorization before pixel and attachment access", () => {

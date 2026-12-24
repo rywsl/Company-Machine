@@ -13,6 +13,8 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 - 实现：`backend/src/operator-perception.ts#perceptionScope`
 - 实现：`backend/src/operator-perception.ts#invokePerception`
 - 实现：`backend/src/operator-perception.ts#withPerceptionTurn`
+- 实现：`backend/src/operator.ts#OperatorCoordinator`
+- 实现：`backend/src/async-coordinators.ts#AsyncOperatorCoordinator`
 - 实现：`backend/src/operator-perception.ts#drivePerceptionTurns`
 - 实现：`backend/src/operator-perception.ts#perceptionSession`
 - 实现：`backend/src/operator-machine-client.mjs#mcu`
@@ -36,6 +38,12 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 - 实现：`backend/src/perception-runtime.ts#correct`
 - 实现：`backend/src/perception-runtime.ts#invoke`
 - 实现：`backend/src/perception-runtime.ts#observe`
+- 实现：`backend/src/perception-runtime.ts#contextTail`
+- 实现：`backend/src/perception-runtime.ts#backgroundContext`
+- 实现：`backend/src/perception-runtime.ts#stepContext`
+- 实现：`backend/src/perception-context.ts#perceptionRows`
+- 实现：`backend/src/perception-images.ts#capturePng`
+- 实现：`backend/src/dsh-perception.ts#openDshPerception`
 - 实现：`backend/src/perception-runtime.ts#checkCanvas`
 - 实现：`backend/src/perception-runtime.ts#receiveMigrations`
 - 实现：`backend/src/perception-runtime.ts#publish`
@@ -89,7 +97,7 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 | --- | --- |
 | `mcu.perception.start`、`mcu.perception.update` | 用 `mode`、`purpose`、`focus`、`durationMs` 表达观察意图和期限 |
 | `mcu.perception.status`、`pause`、`resume`、`stop` | 对已有租约查询、暂停、重新授权恢复或结束 |
-| `mcu.observe` | 通过 `consistency`、`freshness`、`timeoutMs` 请求观察，动作后取证带 `actionId` 和 `require`，图片另用 `image` |
+| `mcu.observe` | 通过 `consistency`、`freshness`、`timeoutMs` 请求观察，动作后取证带 `actionId` 和 `require`，图片另用 `image`；`frameSource: "continuous"` 读取本回合尾注对应的后台帧、结构与图片 |
 | `mcu.correct` | 在当前桌面租约内提交一次区域纠正或组件关系教学，传 `frame`、`structureRevision` 和 `change` |
 | `mcu.watch` | 在 `watch` 中提供总超时、可选的停滞时限和通知条件。在外层传 `waitForWake: true` 请求回合结束后等待恢复 |
 | `mcu.events.read`、`mcu.events.ack` | `after` 为已读位置，`through` 为已处理的连续末序号 |
@@ -151,6 +159,8 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 
 `beginTurn` 在本地 Harness 回合开始时划定一次额度。尚未提供可信边界时按首次决策累计。没有独立请求边界的运行器在该回合内保守共享额度。多次观察、监听详情、事件详情、经验读取、不同来源与局部图片累计扣减。读取监听状态时若暂停或剩余额度不足，只保留 `watch.state`、`terminal`、`notify` 和 `detailsOmitted: true`。恢复租约不会刷新决策额度。同一尝试主动结束再申请租约，滚动用量仍保留。声明 `metered: true` 的会话须在每次实际采集或推理前调用 `control.charge("capture")` 或 `control.charge("inference")`，扣减失败时停止对应操作。其他会话由运行时按观察请求和调度计划预扣，计数可能包含缓存命中。
 
+运行时在发送前按实际封装后的 UTF-8 字节保守估算动态 Prompt 成本。各租约先预检本地额度，最终合并尾部在本次决策的 `PerceptionBudgetLedger` 和相应租约内扣减，工具读取共用额度。图像由像素提供方计量。估计值不等于供应商账单。
+
 调度只在当前授权范围内运行。关注区域用于安排优先级，不能扩大采集范围。达到预算时应先减少重复信息、图片及非必要计算，保留未处理的关键事件。剩余预算无法支持必要核验时停止相关输入。
 
 `PerceptionScheduler` 根据模式、前台请求、变化和稳定帧数调整间隔，独立统计采集、变化检查、推理和交付次数。专家按帧限次，任务队列核对期限、并发、内存和显存。仅在后台 `watch` 或 `continuous` 且授权允许时标记 `shareable`。宿主可用 `PerceptionSharing.wrap` 合并明确允许共享的在途后台采集与变化检测，须匹配来源对象和标识、代次、隔离域、范围及权限。带动作、目标或新鲜度要求的请求单独取证。工作区分别维护时序记忆、拓扑、修订和事件游标。相同像素不足以复用依赖历史的完整编码。
@@ -192,9 +202,17 @@ Operator 可以在当前任务内申请观察、调整关注范围和结束监�
 
 ### 5.3 上下文、图片与费用
 
-`buildPerceptionContext` 缺省为页面和摘要合计预留 2,048 个估算 Token，其中变化摘要至多 256 个 Token、32 项。页面计入总量，动态尾部只含去重事件和选中的变化。事件无法完整装入或页面超限时返回 `overBudget`，保留事件队列。`appendPerceptionTail` 只在有有效摘要时追加。阶段边界可用 `compactPerceptionHistory` 根据容量、质量、延迟与缓存成本移除已被替代且不再复用的观察。决策、回执和关键证据保留。
+`buildPerceptionContext` 默认给页面和摘要合计预留 2,048 个估算 Token，其中变化摘要至多 256 个 Token、32 项。事件优先于观察，超出预算时省略完整条目，保留待确认队列。只有阶段边界可以用 `compactPerceptionHistory` 移除已被替代且不再复用的观察，保留决策、回执、关键证据和稳定前缀。
 
-运行时用最近一次成功交付给前台的帧号、结构修订和采集序号作为增量基准，后台采样不推进这个位置。`summary.tail` 是可解析的 JSON 字符串，没有相关变化、修订或待处理事件时可以为空。`summary.omitted` 提示被省略的变化数量。`pendingEvents` 最多提示三项，出现 `summary.pendingEventsOmitted` 时还需单独读取。提示不赋予确认权限。
+按需模式沿用工具读取。选择 `continuous`、`interactive` 或 `watch` 并获准后，每个租约只保留最近一次成功采样。宿主可用 `contextInjection: false` 禁用动态观察与事件详情，保留阻断和显式唤醒通知。正常推理期间可以继续采集，采样不创建模型请求。遇到在途采集、授权变化或过期证据时跳过不可确认的帧。打包只在交付边界发生，`observation.objects` 包含预算内的当前结构，即使变化为空也可以显示目标。用 `objectCount`、`objectsOmitted` 和 `omitted` 分别表示当前对象总数、缺少的对象和省略的变化。坐标使用原始宽高。
+
+CLI 和 ACP 把唯一一份 `MAO_PERCEPTION_CONTEXT_V1` 追加到共享前缀、角色契约和完整任务之后。ACP 仅在对方声明图片输入、来源允许像素且预算充足时附加同帧 PNG。使用租约、来源代次、帧号、采集序号和结构修订配对。仅收到文本且包含 `pairedImageRead` 时，可在本次决策用 `mcu.observe({surfaceId,leaseId,frameSource:"continuous",image:{relevant:true,level:2}})` 取对应图像。不能同时指定新鲜度、动作、目标或完整页面。失效后必须重新观察。
+
+本机 dsh ACP 的 `--profile acp` 启动方式还支持临时 `--patch`。独立的回环通道核验会话和步骤，只有原会话已进入的 `agent/pre-step` 才能追加后续的结构及帧。首步沿用 ACP Prompt，后续步骤通过追加消息传递，保留已有历史。没有在模型生成中插入消息、创建额外步骤、轮询模型或改写用户配置。会话关闭时清除临时文件和通道。其他 Harness 和容器保留回合边界能力。
+
+同步与异步 Operator 在 ACP 提交后确认交付。dsh 后续步骤以会话中实际追加的消息确认。只有具备标注权限、收到成对图文并且证据仍有效时，才能用所展示的引用调用 `mcu.correct`。MCU 宿主用 `deferCorrection` 将该确认与执行依据分开，写入前重新读取来源。纠正后用 `fresh` 观察核验有效结构。常规前台观察仍独立建立标注依据。
+
+运行时用最近一次成功交付给前台的帧号、结构修订和采集序号作为增量基准，后台采样不推进这个位置。回合边界尾部可包含最新后台帧摘要和事件。`summary.tail` 是可解析的 JSON 字符串，没有相关变化、修订或待处理事件时可以为空。`summary.omitted` 提示被省略的变化数量。事件预览最多 4 项，合并尾部明确报告省略数量，顺序和 ID 去重。提示不赋予事件确认权限。只有 `onEvent` 处理成功或 Agent 事件工具按预算读取的连续范围可授权 ACK。Harness 启动或发送失败时，背景摘要和所有事件仍可在下一个回合重投。
 
 | 观察情况 | 默认交付 |
 | --- | --- |
@@ -337,7 +355,22 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on SQLite`
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on async SQLite`
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU tool arguments and result deltas stay out of public logs`
-- 验收：`backend/tests/operator-perception.test.ts#Operator MCU turn boundaries disclose only flags and unwind on failure`
+- 验收：`backend/tests/operator-perception.test.ts#Operator MCU turn boundaries deliver an explicit wake boundary and unwind on failure`
+- 验收：`backend/tests/perception-runtime.test.ts#continuous sampling proceeds through model reasoning without starting decisions or draining events`
+- 验收：`backend/tests/perception-runtime.test.ts#continuous frame reads return the exact appended structure and authorized PNG within the active turn`
+- 验收：`backend/tests/perception-context.test.ts#current structure projects unchanged rows while hiding private fields and over-budget targets`
+- 验收：`backend/tests/perception-runtime.test.ts#continuous context appends an authorized read-only observation without a wake or a foreground receipt`
+- 验收：`backend/tests/perception-runtime.test.ts#a delivered continuous frame and its paired image authorize correction against that exact structure revision`
+- 验收：`backend/tests/perception-runtime.test.ts#continuous structure without its paired image cannot authorize a desktop correction`
+- 验收：`backend/tests/perception-runtime.test.ts#context injection can be disabled while sampling and reliable wake notices remain available`
+- 验收：`backend/tests/perception-runtime.test.ts#cached background context is discarded on pause, mode changes, closure, expiration and changed authorization`
+- 验收：`backend/tests/perception-runtime.test.ts#continuous context, merged sources and subsequent tools debit one decision allowance`
+- 验收：`backend/tests/perception-runtime.test.ts#event previews survive a failed dispatch and cannot confirm their visible or omitted sequence`
+- 验收：`backend/tests/perception-runtime.test.ts#a critical event between preparation and dispatch removes the old background observation`
+- 验收：`backend/tests/perception-harness.test.ts#turn-tail previews never authorize acknowledgement of visible or omitted events`
+- 验收：`backend/tests/perception-harness.test.ts#a foreign source produces only a gap notice at the turn tail`
+- 验收：`backend/tests/perception-context.test.ts#event tails sort and deduplicate details while reporting every omitted event`
+- 验收：`backend/tests/perception-lease.test.ts#budget preflight validates a decision without consuming its allowance`
 - 验收：`backend/tests/operator-perception.test.ts#Operator coordinators advertise MCU only on the local Harness and release the session after dispatch`
 - 验收：`backend/tests/operator-perception.test.ts#Operator restart restores a durable watch with a fresh lease before resuming the bound session`
 - 验收：`backend/tests/operator-perception.test.ts#Operator wake rejects missing and mismatched session confirmations and repeated delivery`

@@ -288,6 +288,11 @@ export class PerceptionLeaseManager {
     return entry.ledger.charge(usage, decisionId);
   }
 
+  canCharge(leaseId: string, usage: PerceptionBudgetUsage, decisionId?: string) {
+    const entry = this.entry(leaseId);
+    return this.expire(entry).status === "active" && entry.ledger.canCharge(usage, decisionId);
+  }
+
   pause(leaseId: string) {
     const entry = this.entry(leaseId);
     if (this.expire(entry).status !== "active") throw new PerceptionLeaseError("EXPIRED");

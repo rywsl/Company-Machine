@@ -15,6 +15,7 @@
 
 - 实现：`backend/src/harness.ts#HarnessSessionRequest`
 - 实现：`backend/src/harness.ts#harnessPrompt`
+- 实现：`backend/src/dsh-perception.ts#openDshPerception`
 - 实现：`backend/src/acp.ts#AcpSession`
 - 实现：`backend/src/prompt-library.ts#PromptLibrary`
 
@@ -56,7 +57,7 @@
 
 ## 3. 接口
 
-官方 Harness 描述的 `perceptionCapabilities` 声明传输类型、恢复能力、回合间事件唤醒、关闭会话取消和宿主授权图片交付。CLI 和 ACP 均不声明生成中途插入消息的能力。DeepSeek 的离线回放按调用方提供的每百万 Token 费率分别计算缓存命中、未命中和输出费用，仅记录估算。控制面不直接请求模型。接入方式见 [V6.2 事件与决策](perception-runtime.md#52-事件与决策)。
+官方 Harness 描述的 `perceptionCapabilities` 声明传输类型、恢复能力、回合间事件唤醒、关闭会话取消和宿主授权图片交付。CLI 和 ACP 均不声明生成中途插入消息的能力。启用感知后，动态内容仅追加在完整任务末尾。本机 dsh ACP 还可在已有工具步骤完成后的下一次模型请求前追加最新的授权图文。DeepSeek 的离线回放按调用方提供的每百万 Token 费率分别计算缓存命中、未命中和输出费用，仅记录估算。控制面不直接请求模型。接入方式见 [V6.2 事件与决策](perception-runtime.md#52-事件与决策)。
 
 本地回合从 `metadata.perceptionTrace` 读取请求标识、时钟域、工具关联与最终用量。ACP 明确报告取消且没有传输错误时，按尝试取消尚未完成的请求计时。正常关闭会话不产生取消记录。整会话费用与逐请求费用分开记录。
 
@@ -144,7 +145,9 @@ Codex 在本轮提示发出后通过当前会话的 `session_info_update` 上报
 
 - 验收：`backend/tests/harness.test.ts#keeps external A2A Foreman launches out of autonomous CLI and ACP modes`
 
-- 验收：`backend/tests/harness.test.ts#preserves the official Harness prompt prefix and appends MAO context`
+- 验收：`backend/tests/harness.test.ts#local dsh appends one authorized pair per native step and confirms only the matching session receipt`
+- 验收：`backend/tests/harness.test.ts#appends negotiated ACP perception images after the stable text prompt`
+- 验收：`backend/tests/harness.test.ts#preserves every stable Harness prefix byte and appends dynamic perception context at the prompt tail`
 - 验收：`backend/tests/harness.test.ts#inherits the current local ACP model without sending a literal default model`
 
 - 验收：`backend/tests/harness.test.ts#Codex ACP systemError overrides end_turn without trusting ordinary text or replayed diagnostics`

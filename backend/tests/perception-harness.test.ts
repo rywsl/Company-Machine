@@ -49,6 +49,8 @@ describe("perception Harness boundaries", () => {
     const capabilities = perceptionHarnessCapabilities({ transport: "acp", supportsResume: false, id: "deepseek-harness" });
     expect(capabilities.eventWakeup).toBe("between-turns");
     expect(capabilities.midTurnMessageInjection).toBe(false);
+    expect(capabilities.nativeStepTail).toBe("local-dsh-acp");
+    expect(perceptionHarnessCapabilities({ transport: "official-cli", supportsResume: true })).not.toHaveProperty("nativeStepTail");
     expect(capabilities.resume).toBe(false);
     expect(capabilities.controlPlaneLlmCalls).toBe(false);
     expect(capabilities.supportsOfflineUsageReplay).toBe(true);
@@ -115,6 +117,76 @@ describe("perception Harness boundaries", () => {
     expect(calls).toEqual(["read"]);
   });
 
+  test("injects ordered event details at the dynamic turn tail and retains events until explicit handling", async () => {
+    const pending = [
+      { ...event("P1", 21), eventId: "failure-1", type: "FAILED", actionId: "action-7", evidenceRefs: ["evidence-1"] },
+      { ...event("P2", 22), eventId: "verified-2", type: "VERIFIED" },
+    ];
+    const { value, calls } = store(readPage({ events: pending, lastSequence: 22, blocked: true }));
+    const injected = await deliverPerceptionWakeBoundary({
+      store: value, subscriptionId: "sub", afterSequence: 20, sourceGeneration: "surface-a",
+      injectContext: true, contextMaxTokens: 2048,
+    });
+    expect(injected.inputBlocked).toBe(true);
+    expect(injected.acknowledgedThrough).toBeUndefined();
+    expect(injected.contextTail).toBeDefined();
+    expect(JSON.parse(injected.contextTail!)).toMatchObject({
+      events: [
+        { eventId: "failure-1", sequence: 21, type: "FAILED", priority: "P1", requiresAck: true, actionId: "action-7" },
+        { eventId: "verified-2", sequence: 22, type: "VERIFIED", priority: "P2", requiresAck: true },
+      ],
+    });
+    expect(calls).toEqual(["read"]);
+  });
+
+  test("event-tail age uses the host-injected wall clock", async () => {
+    const observed = { ...event("P2", 21), observedAt: 1_100 };
+    const { value } = store(readPage({ events: [observed], lastSequence: 21, blocked: true }));
+    const result = await deliverPerceptionWakeBoundary({
+      store: value, subscriptionId: "sub", afterSequence: 20, sourceGeneration: "surface-a",
+      injectContext: true, clock: () => 2_000,
+    });
+    expect(JSON.parse(result.contextTail!).ageMs).toBe(900);
+  });
+
+  test("keeps event-only tails frame-free and refuses an over-budget event batch without acknowledgement", async () => {
+    const pending = Array.from({ length: 6 }, (_, i) => ({
+      ...event("P2", i + 1), eventId: `event-${i + 1}`, type: "VERIFIED", requiresAck: true,
+    }));
+    const { value, calls } = store(readPage({ events: pending, lastSequence: 6, blocked: true }));
+    const injected = await deliverPerceptionWakeBoundary({
+      store: value, subscriptionId: "sub", afterSequence: 0, sourceGeneration: "surface-a",
+      injectContext: true, contextMaxTokens: 2048,
+    });
+    expect(injected.contextTail).toBeDefined();
+    const context = JSON.parse(injected.contextTail!);
+    expect(context).not.toHaveProperty("frame");
+    expect(context.events).toHaveLength(4);
+    expect(context.eventsOmitted).toBe(2);
+    expect(injected.acknowledgedThrough).toBeUndefined();
+    expect(calls).toEqual(["read"]);
+    const overBudget = await deliverPerceptionWakeBoundary({
+      store: value, subscriptionId: "sub", afterSequence: 0, sourceGeneration: "surface-a",
+      injectContext: true, contextMaxTokens: 1,
+    });
+    expect(overBudget).toMatchObject({ inputBlocked: true, nextTurnWake: true, contextOverBudget: true });
+    expect(overBudget).not.toHaveProperty("acknowledgedThrough");
+    expect(calls).toEqual(["read", "read"]);
+  });
+
+  test("permits automatic consumption of only non-acknowledged P4 events", async () => {
+    const { value, calls } = store(readPage({ events: [
+      { ...event("P4", 21), requiresAck: false },
+    ], lastSequence: 21, blocked: false }));
+    const result = await deliverPerceptionWakeBoundary({
+      store: value, subscriptionId: "sub", afterSequence: 20, sourceGeneration: "surface-a", injectContext: true,
+    });
+    expect(result.acknowledgedThrough).toBe(21);
+    expect(result.contextTail).toContain("e-21");
+    expect(result.inputBlocked).toBe(false);
+    expect(calls).toEqual(["read", "ack:21"]);
+  });
+
   test("a reliable low-priority event cannot be auto-acknowledged without a consumer", async () => {
     const calls: string[] = [];
     const value: PerceptionEventStore = {
@@ -179,6 +251,41 @@ describe("perception Harness boundaries", () => {
     endTurn();
     await scheduler.beforeTurn();
     expect(calls).toEqual(["read"]);
+  });
+
+  test("keeps direct context injection optional without disabling event wake safety", async () => {
+    const { value, calls } = store(readPage({ events: [event("P1", 1)], lastSequence: 1, blocked: true }));
+    const scheduler = createPerceptionHarnessScheduler({
+      store: value, subscriptionId: "sub", sourceGeneration: "surface-a", injectContext: false,
+    });
+    const result = await scheduler.beforeTurn();
+    expect(result).toMatchObject({ nextTurnWake: true, inputBlocked: true });
+    expect(result).not.toHaveProperty("contextTail");
+    expect(scheduler.cursor).toBe(0);
+    expect(calls).toEqual(["read"]);
+  });
+
+  test("turn-tail previews never authorize acknowledgement of visible or omitted events", async () => {
+    const pending = Array.from({ length: 6 }, (_, i) => event("P2", i + 1));
+    const { value, calls } = store(readPage({ events: pending, lastSequence: 6, blocked: true }));
+    const scheduler = createPerceptionHarnessScheduler({ store: value, subscriptionId: "sub", sourceGeneration: "surface-a" });
+    const result = await scheduler.beforeTurn();
+    expect(JSON.parse(result.contextTail!).events).toHaveLength(4);
+    expect(result.readThrough).toBeUndefined();
+    await expect(scheduler.ackRequested(1)).rejects.toThrow("outside the delivered cursor");
+    await expect(scheduler.ackRequested(6)).rejects.toThrow("outside the delivered cursor");
+    expect(scheduler.cursor).toBe(0);
+    expect(calls).toEqual(["read"]);
+  });
+
+  test("a foreign source produces only a gap notice at the turn tail", async () => {
+    const { value } = store(readPage({ events: [event("P1", 1, "foreign")], lastSequence: 1, blocked: true }));
+    const result = await deliverPerceptionWakeBoundary({ store: value, subscriptionId: "sub", afterSequence: 0,
+      sourceGeneration: "surface-a", injectContext: true });
+    expect(result).toMatchObject({ inputBlocked: true, nextTurnWake: true });
+    expect(JSON.parse(result.contextTail!)).toMatchObject({ eventGap: { code: "EVENT_GAP", from: 1, to: 1 } });
+    expect(result.contextTail).not.toContain("e-1");
+    expect(result).not.toHaveProperty("acknowledgedThrough");
   });
 
   test("an event budget publishes only a delivered prefix and never a speculative acknowledgement", async () => {
