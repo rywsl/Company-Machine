@@ -149,7 +149,7 @@ async function validate(name: string, root: string, native: any, pixels: Uint8Ar
     return detail;
   };
   const runtime = new PerceptionRuntime({
-    events, wake, host, contextInjection: name !== "on-demand", authorize: async () => grant,
+    events, wake, host, contextInjection: name !== "on-demand", contextImagePolicy: "paired", authorize: async () => grant,
     approval: { approve: async () => false },
     images(_scope, snapshot) {
       const page = snapshot.value.page as Page, owner = snapshot.value.scope as Json;

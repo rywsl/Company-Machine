@@ -320,6 +320,8 @@ const next = await mcu.observe({ ...target, consistency: "fresh" })
 
 若控件只在悬停后出现，在显现后教学并传 `reveal: "hover"` 和实际触发框 `trigger`。持续感知会在下一次正常决策中按预算附带关系。`latent_role` 仅表示显现条件，`selection` 表示只读选区。先经授权触发，再观察当前目标及可用性。只有 `instance: "verified"` 确认跨帧身份，动作仍须单独授权。
 
+第二版拓扑会话默认在常规步骤只附加结构变化、关系和实例状态。初次观察、界面大幅变化、标注修订、歧义和定期复核可附同帧图。需要补看图片时，按当前观察的 `pairedImageRead` 请求。逐步纠错任务可由宿主指定 `contextImagePolicy: "paired"`。宿主拒绝晋升为项目经验时，已获授权的本地规则仍可在当前租约使用。
+
 #### 桌面画布变化后如何继续
 
 桌面宽高或画布代次 `epoch` 改变，或出现 `reset`、连续性缺口时，即使租约未变，也要丢弃旧计划、区域引用和图片编号。重置页带 `blocked: true` 和 `continuityGap: true`，只供阅读，不含图片和动作证明。此时 `latest` 不能解除阻断，`afterAction` 返回 `unknown_action`。再调用 `await mcu.observe({...target, consistency: "fresh", includePage: true})`。确认状态为 `ok`，没有阻断、缺口和待处理变化后，再核对目标、申请图片或准备新计划。

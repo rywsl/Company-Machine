@@ -286,6 +286,54 @@ test("continuous structure without its paired image cannot authorize a desktop c
   } finally { f.close(); }
 });
 
+test("native relations default to compact deltas and revalidate explicit images", async () => {
+  const f = contextFixture({ images(_scope, snapshot) {
+    const owner = snapshot.value.scope as Args;
+    return { leaseId: String(owner.leaseId), scopeId: String(owner.scopeId), sourceGeneration: snapshot.sourceGeneration,
+      frame: Number((snapshot.value.page as Args).frame), structureVersion: snapshot.structureRevision,
+      width: 40, height: 32, expiresAt: Date.now() + 5000, now: Date.now,
+      authorized: () => true, read: () => new Uint8Array(40 * 32 * 3), estimate: () => 21, charge: () => true, attach: png => png };
+  } });
+  const source = f.session.observe;
+  f.session.observe = async (args, control) => {
+    const result = await source(args, control);
+    Object.assign(result.snapshot!.value.page, { width: 40, height: 32 });
+    return result;
+  };
+  Object.assign(f.session, { relationVersion: 2 });
+  let current = true, ambiguous = false;
+  f.session.currentRelations = async () => current;
+  f.session.resolveRelations = async () => [{ id: "role." + "b".repeat(32), name: "Detail", anchor: [1, 2, 35, 21],
+    owner: [1, 1, 39, 27], state: "latent_role", part: "icon", reveal: "expanded",
+    instance: ambiguous ? "ambiguous" : "unresolved", can_act: false }];
+  f.grant({ ...approved, permissions: { ...approved.permissions, pixels: true } });
+  try {
+    const { leaseId } = await f.call({ ...start, mode: "continuous" });
+    await f.sampled();
+    const end = f.runtime.beginTurn(scope);
+    try {
+      const first = (await f.runtime.stepContext(scope))!;
+      expect(await first.contextImages?.()).toHaveLength(1);
+      first.confirmDelivery?.();
+      const next = (await f.runtime.stepContext(scope))!;
+      const delta = JSON.parse(next.contextTail!).observation;
+      expect(delta).not.toHaveProperty("objects");
+      expect(delta.relations[0]).toMatchObject({ state: "latent_role", reveal: "expanded" });
+      expect(next.contextImages).toBeUndefined();
+      next.confirmDelivery?.();
+      current = false;
+      await expect(f.call({ op: "observe", leaseId, frameSource: "continuous", image: { relevant: true, level: 2 } }))
+        .rejects.toMatchObject({ code: "PERCEPTION_BACKGROUND_UNAVAILABLE" });
+      current = true;
+      ambiguous = true;
+      const uncertain = (await f.runtime.stepContext(scope))!;
+      expect(JSON.parse(uncertain.contextTail!).observation.relations[0].instance).toBe("ambiguous");
+      expect(await uncertain.contextImages?.()).toHaveLength(1);
+      uncertain.confirmDelivery?.();
+    } finally { end(); }
+  } finally { f.close(); }
+});
+
 test("adaptive image delivery keeps first and periodic paired frames for correction", async () => {
   const f = contextFixture({ contextImagePolicy: "adaptive", images(_scope, snapshot) {
     const owner = snapshot.value.scope as Args;

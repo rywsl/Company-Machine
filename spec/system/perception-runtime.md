@@ -298,7 +298,7 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 
 回执中的 `relation.state` 为 `verified` 时，`via` 区分整图模型命中 `model` 和局部模型复查命中 `crop`。其余状态包括参照未找到 `no_anchor`、图标证据不足 `no_target`、模型未确认 `no_model`、歧义 `ambiguous`、预算不足 `budget`、本地容量已满 `limit`、已撤销 `revoked`、记录不存在 `not_found`。`storage` 独立表示未保存 `none`、当前租约 `lease`、宿主审核后可在原项目复用 `project`。存储状态不能证明目标存在。未验证的提示不得持久复用。
 
-后续前台 `fresh` 自动查询，普通摘要模式也可在响应顶层取得 `relations`。持续模式仅在已准入决策中按当前快照解析，结果放入末尾的 `observation.relations`，与同帧图像配对。每次最多 16 项，重查计入推理预算。默认配图。宿主可用 `contextImagePolicy: "adaptive"` 减少重复配图，首次、修订变化、歧义、未复验及定期复核保留图片。缺口、阻断、待处理变化和超预算不得扩大交付权限。
+后续前台 `fresh` 自动查询，普通摘要模式也可在响应顶层取得 `relations`。持续模式仅在已准入决策中按当前快照解析，结果放入末尾的 `observation.relations`。每次最多 16 项，重查计入推理预算。第二版原生拓扑会话默认使用 `adaptive`，常规步骤只传结构变化、关系和实例状态。首次、画布或修订变化、大范围界面变化、歧义、未复验及每隔七次省略后的复核按预算附同帧图。显式读取当前决策的配对图时重新检查规则有效性。宿主可为逐步纠错任务指定 `contextImagePolicy: "paired"`，旧会话保持配图默认值。缺口、阻断、待处理变化和超预算不得扩大交付权限。
 
 图标必须有本帧的独立模型依据。第二版另提供 owner、anchor、part、reveal、trigger、instance 和必要的 points。`latent_role`、`ambiguous` 和 `unverified_slot` 都没有目标框和输入引用。只有 `instance: "verified"` 允许提供租约内的实例编号。所有结果为只读。项目复用沿用桌面经验授权与独立审核，按项目、账号、隔离域、工位、桌面及窗口上下文隔离。训练流程不读取这些经验。
 
@@ -343,6 +343,7 @@ V6.2.1 的 `mcu.correct({surfaceId, kind: "desktop", leaseId, frame, structureRe
 ## 7. 验收测试
 
 - 验收：`backend/tests/perception-runtime.test.ts#adaptive image delivery keeps first and periodic paired frames for correction`
+- 验收：`backend/tests/perception-runtime.test.ts#native relations default to compact deltas and revalidate explicit images`
 - 验收：`backend/tests/perception-runtime.test.ts#topology resolution runs at the admitted step and never turns a hidden role into a target`
 - 验收：`backend/tests/perception-runtime.test.ts#native topology selection changes the revision and rejects invalid part geometry and stale edits`
 

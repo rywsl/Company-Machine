@@ -130,8 +130,8 @@ export type PerceptionRuntimeOptions = Readonly<{
   onEvent?(scope: VerifiedExecutionScope, event: PerceptionEvent): Promise<void> | void;
   /** Disable optional event and background observation details. Safety and wake notices remain available. */
   contextInjection?: boolean;
-  /** Paired is the normal correction path. Adaptive still samples unchanged
-   * screens periodically so a totally missed control can be discovered. */
+  /** Native topology sessions default to adaptive evidence. A dedicated
+   * correction session can request paired evidence at every admitted step. */
   contextImagePolicy?: "paired" | "adaptive";
 }>;
 
@@ -152,7 +152,7 @@ type Binding = {
   images: PerceptionImageDelivery;
   controller: AbortController;
   pinnedDecision?: string;
-  lastImage?: { canvas: number; revision: number; skipped: number };
+  lastImage?: { canvas: number; frame: number; revision: number; skipped: number };
   unsubscribe?: () => void;
   timer?: ReturnType<typeof setTimeout>;
   expiry?: ReturnType<typeof setTimeout>;
@@ -195,6 +195,7 @@ type Binding = {
     resolveRelations?: (control: PerceptionRuntimeControl) => Promise<readonly unknown[]>;
     currentRelations?: (control: PerceptionRuntimeControl) => Promise<boolean>;
     resolved?: { decision: string; relations: Args[] };
+    sceneChanged?: boolean;
     summary: PerceptionSummary;
     rows: ReturnType<typeof perceptionRows>;
     confirmCorrection?: (refs: readonly string[]) => void;
@@ -473,6 +474,7 @@ export class PerceptionRuntime {
     this.scheduler.cancel(entry.id);
     this.sharing.revoke(entry.id);
     entry.images.clear();
+    entry.lastImage = undefined;
     entry.backgroundSnapshot = undefined;
     entry.contextVersion++;
   }
@@ -1061,6 +1063,8 @@ export class PerceptionRuntime {
             ? () => this.backgroundImageHost(entry, snapshot) : undefined;
           const visible = (page as Args).active;
           entry.backgroundSnapshot = {
+            sceneChanged: value.baseline === "reset" || (Array.isArray(value.changes) && value.changes.length >= 8 &&
+              value.changes.length >= Number(value.unchangedObjects ?? 0)),
             ...(media && entry.scope.kind === "desktop" && grant.permissions.pixels && entry.session.resolveRelations && {
               resolveRelations: (control: PerceptionRuntimeControl) => entry.session.resolveRelations!(snapshot, control),
               ...(entry.session.currentRelations && {
@@ -1225,6 +1229,16 @@ export class PerceptionRuntime {
     return batches;
   }
 
+  private compactEvidence(entry: Binding, cached: NonNullable<Binding["backgroundSnapshot"]>) {
+    const policy = this.options.contextImagePolicy ?? (entry.session.relationVersion === 2 ? "adaptive" : "paired");
+    const seen = entry.lastImage;
+    return policy === "adaptive" && seen && seen.canvas === entry.canvasVersion &&
+      seen.revision === cached.structureRevision && seen.skipped < 7 && !entry.anomaly &&
+      (!cached.sceneChanged || cached.frame === seen.frame) &&
+      !cached.resolved?.relations.some(row => row.state === "ambiguous" ||
+        row.state === "unverified_slot" || row.instance === "ambiguous");
+  }
+
   private backgroundContext(entry: Binding): Pick<PerceptionSummary, "tail" | "overBudget"> | undefined {
     const cached = entry.backgroundSnapshot;
     const lease = entry.manager.status(entry.id);
@@ -1236,7 +1250,8 @@ export class PerceptionRuntime {
         cached.previousRevision !== entry.deliveredRevision || cached.previousCaptureSequence !== entry.deliveredCaptureSequence) return;
     if (cached.summary.overBudget || !cached.summary.tail) return { tail: "", overBudget: true };
     return { overBudget: false, tail: JSON.stringify({
-      ...JSON.parse(cached.summary.tail), ...cached.rows, ageMs: Math.ceil(cached.ageMs + Math.max(0, this.now() - cached.receivedAt)),
+      ...JSON.parse(cached.summary.tail), ...(!this.compactEvidence(entry, cached) && cached.rows),
+      ageMs: Math.ceil(cached.ageMs + Math.max(0, this.now() - cached.receivedAt)),
       structureRevision: cached.structureRevision, captureSequence: cached.captureSequence,
       observationSeq: cached.observationSeq, sourceGeneration: entry.grant.sourceGeneration,
       readOnly: true, ...(cached.pendingChanges && { pendingChanges: true }),
@@ -1257,8 +1272,8 @@ export class PerceptionRuntime {
       decisionRevision: cached.decisionRevision, refs: new Set(refs), prior: new Set(cached.prior) };
   }
 
-  private observeBackground(entry: Binding, args: Args, decisionId: string,
-    deferDelivery: (publish: () => void) => void): Args {
+  private async observeBackground(entry: Binding, args: Args, decisionId: string,
+    deferDelivery: (publish: () => void) => void): Promise<Args> {
     const cached = entry.backgroundSnapshot;
     const lease = entry.manager.status(entry.id);
     requireValue(args.includePage !== true, "PERCEPTION_BACKGROUND_PAGE_UNAVAILABLE");
@@ -1270,6 +1285,12 @@ export class PerceptionRuntime {
       cached.previous === entry.delivered && cached.previousRevision === entry.deliveredRevision &&
       cached.previousCaptureSequence === entry.deliveredCaptureSequence && entry.decisionId === decisionId,
     "PERCEPTION_BACKGROUND_UNAVAILABLE");
+    if (cached.resolved?.decision === decisionId && cached.resolved.relations.length && cached.currentRelations) {
+      const live = async () => entry.backgroundSnapshot === cached && entry.pinnedDecision === decisionId &&
+        !cached.signal.aborted && entry.decisionId === decisionId && await this.live(entry);
+      requireValue(await cached.currentRelations(this.control(entry, cached.signal, live)) && await live(),
+        "PERCEPTION_BACKGROUND_UNAVAILABLE");
+    }
     const ageMs = Math.ceil(cached.ageMs + Math.max(0, this.now() - cached.receivedAt));
     const observation = {
       ...JSON.parse(cached.summary.tail), ...cached.rows, ageMs,
@@ -1324,6 +1345,7 @@ export class PerceptionRuntime {
           entry.backgroundSnapshot === cached && !cached.signal.aborted && entry.decisionId === decisionId &&
           entry.manager.status(entry.id)?.status === "active", "PERCEPTION_BACKGROUND_UNAVAILABLE");
         this.confirmPair(entry, cached, observation);
+        entry.lastImage = { canvas: entry.canvasVersion, frame: cached.frame, revision: cached.structureRevision, skipped: 0 };
         this.unpin(entry);
       });
     }
@@ -1524,6 +1546,9 @@ export class PerceptionRuntime {
         }
         const all = cached.resolved.relations;
         if (!all.length) continue;
+        // If resolving the current frame reveals ambiguity, try to restore
+        // detector rows for comparison with its image. Role evidence has priority.
+        const restoreRows = !this.compactEvidence(entry, cached) && !("objects" in observation);
         for (let count = all.length; count >= 0; count--) {
           if (count) observation.relations = all.slice(0, count);
           else delete observation.relations;
@@ -1531,6 +1556,11 @@ export class PerceptionRuntime {
           if (fits()) break;
           delivery.contextOverBudget = true;
           if (!count) delete observation.relationsOmitted;
+        }
+        if (restoreRows && cached.rows) {
+          const original = selected.get(entry.id)!.body;
+          original.observation = { ...observation, ...cached.rows };
+          if (!fits()) original.observation = observation;
         }
       } catch {
         // Optional evidence cannot replace or invalidate the mandatory notices.
@@ -1569,11 +1599,7 @@ export class PerceptionRuntime {
       // source can otherwise change during ACP setup and invalidate the turn.
       entry.pinnedDecision = decisionId;
       clearTimeout(entry.timer);
-      const seen = entry.lastImage;
-      if (this.options.contextImagePolicy === "adaptive" && seen && seen.canvas === entry.canvasVersion &&
-          seen.revision === source.cached.structureRevision && seen.skipped < 7 && !entry.anomaly &&
-          !source.cached.resolved?.relations.some(row => row.state === "ambiguous" ||
-            row.state === "unverified_slot" || row.instance === "ambiguous")) return [];
+      if (this.compactEvidence(entry, source.cached)) return [];
       return source.cached.imageHost ? [{ entry, cached: source.cached }] : [];
     });
     const attached = new Set<Binding>();
@@ -1601,7 +1627,7 @@ export class PerceptionRuntime {
             cached.decisionRevision !== entry.execution.decisionRevision || entry.execution.running ||
             entry.correcting || entry.manager.status(entry.id)?.status !== "active") continue;
         this.confirmPair(entry, cached, selected.get(entry.id)!.body.observation as Args);
-        entry.lastImage = { canvas: entry.canvasVersion, revision: cached.structureRevision, skipped: 0 };
+        entry.lastImage = { canvas: entry.canvasVersion, frame: cached.frame, revision: cached.structureRevision, skipped: 0 };
         this.unpin(entry);
       }
     };

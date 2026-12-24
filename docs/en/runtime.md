@@ -246,6 +246,8 @@ Version 2 hosts support nested parts. Set `part` to `region`, `point`, `segment`
 
 Continuous perception includes available relations in the next admitted decision. A `latent_role` indicates a reveal condition. A `selection` is read-only. After an authorized hover, observe again and verify the current target. Only `instance: "verified"` confirms continuity. Input authority is separate.
 
+Version 2 topology sessions normally append changes, relations and instance status. The first observation, major changes, new revisions, uncertain matches and periodic checks can include the corresponding image. Use the current observation's `pairedImageRead` to request it explicitly. A host can set `contextImagePolicy: "paired"` for step-by-step correction. A declined project promotion leaves the authorized local rule available until its lease ends.
+
 #### Continue after a desktop canvas change
 
 Discard earlier plans, region references and image IDs when the desktop width, height or `epoch` changes, or when the host reports a reset or continuity gap, even if the lease stays open. The reset view has `blocked: true` and `continuityGap: true`. It is read-only and contains no image or action evidence. While a fresh observation is required, `latest` cannot clear the block and `afterAction` returns `unknown_action`. Request `await mcu.observe({...target, consistency: "fresh", includePage: true})` in the foreground. Check for `ok`, no block, no gap and no pending changes before rechecking the target, requesting images or preparing a new plan.
