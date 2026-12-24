@@ -150,6 +150,35 @@ async function until(service: BrowserAuthorizations, id: string, status: string)
   expect((await service.find(id))?.status).toBe(status);
 }
 
+test("web authorization releases login observers on verification, cancellation, rejection and shutdown", async () => {
+  for (const ending of ["verified", "cancelled", "rejected", "closed"] as const) {
+    const f = fixture(), auth = f.create(), signals = new Set<AbortSignal>();
+    f.chrome.watchLogin = async (_, __, ___, signal) => { if (signal) signals.add(signal); };
+    try {
+      const spec = loginSpec({ ...f.base, mode: "web", entry: origin + "/login",
+        match: { origin, pathPrefix: "/account", selector: "#account" } }, callback, true);
+      const ticket = await auth.start(spec);
+      await until(auth, ticket.id, "pending");
+      f.tabs.set(ticket.id, { id: ticket.id, url: origin + "/account", title: "Account" });
+      await auth.tick();
+      expect(signals.size).toBe(1);
+      expect([...signals][0].aborted).toBe(false);
+      if (ending === "verified") {
+        f.tabs.get(ticket.id)!.accountText = "Account one";
+        await auth.tick();
+        expect(["verified", "finishing", "applied"]).toContain((await auth.find(ticket.id))?.status);
+      } else if (ending === "cancelled") {
+        expect(await auth.cancel(ticket.id, f.base.projectId, "admin")).toBe("cancelled");
+      } else if (ending === "rejected") {
+        f.store.db.query("UPDATE human_action_cards SET status='rejected' WHERE id=?").run(ticket.cardId);
+        await auth.tick();
+        expect((await auth.find(ticket.id))?.status).toBe("failed");
+      } else await auth.close();
+      expect([...signals].every(signal => signal.aborted)).toBe(true);
+    } finally { await auth.close(); f.store.close(); }
+  }
+});
+
 function provider(mode: "pkce" | "device", base: object): LoginSpec {
   return loginSpec({ ...base, mode, clientId: "local-public-client", authorizeUrl: origin + "/authorize", tokenUrl: origin + "/token", scope: "read" }, callback, true);
 }
@@ -1099,7 +1128,7 @@ if (process.env.MAO_TEST_CHROME) {
           { headers: { "content-type": "text/html; charset=utf-8" } },
         );
         if (path === "/account") return new Response(
-          '<title>账号</title><p id="account">加载中</p><script>setTimeout(() => { document.getElementById("account").textContent = "Warehouse East" }, 900)</script>',
+          '<title>账号</title><p>加载中</p><script>setTimeout(() => { const marker = document.createElement("p"); marker.id = "account"; marker.textContent = "Warehouse East"; document.body.append(marker) }, 900)</script>',
           { headers: { "content-type": "text/html; charset=utf-8" } },
         );
         return new Response("missing", { status: 404 });

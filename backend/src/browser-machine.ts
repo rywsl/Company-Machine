@@ -371,6 +371,7 @@ export class BrowserMachineRuntime {
 
   private async hasRestoredLoginMarker(accountId: string, tabId: string, match: WebLoginMatch,
     deadline: number, check: () => Promise<void>): Promise<boolean> {
+    const observer = new AbortController();
     let wake: (() => void) | undefined;
     let changed = false;
     const unsubscribe = this.browser.subscribe(kind => {
@@ -389,7 +390,7 @@ export class BrowserMachineRuntime {
         const remaining = (deadline - this.clock.monotonic()) * 1000;
         if ((!onVerificationPage && page.url !== "about:blank") || remaining <= 0) return false;
         if (!watching) {
-          await this.browser.watchLogin(accountId,tabId,match);
+          await this.browser.watchLogin(accountId,tabId,match,observer.signal);
           watching = true;
           continue;
         }
@@ -399,7 +400,7 @@ export class BrowserMachineRuntime {
         });
         wake = undefined;
       }
-    } finally { unsubscribe(); }
+    } finally { observer.abort(); unsubscribe(); }
   }
 
   private async recoverSessionTab(row: SessionRow, spec: LoginSpec, check: () => Promise<void>): Promise<string | undefined> {

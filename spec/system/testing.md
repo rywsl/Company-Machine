@@ -87,6 +87,7 @@
 | `backend/tests/async-db.test.ts` | Promise-only AsyncBusinessStore 的业务系统、项目、业务单元、物料、Run、密钥申请、对话、Foreman 队列和事件事务。覆盖厂长开单的可信来源、终态事件绑定和两个连接恢复同一封结果 |
 | `backend/tests/secret-validator.test.ts` | 两个入口按领取与失败代次重试厂长消息，项目密钥首次提交的多入口竞争、撤销、回滚、Vault 回读、验证摘要、失败重开与成功后请求可用 |
 | `backend/tests/managed-browser.test.ts` | 托管 Chrome 默认关闭，复用已安装版本，持久化账号并校验目标地址。离线核对绑定输入在异步查找后复查文档和控制权。验证 CloakBrowser 外置驱动配置、127.0.0.1 CDP URL 校验和单账号限制。配置 `MAO_TEST_CHROME` 后启动临时独立 CDP Chrome，验证连接、导航、断开后 Chrome 继续运行。真实 Chrome 还覆盖正式 Chrome 定位与版本固定、普通浏览无头桌面指纹（`navigator.webdriver`、User-Agent、屏幕/窗口关系）、headed 授权探针指纹、国内/国外下载镜像选择、登录、弹出标签页、高分屏截图、连续投影及断开后的页面操作、账号隔离与重启恢复；`MAO_TEST_ZHIHU=1` 时实时验收所选驱动打开知乎问题页的正常内容 |
+| `backend/tests/browser-login-observer.test.ts` | 显式隔离上下文中的登录绑定不启用 Runtime，过滤其他会话及旧文档事件。覆盖导航中的上下文销毁、重试、安装失败清理、共享调用方取消、挂起安装和 CDP 断开。配置 `MAO_TEST_CHROME` 后验证真实 Chrome 在 Runtime 事件关闭时仍接收 DOM 通知，重定向、重载及延迟账号标志有效，页面主世界无新增监听变量，停止后不再通知或重新安装 |
 | `backend/tests/host-browser.test.ts` | 主机所有者与工位双向授权、专用登录与登记轮换、提交结果核对和阻止重放。配置 `MAO_TEST_CHROME` 后以本机合成页面验证精确地址、账号标志和原生表单。 |
 | `backend/tests/host-git.test.ts` | 已配对主机的单分支拉取、单仓库部署密钥、授权撤销、分块推送与断线后的远端引用核对。 |
 | `backend/tests/capability-resolution.test.ts` | 同步和异步 SANDBOX_GRANT_UNSUPPORTED capability resolution 的结构化动作、运行恢复和无镜像权限边界 |

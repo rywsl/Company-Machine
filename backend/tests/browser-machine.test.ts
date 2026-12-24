@@ -570,14 +570,17 @@ test("Operator resumes the exact verified tab and loses that session after revoc
       .rejects.toHaveProperty("code", "BROWSER_SESSION_UNAVAILABLE");
     page.tabs.set("restored-tab",{id:"restored-tab",openerId:"approved",url:origin+"/business",title:"Verified"});
     let waitedForMarker = false;
-    page.browser.watchLogin = async (_,id) => {
+    let restorationSignal: AbortSignal | undefined;
+    page.browser.watchLogin = async (_,id,__,signal) => {
       if (id !== "restored-tab") return;
       waitedForMarker = true;
+      restorationSignal = signal;
       setTimeout(() => page.revealReceipt(id),25);
     };
     expect(await call("browser.session.observe", { sessionId: "approved" }, "recovered"))
       .toMatchObject({page:{url:origin+"/business",title:"Verified"}});
     expect(waitedForMarker).toBe(true);
+    expect(restorationSignal?.aborted).toBe(true);
     expect(store.db.query("SELECT tab_id FROM browser_authorizations WHERE id='approved'").get()).toEqual({tab_id:"restored-tab"});
     await expect(call("browser.session.step", { sessionId: "approved", action: { type: "navigate", url: "https://unrelated.example/" } }, "out-of-scope"))
       .rejects.toHaveProperty("code", "BROWSER_MACHINE_INVALID");

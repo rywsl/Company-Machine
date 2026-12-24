@@ -13,6 +13,7 @@ import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { redactHumanActionText } from "./human-action-cards";
 import { performBrowserCapability } from "./browser-capabilities";
 import { browserRuntimeEnvironment, browserRuntimeSettings, type BrowserDriver } from "./browser-runtime";
+import { BrowserLoginObserver } from "./browser-login-observer";
 
 export type { BrowserAction, BrowserActionResult, BrowserCondition, BrowserInput } from "./managed-browser-page";
 export type BrowserStatus = {
@@ -35,7 +36,7 @@ export type BrowserLease = { token: string; owner: BrowserOwner; expiresAt: numb
 type Scope = { origins: readonly string[] };
 type TabSlot = Omit<BrowserTab, "title">;
 type Account = BrowserAccount & { tabs: TabSlot[] };
-type LiveTab = { targetId: string; sessionId?: string; viewport?: Viewport; inputScale?: number; loginWatch?: string; dialogWatch?: boolean; unopenedAuthorization?: string };
+type LiveTab = { targetId: string; sessionId?: string; viewport?: Viewport; inputScale?: number; loginWatch?: BrowserLoginObserver; dialogWatch?: boolean; unopenedAuthorization?: string };
 type RunningAccount = { chrome: ChromeSession; tabs: Map<string, LiveTab>; sync?: Promise<BrowserTab[]> };
 type BrowserTransfer = { id: string; path: string; name: string; mimeType: string; size: number; received: number; complete: boolean };
 type BrowserOptions = {
@@ -226,7 +227,11 @@ export class ManagedBrowser {
     for (const transfer of this.transfers.values()) rmSync(transfer.path, { force: true });
     this.transfers.clear();
     rmSync(join(this.options.root, "transfers"), { recursive: true, force: true, maxRetries: 3 });
-    this.stopping = Promise.allSettled([previous, this.installing, ...profiles.map(async profile => (await profile).chrome.close())]).then(() => undefined);
+    this.stopping = Promise.allSettled([previous, this.installing, ...profiles.map(async profile => {
+      const running = await profile;
+      await Promise.all([...running.tabs.values()].map(tab => tab.loginWatch?.close()));
+      await running.chrome.close();
+    })]).then(() => undefined);
     return this.stopping;
   }
 
@@ -345,7 +350,10 @@ export class ManagedBrowser {
     const directory = createHash("sha256").update(account.id).digest("hex");
     const directoryPath = join(this.options.root, "profiles", directory);
     const starting = Promise.resolve().then(async () => {
-      if (previous) await previous.chrome.close();
+      if (previous) {
+        await Promise.all([...previous.tabs.values()].map(tab => tab.loginWatch?.close()));
+        await previous.chrome.close();
+      }
       if (!this.state.enabled) throw featureDisabled();
       return ChromeSession.start(executable, directoryPath, this.clock, { native, pinnedMajor: this.chromeMajor,
         driver: this.driver, cloakRoot: this.cloakRoot, connectUrl: this.connectUrl });
@@ -353,13 +361,20 @@ export class ManagedBrowser {
     const pending = starting.then(async chrome => {
       const tabs = new Map<string, LiveTab>();
       chrome.onEvent((method, params) => {
-        if (method === "Runtime.bindingCalled" && params.name === "maoLoginChanged") this.changed("document");
         if (method === "Page.frameNavigated" || method === "Page.navigatedWithinDocument") this.changed("document");
+        if (method === "Target.detachedFromTarget") {
+          for (const live of tabs.values()) if (live.sessionId === params.sessionId) {
+            void live.loginWatch?.close();
+            live.sessionId = undefined;
+            live.dialogWatch = undefined;
+          }
+        }
         if (["Page.javascriptDialogOpening","Page.javascriptDialogClosed","Target.targetCreated","Target.targetInfoChanged","Target.targetDestroyed","disconnected"].includes(method)) {
           if (method === "Target.targetCreated" && this.profiles.get(account.id) === pending
             && this.trackPopup(account, tabs, params.targetInfo as ChromeTarget)) this.save();
           if (method === "Target.targetDestroyed" && this.profiles.get(account.id) === pending) {
             for (const [id, live] of tabs) if (live.targetId === params.targetId) {
+              void live.loginWatch?.close();
               tabs.delete(id);
               chrome.clearDialog(id);
               this.leases.delete(this.key(account.id, id));
@@ -497,6 +512,7 @@ export class ManagedBrowser {
       const slot = account.tabs.findIndex(tab => tab.id === tabId);
       if (slot < 0) throw tabMissing();
       const live = running.tabs.get(tabId);
+      await live?.loginWatch?.close();
       if (live && (await running.chrome.targets(tabId)).some(target => target.targetId === live.targetId)) {
         const result = await running.chrome.send<{ success: boolean }>("Target.closeTarget", { targetId: live.targetId });
         if (!result.success) throw new FactoryError("BROWSER_TAB_CLOSE_FAILED", "标签页未能关闭");
@@ -526,6 +542,7 @@ export class ManagedBrowser {
         this.privateProjections.delete(key);
         this.nativeHandoffs.delete(key);
         const live = running?.tabs.get(slot.id);
+        await live?.loginWatch?.close();
         if (live && running?.chrome.alive) {
           // Closing through the browser target discards pending JavaScript dialogs with the page.
           const closed = await running.chrome.send<{success: boolean}>("Target.closeTarget", {targetId:live.targetId})
@@ -613,46 +630,26 @@ export class ManagedBrowser {
     return { chrome: running.chrome, sessionId: live.sessionId, info, slot, live };
   }
 
-  async watchLogin(accountId: string, tabId: string, condition: BrowserCondition) {
+  async watchLogin(accountId: string, tabId: string, condition: BrowserCondition, signal?: AbortSignal) {
     return this.serial(accountId, tabId, async () => {
+      if (signal?.aborted) return;
       const {chrome, sessionId, live} = await this.resolveTarget(accountId, tabId);
-      const signature = JSON.stringify(condition);
-      if (live.loginWatch === signature) return;
-      const world = "mao-login-observer";
-      const source = "(" + function (expected: BrowserCondition) {
-        if (location.origin !== expected.origin || !expected.selector) return;
-        const state = globalThis as unknown as {maoLoginChanged(event:string):void; maoLoginObserver?:MutationObserver};
-        state.maoLoginObserver?.disconnect();
-        let observed = "absent";
-        const inspect = () => {
-          const normalize=(value:string)=>value.trim().replace(/\s+/g," ");
-          let next = "absent";
-          for (const element of document.querySelectorAll(expected.selector!)) {
-            const bounds=element.getBoundingClientRect(), style=getComputedStyle(element);
-            if (!bounds.width || !bounds.height || style.visibility==="hidden" || style.display==="none") continue;
-            const text=element instanceof HTMLElement ? element.innerText : element.textContent ?? "";
-            if (expected.text===undefined || (expected.exactText ? normalize(text)===normalize(expected.text) : text.trim().includes(expected.text))) {
-              next = "matched";
-              break;
-            }
-            next = "other";
-          }
-          if (next !== observed) state.maoLoginChanged(next);
-          observed = next;
-        };
-        state.maoLoginObserver = new MutationObserver(inspect);
-        state.maoLoginObserver.observe(document, {subtree:true, childList:true, characterData:true, attributes:true});
-        inspect();
-      }.toString() + ")(" + signature + ")";
-      await chrome.send("Page.enable", {}, sessionId);
-      await chrome.send("Runtime.enable", {}, sessionId);
-      await chrome.send("Runtime.addBinding", {name:"maoLoginChanged", executionContextName:world}, sessionId);
-      await chrome.send("Page.addScriptToEvaluateOnNewDocument", {worldName:world, source}, sessionId);
-      const {frameTree} = await chrome.send("Page.getFrameTree", {}, sessionId);
-      const {executionContextId} = await chrome.send("Page.createIsolatedWorld", {frameId:frameTree.frame.id, worldName:world}, sessionId);
-      const installation=await chrome.send("Runtime.evaluate", {expression:source, contextId:executionContextId}, sessionId);
-      if (installation.exceptionDetails) throw new FactoryError("BROWSER_OBSERVATION_FAILED","无法监听登录状态变化");
-      live.loginWatch = signature;
+      if (signal?.aborted) return;
+      if (live.loginWatch?.active && live.loginWatch.signature === JSON.stringify(condition)) {
+        live.loginWatch.retain(signal);
+        return;
+      }
+      await live.loginWatch?.close();
+      if (signal?.aborted) return;
+      const observer = new BrowserLoginObserver(chrome, sessionId, condition, () => this.changed("document"));
+      live.loginWatch = observer;
+      observer.retain(signal);
+      try { await observer.start(); }
+      catch (error) {
+        await observer.close();
+        if (live.loginWatch === observer) live.loginWatch = undefined;
+        throw error;
+      }
     });
   }
 

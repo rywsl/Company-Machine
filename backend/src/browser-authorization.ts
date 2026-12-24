@@ -117,6 +117,7 @@ export class BrowserAuthorizations {
   private readonly tabWork = new Map<string, Promise<unknown>>();
   private readonly settling = new Set<string>();
   private readonly verificationTabs = new Map<string, string>();
+  private readonly loginWatches = new Map<string, AbortController>();
   constructor(private store: Store, private chrome: ManagedBrowser, private vault: SecretProvider, private complete: Completed,
     private options: { send?: typeof fetch; localTest?: boolean; changed?: () => void; beforeResume?:(id:string)=>void } = {}) {
     this.actions = new BrowserCardActions(store,chrome,()=>this.options.changed?.());
@@ -176,7 +177,12 @@ export class BrowserAuthorizations {
     this.unsub?.();
     clearTimeout(this.timer);
     await this.work;
+    for (const id of this.loginWatches.keys()) this.stopLoginWatch(id);
     for (const id of this.nativeAccounts.keys()) this.releaseNative(id);
+  }
+  private stopLoginWatch(id: string) {
+    this.loginWatches.get(id)?.abort();
+    this.loginWatches.delete(id);
   }
   async start(spec: LoginSpec, store: Store = this.store, afterCommit?: (wake: () => void) => void, ordinary = false) {
     // Single-resource Operator requests share their signal's identity with the card and cancellation fence.
@@ -448,6 +454,7 @@ export class BrowserAuthorizations {
           .run(tab.id,adminLoginConfirmation,id,row.config,row.tab_id,this.store.timestamp(),cardKey(id));
         if (!confirmed.changes) return "conflict";
         this.verificationTabs.delete(id);
+        this.stopLoginWatch(id);
         this.transitioned();
         return "confirmed";
       }
@@ -550,6 +557,7 @@ export class BrowserAuthorizations {
         .run(authorizationCancelled,Math.max(1,this.store.clock.now().getTime()),id,card.status,card.id);
       if (!won.changes && (await this.row(id))?.status !== "cancelled") return "conflict";
     }
+    this.stopLoginWatch(id);
     this.releaseNative(id);
     this.options.changed?.();
     try { await this.markCancelledCard(id,projectId,by); }
@@ -597,6 +605,7 @@ export class BrowserAuthorizations {
     const changed = await this.store.db.query(`UPDATE browser_authorizations SET status='failed',detail=? WHERE id=?
       AND (status IN ('created','opening','pending','exchanging') OR (?=1 AND status IN ('verified','finishing')))`).run(message,id,end ? 1 : 0);
     if (!changed.changes) return;
+    this.stopLoginWatch(id);
     this.verificationTabs.delete(id);
     this.releaseNative(id);
     this.transitioned();
@@ -679,6 +688,7 @@ export class BrowserAuthorizations {
     await this.vault.delete(key(row.id));
   }
   private async settle(row: Ticket, spec: LoginSpec) {
+    this.stopLoginWatch(row.id);
     if (this.settling.has(row.id)) return;
     this.settling.add(row.id);
     try {
@@ -823,12 +833,19 @@ export class BrowserAuthorizations {
             if (!verificationPage(live.url,match)) continue;
             pageFound = true;
             if (await this.chrome.watchAuthorizationDialog?.(spec.accountId,tab.id)) continue;
-            await this.chrome.watchLogin?.(spec.accountId,tab.id,match);
+            let observer = this.loginWatches.get(row.id);
+            if (!observer) this.loginWatches.set(row.id, observer = new AbortController());
+            await this.chrome.watchLogin?.(spec.accountId,tab.id,match,observer.signal);
+            if ((await this.row(row.id))?.status !== "pending" || this.stopped) {
+              this.stopLoginWatch(row.id);
+              break;
+            }
             const observation = await this.chrome.observe(spec.accountId,tab.id,match);
             if (!observation.matches || !verificationPage(observation.url,match)) continue;
             const updated = await db.query(`UPDATE browser_authorizations SET status='verified',tab_id=?,detail=''
               WHERE id=? AND status='pending' AND config=? AND tab_id=? AND ${activeCard}`).run(tab.id,row.id,row.config,row.tab_id,cardKey(row.id));
             if (updated.changes) {
+              this.stopLoginWatch(row.id);
               this.verificationTabs.delete(row.id);
               this.transitioned();
             }

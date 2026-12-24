@@ -21,6 +21,8 @@
 - 实现：`backend/src/browser-driver.ts#ensureBrowserDriver`
 - 实现：`backend/src/chrome-session.ts#ChromeSession`
 - 实现：`backend/src/managed-browser.ts#ManagedBrowser`
+- 实现：`backend/src/managed-browser.ts#watchLogin`
+- 实现：`backend/src/browser-login-observer.ts#BrowserLoginObserver`
 - 实现：`backend/src/managed-browser.ts#perform`
 - 实现：`backend/src/managed-browser-page.ts#browserPageAction`
 - 实现：`backend/src/host-browser.ts#executeHostBrowser`
@@ -192,6 +194,7 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 ### 5.3 本机浏览器
 
 - 工作台、研究会话和打印默认使用 `rebrowser`。先检查显式指定的程序或 `MAO_CHROME_EXECUTABLE`，再查找系统安装的 Chrome、Chromium 和 MAO 已缓存的 Chrome for Testing。指定的路径无效时直接报告错误。浏览器程序默认使用本机安装版本，账号使用 MAO 独立档案，不读取或改写个人 Chrome 默认档案。
+- 登录监听通过 `Page.createIsolatedWorld` 显式取得顶层文档的隔离上下文，再为该上下文安装 `Runtime.addBinding` 和 DOM 观察器，不调用 `Runtime.enable`，也不注册跨文档常驻脚本。隔离世界和绑定按监听器生成独立名称，不向页面主世界添加全局变量或改写浏览器原型。仅接收当前 CDP 会话和当前上下文的状态通知。整页跳转和重载后重新安装，安装过程中发生跳转时放弃旧上下文并重试，临时安装错误每 250 毫秒重试直到成功或停止。同一条件的调用方可共享监听，最后一个调用方取消、授权完成或失败、恢复检查结束、标签关闭和浏览器关闭时停止监听并清理绑定。仅在安装或重装时进行上述协议请求，正常 DOM 变化通过绑定事件通知。显式授权的页面脚本和 CDP 能力继续按原有边界执行，调用方主动启用 `Runtime` 的行为不受此约束。此项减少一处可观察的自动化信号，不能保证网站不识别自动化。
 - 可将 `MAO_BROWSER_DRIVER` 设为 `cloakbrowser` 选择 CloakBrowser。该选项通过 `MAO_CLOAKBROWSER_ROOT` 指向独立安装目录中的 `cloakbrowser@0.8.1` 和 `puppeteer-core@26.3.0`，不增加项目依赖。浏览器宿主由 Bun 加载其 Puppeteer API。CloakBrowser 二进制及其许可由操作者配置，MAO 不自动安装该包或替它申请许可。未能加载、核验许可或启动时明确失败，不静默切回 `rebrowser`。真实站点验收须使用 CloakBrowser 自己的二进制，测试系统 Chrome 覆盖只能验证调用接线。
 - 如需连接已启动的 Chrome，可设置 `MAO_CHROME_CDP_URL=http://127.0.0.1:<port>`。Chrome 必须由用户显式以 `--remote-debugging-address=127.0.0.1`、`--remote-debugging-port` 和非默认 `--user-data-dir` 启动。MAO 只接受 `127.0.0.1` 的 HTTP 端点，校验 DevTools 返回的 WebSocket 地址后连接。关闭 MAO 只断开连接，不关闭 Chrome。此模式使用外部 Chrome 的同一档案，所以每个 MAO 实例只允许一个内置浏览器账号，并且不能与 CloakBrowser 同时启用。没有 CDP 设置时仍按本节首条查找并启动本机浏览器。
 - 实际启动浏览器宿主前才检查所选驱动。`rebrowser-puppeteer-core` 使用项目锁定版本，缺少或无法加载时由 Bun 安装根项目生产依赖，禁用安装脚本并重新核验。CloakBrowser 使用其单独安装目录并只做加载验证。启用工作台、恢复已启用的浏览器、调研或打印时共用相应检查。并发启动共享一次准备过程，失败后可重试。
@@ -445,6 +448,14 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 - 验收：`backend/tests/research-browser.test.ts#anonymous research script values enforce byte limits, public pages and live ownership`
 - 验收：`backend/tests/bun-runtime.test.ts#Bun runtime shares browser driver installation, retries a broken package and reuses a verified version offline`
 - 验收：`backend/tests/managed-browser.test.ts#bound browser actions recheck authority and document after asynchronous lookup before dispatch`
+- 验收：`backend/tests/browser-login-observer.test.ts#login observer scopes bindings to explicit isolated contexts without enabling Runtime`
+- 验收：`backend/tests/browser-login-observer.test.ts#login observer reinstalls after navigation and recovers a context destroyed during installation`
+- 验收：`backend/tests/browser-login-observer.test.ts#login observer releases every owner and stops retries and pending installation on cancellation`
+- 验收：`backend/tests/browser-login-observer.test.ts#login observer retries transient navigation failures and closes when its CDP session detaches`
+- 验收：`backend/tests/browser-login-observer.test.ts#login observer reports installation errors and removes partially installed bindings`
+- 验收：`backend/tests/browser-login-observer.test.ts#real Chrome login bindings survive redirects and reloads with Runtime events disabled`
+- 验收：`backend/tests/browser-authorization.test.ts#web authorization releases login observers on verification, cancellation, rejection and shutdown`
+- 验收：`backend/tests/browser-authorization.test.ts#real Chrome confirms a web authorization after a full-page login redirect and a delayed marker`
 - 验收：`backend/tests/managed-browser.test.ts#host Chrome uses its reported version unless a major is explicitly pinned`
 - 验收：`backend/tests/managed-browser.test.ts#browser runtime selects CloakBrowser externally and limits Chrome CDP to loopback`
 - 验收：`backend/tests/managed-browser.test.ts#a Chrome CDP connection cannot silently share one profile across named browser accounts`

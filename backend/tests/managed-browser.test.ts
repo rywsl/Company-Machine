@@ -943,10 +943,12 @@ if (process.env.MAO_TEST_ZHIHU === "1") {
       root, allowLoopback: true,
       ...(installedChrome ? { executable: installedChrome } : {}),
     });
+    const observer = new AbortController();
     try {
       await enable(browser);
       const account = browser.createAccount({ name: "zhihu-compat" });
       const tab = await browser.openTab(account.id, "about:blank", "zhihu-compat");
+      await browser.watchLogin(account.id, tab.id, { origin: "https://www.zhihu.com", selector: "h1.QuestionHeader-title" }, observer.signal);
       // Match the full-width hosted workbench rather than a small viewport.
       await browser.capture(account.id, tab.id, { width: 2684, height: 819, scale: 1.25 });
       const lease = await browser.claim(account.id, tab.id, { kind: "human", id: "zhihu-compat" }, true);
@@ -971,6 +973,7 @@ if (process.env.MAO_TEST_ZHIHU === "1") {
       expect(body).not.toContain("\"code\":40362");
       expect(["关注者", "写回答", "关注问题"].some(marker => body.includes(marker))).toBe(true);
     } finally {
+      observer.abort();
       await browser.close();
       rmSync(root, { recursive: true, force: true });
     }
