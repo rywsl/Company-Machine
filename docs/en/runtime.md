@@ -47,6 +47,8 @@ The managed DeepSeek adapter runs optional PTC programs in a separate Bun proces
 
 The built-in browser has separate settings and always runs on the MAO host. The workbench, research sessions and browser Machines share it. By default, MAO launches the locally installed Chrome or Chromium executable with MAO-owned profiles. Use `MAO_CHROME_EXECUTABLE` for an explicit path and `MAO_CHROME_MAJOR` to require a major version. If no local browser is available, the default `rebrowser` driver can install Chrome for Testing. `MAO_CHROME_CFT_VERSION` selects its download version. Check OS libraries and sandbox support on Linux.
 
+Login observation uses a document-scoped binding in an isolated world without calling `Runtime.enable`. It reinstalls after navigation and reload, and releases the observer when authorization or session recovery ends. It adds no globals to the page's main world and leaves browser prototypes unchanged. Authorized page scripts and explicit CDP commands retain their existing behavior. This reduces one automation signal and does not guarantee that a site will accept automated access.
+
 An optional CloakBrowser driver can be selected with `MAO_BROWSER_DRIVER=cloakbrowser`. Point `MAO_CLOAKBROWSER_ROOT` at a separately provisioned installation. The repository does not add CloakBrowser as a dependency. Operators provide its package, binary and valid `CLOAKBROWSER_LICENSE_KEY` through the host service environment. Missing packages, license or binary cause a clear startup failure. MAO does not silently switch back to `rebrowser`.
 
 ```powershell

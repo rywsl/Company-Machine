@@ -42,6 +42,7 @@ Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己�
 - 选择 Codex 或 Claude Code 时优先复用已有 ACP 程序和 CLI。缺少适配器或 CLI 时按所选 Harness 准备锁定的受管包，JavaScript 入口使用 Bun，无需安装 Node.js。首次安装需要网络。登录、密钥和模型服务需自行提供。仅有镜像的业务需要提供本机可执行入口。自备启动器与业务程序仍可能要求其他运行时。
 - DeepSeek 受管 ACP 的可选 PTC 工具使用独立 Bun 进程，无需安装 Node.js。支持逐次执行（`per-call`）、保留内存状态（`persistent-in-memory`）和脚本（`vm-script`）三种模式。所选文件沙箱不可用时，执行会失败。全权限模式下程序拥有当前系统账号的权限。内存预算按进程常驻内存增量定期检查，严格限额请在容器或操作系统中配置。
 - 内置浏览器在设置中单独管理，始终在 MAO 所在主机上运行。浏览器工作台、调研和浏览器 Machine 都使用这个浏览器。默认优先使用本机 Chrome 或 Chromium 程序，各账号使用 MAO 独立资料目录，不读取或改写个人 Chrome 默认档案。可用 `MAO_CHROME_EXECUTABLE` 指定程序，按需用 `MAO_CHROME_MAJOR` 固定主版本。无可用浏览器时，默认 `rebrowser` 驱动会独立安装 Chrome for Testing，`MAO_CHROME_CFT_VERSION` 只指定下载版本。Linux 还需要浏览器所需的系统库和可用的沙箱。
+- 登录监听使用当前文档的隔离绑定，不调用 `Runtime.enable`。跳转和重载后自动重装，授权或会话恢复检查结束时释放监听。页面主世界不会增加监听变量，浏览器原型保持原样。已授权的页面脚本和显式 CDP 命令保留原有行为。此项减少一处自动化信号，不能保证网站接受自动化访问。
 - 可选的 CloakBrowser 驱动通过 `MAO_BROWSER_DRIVER=cloakbrowser` 启用。将 `MAO_CLOAKBROWSER_ROOT` 指向单独准备的安装目录。仓库不增加 CloakBrowser 依赖，驱动包和它的二进制需自行准备。示例安装方式如下。请通过宿主服务的安全环境配置提供有效的 `CLOAKBROWSER_LICENSE_KEY`，不要把密钥写入仓库或前端。启动时若包、许可或二进制不可用会明确报错，不会切换到 `rebrowser`。
 
 ```powershell
