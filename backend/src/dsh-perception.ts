@@ -100,14 +100,14 @@ export function openDshPerception(step: HarnessPerceptionStep, model: string, of
     rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
   };
   try {
-    writeFileSync(join(directory, "perception.mjs"), plugin, { mode: 0o600 });
+    writeFileSync(join(directory, "perception.mjs"), plugin, { encoding: "utf8", mode: 0o600 });
     writeFileSync(patch, JSON.stringify([
       // dsh negotiates image input at initialize, before ACP model selection.
       ...(officialRoute && (model === "deepseek-flash" || model === "deepseek-pro")
         ? [{ id: "acp", config: { provider: "deepseek-official", model } }] : []),
       { insert: [{ id: "mao-perception", name: "./perception.mjs",
         config: { endpoint: server.url.href, token } }] },
-    ]), { mode: 0o600 });
+    ]), { encoding: "utf8", mode: 0o600 });
     return { patch, bind(id: string, canSendImages: boolean) { session = id; images = canSendImages; }, close };
   } catch (error) { close(); throw error; }
 }
