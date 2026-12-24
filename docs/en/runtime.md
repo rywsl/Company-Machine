@@ -45,7 +45,26 @@ Run `bun run tools/management-retention.ts <directory> [database-path]` on a sto
 
 The managed DeepSeek adapter runs optional PTC programs in a separate Bun process. It supports `per-call`, `persistent-in-memory`, and `vm-script` without a Node.js installation. Execution fails if the selected file sandbox is unavailable. Full access grants the program the current OS user's permissions. Bun periodically checks growth in resident memory. Set hard limits through the container or OS when required.
 
-The built-in browser has separate settings and always runs on the MAO host. The workbench, research sessions and browser Machines share this browser. When the built-in browser first starts, MAO reuses the pinned version of `rebrowser-puppeteer-core` if available. Otherwise, Bun installs it on demand. MAO reuses local Chrome or Chromium with isolated profiles. Use `MAO_CHROME_EXECUTABLE` for an explicit path and `MAO_CHROME_MAJOR` to require a major version. Otherwise MAO can install Chrome for Testing independently. `MAO_CHROME_CFT_VERSION` selects the download version. Check package availability, OS libraries and sandbox support on Linux.
+The built-in browser has separate settings and always runs on the MAO host. The workbench, research sessions and browser Machines share it. By default, MAO launches the locally installed Chrome or Chromium executable with MAO-owned profiles. Use `MAO_CHROME_EXECUTABLE` for an explicit path and `MAO_CHROME_MAJOR` to require a major version. If no local browser is available, the default `rebrowser` driver can install Chrome for Testing. `MAO_CHROME_CFT_VERSION` selects its download version. Check OS libraries and sandbox support on Linux.
+
+An optional CloakBrowser driver can be selected with `MAO_BROWSER_DRIVER=cloakbrowser`. Point `MAO_CLOAKBROWSER_ROOT` at a separately provisioned installation. The repository does not add CloakBrowser as a dependency. Operators provide its package, binary and valid `CLOAKBROWSER_LICENSE_KEY` through the host service environment. Missing packages, license or binary cause a clear startup failure. MAO does not silently switch back to `rebrowser`.
+
+```powershell
+$browserRoot = Join-Path $env:LOCALAPPDATA 'machine-agent-org\cloakbrowser'
+npm install --prefix $browserRoot --no-save cloakbrowser@0.8.1 puppeteer-core@26.3.0
+$env:MAO_BROWSER_DRIVER = 'cloakbrowser'
+$env:MAO_CLOAKBROWSER_ROOT = $browserRoot
+```
+
+To connect to a Chrome instance started with remote debugging, set `MAO_CHROME_CDP_URL` to an HTTP loopback address such as `http://127.0.0.1:9222`. Start Chrome with `--remote-debugging-address=127.0.0.1`, `--remote-debugging-port` and a non-default `--user-data-dir`. This starts or connects to a separate Chrome profile and does not take over an already-running default personal profile.
+
+```powershell
+$profile = Join-Path $env:LOCALAPPDATA 'machine-agent-org\chrome-cdp-profile'
+& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 "--user-data-dir=$profile" about:blank
+$env:MAO_CHROME_CDP_URL = 'http://127.0.0.1:9222'
+```
+
+CDP accepts only `127.0.0.1`, permits one built-in browser account per MAO instance, and disconnects without closing Chrome. CDP cannot be combined with CloakBrowser.
 
 MAO periodically checks open Operator tabs without refreshing pages or extending sign-in. In `browser.session.list`, `health` reports a fresh check and `lastCheck` shows the most recent background result. A reachable page can still require sign-in. When `recoverable=true`, call `browser.session.observe` with the existing `sessionId` to reopen the registered entry in the same dedicated account. Request a new authorization only when sign-in or renewed confirmation is required. Save progress and stop if the site restricts access.
 

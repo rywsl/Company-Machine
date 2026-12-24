@@ -6,6 +6,8 @@ Si no has configurado un endpoint personalizado, MAO puede usar la sesión local
 
 Al iniciar el navegador integrado por primera vez, MAO reutiliza la versión fijada de `rebrowser-puppeteer-core` si está disponible. Si falta, la instala con Bun. MAO detecta la versión instalada de Chrome o Chromium y usa perfiles propios. Si falta el navegador, descarga Chrome for Testing cuando se necesita y hay un paquete compatible. En Linux, el sistema debe proporcionar las bibliotecas necesarias y admitir el aislamiento de seguridad del navegador.
 
+Como alternativa, `MAO_BROWSER_DRIVER=cloakbrowser` selecciona una instalación externa indicada por `MAO_CLOAKBROWSER_ROOT`. El operador debe proporcionar el paquete, el binario y una licencia válida. `MAO_CHROME_CDP_URL` puede conectar con Chrome en `http://127.0.0.1:<port>` si se inició con depuración remota y un directorio de datos propio. CDP solo acepta `127.0.0.1`, permite una cuenta de navegador integrada por instancia de MAO y se desconecta sin cerrar Chrome. No se puede combinar con CloakBrowser.
+
 `/healthz` indica el estado del servicio y `/readyz` comprueba la base de datos y el entorno de ejecución seleccionado. Reanuda una sesión en pausa desde su registro original. Antes de reintentar, revisa el fallo y los efectos externos. El contenedor de Foreman utiliza `bridge` incluso al seleccionar `none`.
 
 ## Guías detalladas

@@ -41,7 +41,25 @@ Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己�
 - 本机模式按系统账号权限启动子进程。工位使用独立工作目录、临时文件和邮箱，源码副本与凭据按任务准备。Web Machine 使用本机回环端口。程序仍有该系统账号的文件和网络权限。只运行可信代码。需要硬性网络、文件或资源隔离时，应使用支持这些限制的容器并单独验收。
 - 选择 Codex 或 Claude Code 时优先复用已有 ACP 程序和 CLI。缺少适配器或 CLI 时按所选 Harness 准备锁定的受管包，JavaScript 入口使用 Bun，无需安装 Node.js。首次安装需要网络。登录、密钥和模型服务需自行提供。仅有镜像的业务需要提供本机可执行入口。自备启动器与业务程序仍可能要求其他运行时。
 - DeepSeek 受管 ACP 的可选 PTC 工具使用独立 Bun 进程，无需安装 Node.js。支持逐次执行（`per-call`）、保留内存状态（`persistent-in-memory`）和脚本（`vm-script`）三种模式。所选文件沙箱不可用时，执行会失败。全权限模式下程序拥有当前系统账号的权限。内存预算按进程常驻内存增量定期检查，严格限额请在容器或操作系统中配置。
-- 内置浏览器在设置中单独管理，始终在 MAO 所在主机上运行。浏览器工作台、调研和浏览器 Machine 都使用这个浏览器。首次启动内置浏览器时，MAO 会检查驱动 `rebrowser-puppeteer-core`。如果项目锁定的版本已安装且能正常加载，就直接复用，否则用 Bun 安装。平台优先复用本机 Chrome 或 Chromium。各账号使用独立资料目录。可用 `MAO_CHROME_EXECUTABLE` 指定程序，按需用 `MAO_CHROME_MAJOR` 固定主版本。缺少浏览器时独立安装 Chrome for Testing，`MAO_CHROME_CFT_VERSION` 只指定下载版本。Linux 还需要浏览器所需的系统库和可用的沙箱。安装包取决于平台与架构。
+- 内置浏览器在设置中单独管理，始终在 MAO 所在主机上运行。浏览器工作台、调研和浏览器 Machine 都使用这个浏览器。默认优先使用本机 Chrome 或 Chromium 程序，各账号使用 MAO 独立资料目录，不读取或改写个人 Chrome 默认档案。可用 `MAO_CHROME_EXECUTABLE` 指定程序，按需用 `MAO_CHROME_MAJOR` 固定主版本。无可用浏览器时，默认 `rebrowser` 驱动会独立安装 Chrome for Testing，`MAO_CHROME_CFT_VERSION` 只指定下载版本。Linux 还需要浏览器所需的系统库和可用的沙箱。
+- 可选的 CloakBrowser 驱动通过 `MAO_BROWSER_DRIVER=cloakbrowser` 启用。将 `MAO_CLOAKBROWSER_ROOT` 指向单独准备的安装目录。仓库不增加 CloakBrowser 依赖，驱动包和它的二进制需自行准备。示例安装方式如下。请通过宿主服务的安全环境配置提供有效的 `CLOAKBROWSER_LICENSE_KEY`，不要把密钥写入仓库或前端。启动时若包、许可或二进制不可用会明确报错，不会切换到 `rebrowser`。
+
+```powershell
+$browserRoot = Join-Path $env:LOCALAPPDATA 'machine-agent-org\cloakbrowser'
+npm install --prefix $browserRoot --no-save cloakbrowser@0.8.1 puppeteer-core@26.3.0
+$env:MAO_BROWSER_DRIVER = 'cloakbrowser'
+$env:MAO_CLOAKBROWSER_ROOT = $browserRoot
+```
+
+- 也可用 `MAO_CHROME_CDP_URL` 接入已启动的本机 Chrome，例如 `http://127.0.0.1:9222`。Chrome 必须显式指定 `--remote-debugging-address=127.0.0.1`、调试端口和一个非默认的 `--user-data-dir`。示例会启动一个独立 Chrome 资料目录，不会打开或接管已运行的默认个人档案。
+
+```powershell
+$profile = Join-Path $env:LOCALAPPDATA 'machine-agent-org\chrome-cdp-profile'
+& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 "--user-data-dir=$profile" about:blank
+$env:MAO_CHROME_CDP_URL = 'http://127.0.0.1:9222'
+```
+
+  CDP 模式只接受 `127.0.0.1`，每个 MAO 实例限一个内置浏览器账号。关闭 MAO 只断开 CDP，不会关闭 Chrome。CDP 与 CloakBrowser 不能同时启用。
 - 浏览器工作台和登录授权页会按原比例居中显示完整画面。窗口较宽时左右留边，较高时上下留边。二维码保持正方形。点击或滚动留白处不会操作网页。
 - Machine 自带源码版本管理可在没有 Git 的环境运行。未装 Git 时，厂长执行轮可下载已登记的公开 GitHub 仓库归档。私有源、其他 Git 主机或外部 Registry 操作可能需要 Git 和相应授权。
 - 稀疏编辑时用 `deletedPaths` 明确删除旧文件。文件与同名目录互换时，需列出被替换的文件或旧目录下全部文件。Git 导入、导出和送审保留可执行位。Linux 和 macOS 工作区能提交执行位变更，Windows 工作区沿用基线。Windows 上可用 `git update-index --chmod=+x 文件名` 在推送前明确设置执行位。

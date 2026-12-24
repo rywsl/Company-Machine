@@ -13,6 +13,9 @@
 
 - 实现：`backend/src/browser-capabilities.ts#scopedBrowserActions`
 - 实现：`backend/src/chrome-locate.ts#locateChrome`
+- 实现：`backend/src/browser-runtime.ts#browserRuntimeSettings`
+- 实现：`backend/src/browser-runtime.ts#localCdpUrl`
+- 实现：`backend/src/browser-runtime.ts#cloakBrowserModulePath`
 - 实现：`backend/src/chrome-install.ts#resolveChrome`
 - 实现：`backend/src/chrome-install.ts#installChrome`
 - 实现：`backend/src/browser-driver.ts#ensureBrowserDriver`
@@ -188,10 +191,12 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 
 ### 5.3 本机浏览器
 
-- 工作台、研究会话和打印共用浏览器查找顺序。先检查显式指定的程序或 `MAO_CHROME_EXECUTABLE`，再查找系统安装的 Chrome、Chromium 和 MAO 已缓存的 Chrome for Testing。指定的路径无效时直接报告错误。启动使用 Bun 和独立档案，保留个人浏览器的窗口与登录数据。
-- 实际启动浏览器宿主前才检查 `rebrowser-puppeteer-core`。启用工作台、恢复已启用的浏览器、调研或打印时共用这一步。只查询状态或定位浏览器不会安装驱动。使用锁定版本且可加载时直接复用，否则 Bun 只安装根项目的生产依赖，禁用安装脚本并重新核验。并发启动共享一次准备过程，失败返回 `BROWSER_DRIVER_UNAVAILABLE`，后续可以重试。
+- 工作台、研究会话和打印默认使用 `rebrowser`。先检查显式指定的程序或 `MAO_CHROME_EXECUTABLE`，再查找系统安装的 Chrome、Chromium 和 MAO 已缓存的 Chrome for Testing。指定的路径无效时直接报告错误。浏览器程序默认使用本机安装版本，账号使用 MAO 独立档案，不读取或改写个人 Chrome 默认档案。
+- 可将 `MAO_BROWSER_DRIVER` 设为 `cloakbrowser` 选择 CloakBrowser。该选项通过 `MAO_CLOAKBROWSER_ROOT` 指向独立安装目录中的 `cloakbrowser@0.8.1` 和 `puppeteer-core@26.3.0`，不增加项目依赖。浏览器宿主由 Bun 加载其 Puppeteer API。CloakBrowser 二进制及其许可由操作者配置，MAO 不自动安装该包或替它申请许可。未能加载、核验许可或启动时明确失败，不静默切回 `rebrowser`。真实站点验收须使用 CloakBrowser 自己的二进制，测试系统 Chrome 覆盖只能验证调用接线。
+- 如需连接已启动的 Chrome，可设置 `MAO_CHROME_CDP_URL=http://127.0.0.1:<port>`。Chrome 必须由用户显式以 `--remote-debugging-address=127.0.0.1`、`--remote-debugging-port` 和非默认 `--user-data-dir` 启动。MAO 只接受 `127.0.0.1` 的 HTTP 端点，校验 DevTools 返回的 WebSocket 地址后连接。关闭 MAO 只断开连接，不关闭 Chrome。此模式使用外部 Chrome 的同一档案，所以每个 MAO 实例只允许一个内置浏览器账号，并且不能与 CloakBrowser 同时启用。没有 CDP 设置时仍按本节首条查找并启动本机浏览器。
+- 实际启动浏览器宿主前才检查所选驱动。`rebrowser-puppeteer-core` 使用项目锁定版本，缺少或无法加载时由 Bun 安装根项目生产依赖，禁用安装脚本并重新核验。CloakBrowser 使用其单独安装目录并只做加载验证。启用工作台、恢复已启用的浏览器、调研或打印时共用相应检查。并发启动共享一次准备过程，失败后可重试。
 - 默认通过无头探针读取浏览器实际版本，账号会话使用本次探测到的主版本。设置 `MAO_CHROME_MAJOR` 时严格核验主版本。设置 `MAO_CHROME_CFT_VERSION` 只约束托管安装包及缓存。打印使用临时档案，渲染页面时禁止联网。启动握手失败时，先通知浏览器宿主取消未完成的启动，等待宿主退出并释放档案。
-- 无可用程序时，启用浏览器或执行打印会按需下载当前平台的 Chrome for Testing，校验后由 Bun 流式解压至用户缓存。解压限定包内路径、文件类型、条目数量和展开大小，校验 CRC，保留可执行位，最后才创建受限相对链接。平台需提供匹配的安装包和浏览器所需的系统库与沙箱能力。
+- 默认 `rebrowser` 驱动且无本机浏览器时，启用浏览器或执行打印会按需下载当前平台的 Chrome for Testing，校验后由 Bun 流式解压至用户缓存。解压限定包内路径、文件类型、条目数量和展开大小，校验 CRC，保留可执行位，最后才创建受限相对链接。平台需提供匹配的安装包和浏览器所需的系统库与沙箱能力。CloakBrowser 模式使用它提供的二进制，不触发 Chrome for Testing 回退。CDP 模式只连接已运行的本机 Chrome。
 
 交互式浏览器在校验动作和取得必要的标签页租约后登记工位、尝试和调用摘要。非法批次在执行前拒绝，不创建待核对调用。执行中断后按该次调用归属核对外部结果。
 
@@ -441,6 +446,10 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 - 验收：`backend/tests/bun-runtime.test.ts#Bun runtime shares browser driver installation, retries a broken package and reuses a verified version offline`
 - 验收：`backend/tests/managed-browser.test.ts#bound browser actions recheck authority and document after asynchronous lookup before dispatch`
 - 验收：`backend/tests/managed-browser.test.ts#host Chrome uses its reported version unless a major is explicitly pinned`
+- 验收：`backend/tests/managed-browser.test.ts#browser runtime selects CloakBrowser externally and limits Chrome CDP to loopback`
+- 验收：`backend/tests/managed-browser.test.ts#a Chrome CDP connection cannot silently share one profile across named browser accounts`
+- 验收：`backend/tests/managed-browser.test.ts#managed browser connects to a local CDP Chrome and detaches without closing it`
+- 验收：`backend/tests/bun-runtime.test.ts#CloakBrowser can be loaded from a separately managed pinned runtime`
 - 验收：`backend/tests/managed-browser.test.ts#Chrome installs from a verified ZIP with Bun alone and rejects paths outside its package`
 - 验收：`backend/tests/managed-browser.test.ts#an existing Chrome installation can be reused offline without reporting download progress`
 
