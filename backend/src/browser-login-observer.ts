@@ -71,7 +71,7 @@ export class BrowserLoginObserver {
       // Navigation can destroy a context between discovery and evaluation. Retry until a new document is ready.
       if (!this.stopped) {
         this.retry = setTimeout(() => this.refresh(), 250);
-        this.retry.unref?.();
+        (this.retry as unknown as { unref?: () => void })?.unref?.();
       }
     });
   }
