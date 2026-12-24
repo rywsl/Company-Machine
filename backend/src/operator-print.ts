@@ -158,7 +158,8 @@ async function printHtml(html: Buffer, checks: TextCheck[], settings: PrintSetti
   const chrome = await resolveChrome(settings, { signal, progress: () => {} });
   signal.throwIfAborted();
   const profile = mkdtempSync(join(tmpdir(), "mao-operator-print-"));
-  const createBrowser = ChromeSession.start(chrome.executable, profile, settings.clock, { native: false, offline: true, pinnedMajor: chrome.major, signal });
+  const createBrowser = ChromeSession.start(chrome.executable, profile, settings.clock, { native: false, offline: true,
+    pinnedMajor: chrome.major, signal, driver: chrome.driver, cloakRoot: chrome.cloakRoot });
   const close = () => { void createBrowser.then(browser => browser.close()).catch(() => undefined); };
   signal.addEventListener("abort", close, { once: true });
   try {
@@ -255,5 +256,8 @@ export async function printOperatorHtml(directory: string, args: Record<string, 
 }
 
 export async function operatorPrintAvailable(settings: Pick<PrintSettings, "chromeRoot" | "chromeExecutable">): Promise<boolean> {
-  try { return (await stat((await operatorPrintChrome(settings)).executable)).isFile(); } catch { return false; }
+  try {
+    const browser = await operatorPrintChrome(settings);
+    return browser.driver === "cloakbrowser" || Boolean(browser.executable && (await stat(browser.executable)).isFile());
+  } catch { return false; }
 }

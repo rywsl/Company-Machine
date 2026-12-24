@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { detectGeoIpCountry } from "../runtime/dockerhub-mirror";
 import { visitZipFiles } from "./business-archive-files";
 import { chromeFullVersion, locateChrome, pinnedChromeMajor } from "./chrome-locate";
+import { browserRuntimeEnvironment, browserRuntimeSettings, type BrowserDriver } from "./browser-runtime";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid } from "./legacy/foundation";
 
@@ -221,18 +222,22 @@ export async function installChrome(root: string, signal: AbortSignal, progress:
 }
 
 /** Browser workbench, research and offline printing share one executable selection policy. */
-export async function resolveChrome(settings: { chromeExecutable?: string; chromeRoot?: string },
+export async function resolveChrome(settings: { chromeExecutable?: string; chromeRoot?: string; driver?: BrowserDriver; cloakRoot?: string },
   install?: { signal: AbortSignal; progress: (value: number) => void }) {
+  const runtime = browserRuntimeSettings(browserRuntimeEnvironment(process.env, {
+    driver: settings.driver, cloakRoot: settings.cloakRoot,
+  }));
   const configured = settings.chromeExecutable ?? process.env.MAO_CHROME_EXECUTABLE;
   const major = pinnedChromeMajor();
+  if (runtime.driver === "cloakbrowser") return { executable: undefined, major, driver: runtime.driver, cloakRoot: runtime.cloakRoot };
   try {
-    return { executable: locateChrome(configured), major };
+    return { executable: locateChrome(configured), major, driver: runtime.driver };
   } catch (error) {
     if (configured || !(error instanceof FactoryError) || error.code !== "BROWSER_CHROME_MISSING") throw error;
     const cache = chromeCacheDirectory();
     const installed = (settings.chromeRoot && await installedChrome(settings.chromeRoot))
       || (install ? await installChrome(cache, install.signal, install.progress) : await installedChrome(cache));
     if (!installed) throw error;
-    return { executable: installed.executable, major: Number.parseInt(installed.version, 10) };
+    return { executable: installed.executable, major: Number.parseInt(installed.version, 10), driver: runtime.driver };
   }
 }

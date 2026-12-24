@@ -3,7 +3,7 @@ import { SharedProjection, type FrameConsumer, type Viewport } from "./browser-p
 import type { VisualSource } from "./browser-vision";
 import { appendFileSync, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromeFullVersion } from "./chrome-locate";
+import { chromeFullVersion, pinnedChromeMajor } from "./chrome-locate";
 import { resolveChrome } from "./chrome-install";
 import { ChromeSession, type ChromeDialogType, type ChromeTarget } from "./chrome-session";
 import { browserInput, browserPageAction, browserCdpMethodScope, checkOrigin, browserAddress, type BrowserAction, type BrowserActionResult, type BrowserCondition, type BrowserDocumentCheck, type BrowserInput } from "./managed-browser-page";
@@ -12,11 +12,14 @@ import { FactoryError } from "./legacy/errors";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { redactHumanActionText } from "./human-action-cards";
 import { performBrowserCapability } from "./browser-capabilities";
+import { browserRuntimeEnvironment, browserRuntimeSettings, type BrowserDriver } from "./browser-runtime";
 
 export type { BrowserAction, BrowserActionResult, BrowserCondition, BrowserInput } from "./managed-browser-page";
 export type BrowserStatus = {
   enabled: boolean;
   state: "disabled" | "starting" | "installing" | "ready" | "failed";
+  driver?: BrowserDriver;
+  connectedToLocalChrome?: boolean;
   progress?: number;
   version?: string;
   error?: string;
@@ -38,6 +41,9 @@ type BrowserTransfer = { id: string; path: string; name: string; mimeType: strin
 type BrowserOptions = {
   root: string;
   executable?: string;
+  driver?: BrowserDriver;
+  cloakRoot?: string;
+  connectUrl?: string;
   onChanged?: (status: BrowserStatus) => void;
   allowLoopback?: boolean;
   clock?: Clock;
@@ -97,6 +103,9 @@ export class ManagedBrowser {
   private readonly transfers = new Map<string, BrowserTransfer>();
   private stopping?: Promise<void>;
   private chromeMajor?: number;
+  private driver: BrowserDriver = "rebrowser";
+  private cloakRoot?: string;
+  private connectUrl?: string;
   private readonly registry: string;
   private readonly records: Account[];
   private readonly clock: Clock;
@@ -158,27 +167,43 @@ export class ManagedBrowser {
         await previous;
         await stopped;
         controller.signal.throwIfAborted();
-        const { executable, major: pinnedMajor } = await resolveChrome({
-          chromeExecutable: this.options.executable, chromeRoot: join(this.options.root, "runtime"),
-        }, {
-          signal: controller.signal,
-          progress: progress => {
-            if (!controller.signal.aborted) this.update({ enabled: true, state: "installing", progress });
-          },
-        });
+        const runtime = browserRuntimeSettings(browserRuntimeEnvironment(process.env, {
+          driver: this.options.driver, cloakRoot: this.options.cloakRoot, connectUrl: this.options.connectUrl,
+        }));
+        if (runtime.connectUrl && this.records.length > 1) {
+          throw new FactoryError("BROWSER_CDP_SINGLE_ACCOUNT", "连接本机 Chrome 时只能保留一个内置浏览器账号，以免多个账号共用同一档案");
+        }
+        this.driver = runtime.driver;
+        this.cloakRoot = runtime.cloakRoot;
+        this.connectUrl = runtime.connectUrl;
+        const { executable, major: pinnedMajor } = runtime.connectUrl
+          ? { executable: undefined, major: pinnedChromeMajor() }
+          : await resolveChrome({
+            chromeExecutable: this.options.executable, chromeRoot: join(this.options.root, "runtime"),
+            driver: runtime.driver, cloakRoot: runtime.cloakRoot,
+          }, {
+            signal: controller.signal,
+            progress: progress => {
+              if (!controller.signal.aborted) this.update({ enabled: true, state: "installing", progress,
+                driver: runtime.driver, connectedToLocalChrome: Boolean(runtime.connectUrl) });
+            },
+          });
         controller.signal.throwIfAborted();
-        if (this.state.state === "installing") this.update({ enabled: true, state: "starting" });
+        if (this.state.state === "installing") this.update({ enabled: true, state: "starting",
+          driver: runtime.driver, connectedToLocalChrome: Boolean(runtime.connectUrl) });
         // The version probe must never flash a desktop window. Ordinary browsing is
         // headless; only an explicit authorization handoff gets a headed profile.
         const probe = await ChromeSession.start(executable, join(this.options.root, "probe"), this.clock, {
-          native: false, pinnedMajor, signal: controller.signal,
+          native: false, pinnedMajor, signal: controller.signal, driver: runtime.driver, cloakRoot: runtime.cloakRoot,
+          connectUrl: runtime.connectUrl,
         });
         try {
           const version = chromeFullVersion(probe.version, pinnedMajor);
           controller.signal.throwIfAborted();
           this.executable = executable;
           this.chromeMajor = Number.parseInt(version, 10);
-          this.update({ enabled: true, state: "ready", version });
+          this.update({ enabled: true, state: "ready", version, driver: runtime.driver,
+            connectedToLocalChrome: Boolean(runtime.connectUrl) });
         } finally {
           await probe.close();
         }
@@ -256,6 +281,12 @@ export class ManagedBrowser {
   }
 
   createAccount(input: { name: string; id?: string }): BrowserAccount {
+    const runtime = browserRuntimeSettings(browserRuntimeEnvironment(process.env, {
+      driver: this.options.driver, cloakRoot: this.options.cloakRoot, connectUrl: this.options.connectUrl,
+    }));
+    if (runtime.connectUrl && this.records.length > 0) {
+      throw new FactoryError("BROWSER_CDP_SINGLE_ACCOUNT", "连接本机 Chrome 时只能配置一个内置浏览器账号");
+    }
     const id = input.id ?? randomUuid();
     const name = typeof input.name === "string" ? input.name.trim() : "";
     if (!objectId.test(id) || !name || name.length > 120 || /[\u0000-\u001f]/.test(name)) {
@@ -297,7 +328,7 @@ export class ManagedBrowser {
   private async profile(account: Account): Promise<RunningAccount> {
     if (!this.state.enabled) throw featureDisabled();
     const executable = this.executable;
-    if (this.state.state !== "ready" || !executable) throw new FactoryError("BROWSER_NOT_READY", "Chrome 尚未就绪");
+    if (this.state.state !== "ready" || (!executable && !this.connectUrl)) throw new FactoryError("BROWSER_NOT_READY", "Chrome 尚未就绪");
     const pending = this.profiles.get(account.id);
     if (pending) {
       const live = await pending;
@@ -310,13 +341,14 @@ export class ManagedBrowser {
 
   private async startProfile(account: Account, native: boolean, previous?: RunningAccount): Promise<RunningAccount> {
     const executable = this.executable;
-    if (this.state.state !== "ready" || !executable) throw new FactoryError("BROWSER_NOT_READY", "Chrome 尚未就绪");
+    if (this.state.state !== "ready" || (!executable && !this.connectUrl)) throw new FactoryError("BROWSER_NOT_READY", "Chrome 尚未就绪");
     const directory = createHash("sha256").update(account.id).digest("hex");
     const directoryPath = join(this.options.root, "profiles", directory);
     const starting = Promise.resolve().then(async () => {
       if (previous) await previous.chrome.close();
       if (!this.state.enabled) throw featureDisabled();
-      return ChromeSession.start(executable, directoryPath, this.clock, { native, pinnedMajor: this.chromeMajor });
+      return ChromeSession.start(executable, directoryPath, this.clock, { native, pinnedMajor: this.chromeMajor,
+        driver: this.driver, cloakRoot: this.cloakRoot, connectUrl: this.connectUrl });
     });
     const pending = starting.then(async chrome => {
       const tabs = new Map<string, LiveTab>();

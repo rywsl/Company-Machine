@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ChromeSession } from "./chrome-session";
-import { locateChrome } from "./chrome-locate";
+import { resolveChrome } from "./chrome-install";
+import { browserRuntimeSettings } from "./browser-runtime";
 import { executionId, record, requireExecution } from "./execution-model";
 import { approvedBrowser } from "./host-browser";
 import { randomUuid, SystemClock } from "./legacy/foundation";
@@ -33,7 +34,11 @@ type OpenLogin=(profile:string,target:string,signal:AbortSignal)=>Promise<void>;
 const openLogin:OpenLogin=async(profile,target,signal)=>{
   check(ChromeSession.desktopAvailable());
   const clock=new SystemClock();
-  const chrome=await ChromeSession.start(locateChrome(),profile,clock,{native:true,signal});
+  const runtime=browserRuntimeSettings();
+  const resolved=runtime.connectUrl?{executable:undefined,major:undefined,driver:runtime.driver,cloakRoot:undefined}
+    :await resolveChrome({driver:runtime.driver,cloakRoot:runtime.cloakRoot});
+  const chrome=await ChromeSession.start(resolved.executable,profile,clock,{native:true,signal,pinnedMajor:resolved.major,
+    driver:runtime.driver,cloakRoot:runtime.cloakRoot,connectUrl:runtime.connectUrl});
   try {
     signal.throwIfAborted();
     const pages=await chrome.targets();

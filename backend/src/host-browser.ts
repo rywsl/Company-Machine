@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { locateChrome } from "./chrome-locate";
+import { resolveChrome } from "./chrome-install";
+import { browserRuntimeSettings } from "./browser-runtime";
 import { browserAction, browserRoute, record, requireExecution } from "./execution-model";
 import type { HostHandler, HostServiceContext } from "./host-service";
 import { FactoryError } from "./legacy/errors";
@@ -92,17 +93,22 @@ export const executeHostBrowser:HostHandler=async(input,signal,context)=>{
     const profile=join(root,"profiles",createHash("sha256").update(accountId).digest("hex"));
     if(!(await lstat(profile).catch(()=>undefined))?.isDirectory()) return {state:"missing"};
     const clock=new SystemClock();
-    const chrome=new ManagedBrowser({root,clock,executable:locateChrome()});
+    const runtime=browserRuntimeSettings();
+    if(runtime.connectUrl && (JSON.parse(await readFile(join(root,"accounts.json"),"utf8")) as unknown[]).length>1) return unknown;
+    const resolved=runtime.connectUrl?{driver:runtime.driver,connectUrl:runtime.connectUrl,executable:undefined,cloakRoot:undefined}
+      :await resolveChrome({driver:runtime.driver,cloakRoot:runtime.cloakRoot});
+    const chrome=new ManagedBrowser({root,clock,executable:resolved.executable,driver:runtime.driver,
+      cloakRoot:runtime.cloakRoot,connectUrl:runtime.connectUrl});
     if(!chrome.hasAccount(accountId)) return {state:"missing"};
     signal.throwIfAborted();
     const stillApproved=async()=>JSON.stringify(await approved(context))===JSON.stringify(config);
     if(operator) {
       const canonical=await realpath(context.root);
       allowed(await realpath(profile)===join(canonical,"browser","profiles",createHash("sha256").update(accountId).digest("hex")));
-      return await runBrowserRule(profile,locateChrome(),config,signal,async()=>{
+      return await runBrowserRule(profile,resolved.executable,config,signal,async()=>{
         await context.authorize!();
         allowed(await stillApproved());
-      });
+      },{driver:runtime.driver,cloakRoot:runtime.cloakRoot,connectUrl:runtime.connectUrl});
     }
     browser=chrome;
     chrome.setEnabled(true);

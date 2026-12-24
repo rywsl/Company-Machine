@@ -74,6 +74,17 @@ test("Bun runtime shares browser driver installation, retries a broken package a
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
+test("CloakBrowser can be loaded from a separately managed pinned runtime", { timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mao-cloak-runtime-"));
+  try {
+    const packageRoot = join(dir, "node_modules", "cloakbrowser");
+    mkdirSync(join(packageRoot, "dist"), { recursive: true });
+    writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "cloakbrowser", version: "0.8.1", type: "module" }));
+    writeFileSync(join(packageRoot, "dist", "puppeteer.js"), "export async function launchPersistentContext() {}\n");
+    await ensureBrowserDriver(dir, { driver: "cloakbrowser", cloakRoot: dir });
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
 test("Web releases carry the project license and third-party notices", () => {
   const dir = mkdtempSync(join(tmpdir(), "mao-licenses-"));
   try {

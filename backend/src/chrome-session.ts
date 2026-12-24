@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { ensureBrowserDriver } from "./browser-driver";
+import type { BrowserDriver } from "./browser-runtime";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, type Clock } from "./legacy/foundation";
 import { pinnedChromeMajor } from "./chrome-locate";
@@ -73,7 +74,8 @@ export class ChromeSession {
   }
 
   private constructor(private readonly child: ReturnType<typeof Bun.spawn>, private readonly socket: WebSocket, private clock: Clock,
-    readonly native: boolean, readonly version: string, private readonly chromePid?: number) {
+    readonly native: boolean, readonly version: string, private readonly chromePid?: number,
+    private readonly ownsBrowser = true) {
     socket.addEventListener("message", (message: MessageEvent) => {
       if (typeof message.data !== "string") return;
       const data = JSON.parse(message.data);
@@ -109,17 +111,23 @@ export class ChromeSession {
     });
   }
 
-  static async start(executable: string, profile: string, clock: Clock,
-    options: { native?: boolean; pinnedMajor?: number; offline?: boolean; signal?: AbortSignal } = {}): Promise<ChromeSession> {
+  static async start(executable: string | undefined, profile: string, clock: Clock,
+    options: { native?: boolean; pinnedMajor?: number; offline?: boolean; signal?: AbortSignal;
+      driver?: BrowserDriver; cloakRoot?: string; connectUrl?: string } = {}): Promise<ChromeSession> {
     const host = browserHostPath();
     options.signal?.throwIfAborted();
-    await ensureBrowserDriver(resolve(dirname(host), "../.."));
+    const driver = options.driver ?? "rebrowser";
+    if (options.connectUrl && driver !== "rebrowser") {
+      throw new FactoryError("BROWSER_RUNTIME_CONFIG_CONFLICT", "本机 Chrome CDP 连接只能与 rebrowser 驱动同时使用");
+    }
+    await ensureBrowserDriver(resolve(dirname(host), "../.."), { driver, cloakRoot: options.cloakRoot });
     options.signal?.throwIfAborted();
-    await mkdir(profile, { recursive: true, mode: 0o700 });
+    if (!options.connectUrl) await mkdir(profile, { recursive: true, mode: 0o700 });
     const native = options.native !== false;
     const pinnedMajor = options.pinnedMajor ?? pinnedChromeMajor();
     const child = Bun.spawn([process.execPath, "--no-install", host,
-      "--executable", executable, "--profile", profile, "--pinned-major", String(pinnedMajor ?? "auto"),
+      "--executable", executable ?? "--unset--", "--profile", profile, "--pinned-major", String(pinnedMajor ?? "auto"),
+      "--driver", driver, "--cloak-root", options.cloakRoot ?? "--unset--", "--connect-url", options.connectUrl ?? "--unset--",
       ...(native ? [] : ["--headless"]), ...(options.offline ? ["--offline"] : [])],
     { stdout: "pipe", stderr: "pipe", stdin: "pipe" });
     let socket: WebSocket | undefined;
@@ -133,7 +141,7 @@ export class ChromeSession {
         connection.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
         connection.addEventListener("error", () => { clearTimeout(timer); reject(startupFailed()); }, { once: true });
       });
-      const browser = new ChromeSession(child, socket, clock, native, hello.version, hello.pid);
+      const browser = new ChromeSession(child, socket, clock, native, hello.version, hello.pid, !hello.external);
       return browser;
     } catch (error) {
       socket?.close();
@@ -193,7 +201,7 @@ export class ChromeSession {
       await this.send("Browser.setWindowBounds", {windowId, bounds: {windowState: "normal"}});
     }
     await this.send("Target.activateTarget", {targetId});
-    if (process.platform === "win32") {
+    if (process.platform === "win32" && this.ownsBrowser) {
       const powershell = Bun.which("powershell.exe");
       if (!powershell) return;
       const command = "(New-Object -ComObject WScript.Shell).AppActivate(" + (this.chromePid ?? this.child.pid) + ") | Out-Null";
@@ -263,7 +271,7 @@ export class ChromeSession {
       }
       await Promise.race([this.child.exited, pause(1_800)]);
     }
-    if (this.alive) {
+    if (this.alive && this.ownsBrowser) {
       await Promise.race([this.send("Browser.close").catch(() => undefined), pause(1_800)]);
     }
     if (this.child.exitCode === null) {
@@ -277,7 +285,7 @@ export class ChromeSession {
   }
 }
 
-type BrowserHostHello = { endpoint: string; version: string; pid?: number; error?: string };
+type BrowserHostHello = { endpoint: string; version: string; pid?: number; external?: boolean; error?: string };
 
 function browserHostPath(): string {
   const candidates = [

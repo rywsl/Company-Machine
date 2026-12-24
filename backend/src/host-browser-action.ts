@@ -1,4 +1,5 @@
 import { ChromeSession } from "./chrome-session";
+import type { BrowserDriver } from "./browser-runtime";
 import { SystemClock } from "./legacy/foundation";
 import { requireExecution } from "./execution-model";
 import { browserPageAction } from "./managed-browser-page";
@@ -8,15 +9,17 @@ export type BrowserRule={
   accountId:string;target:string;marker:Marker;
   submit?:{button:Marker;post:string;confirmed:Marker};
 };
+export type BrowserStartSettings={driver?:BrowserDriver;cloakRoot?:string;connectUrl?:string};
 function allowed(value:unknown):asserts value {
   requireExecution(value,"HOST_BROWSER_FORBIDDEN","浏览器操作未获许可或未能核对结果");
 }
 
 /** One fresh tab. Only one main-document read and at most one owner-approved
  * native form submission. No controller input becomes a browser command. */
-export async function runBrowserRule(profile:string,executable:string,rule:BrowserRule,signal:AbortSignal,authorize:()=>Promise<void>) {
+export async function runBrowserRule(profile:string,executable:string|undefined,rule:BrowserRule,signal:AbortSignal,
+  authorize:()=>Promise<void>,settings:BrowserStartSettings={}) {
   const clock=new SystemClock();
-  const chrome=await ChromeSession.start(executable,profile,clock,{native:false,signal});
+  const chrome=await ChromeSession.start(executable,profile,clock,{native:false,signal,...settings});
   const origin=new URL(rule.target).origin;
   let stop:(()=>void)|undefined;
   try {

@@ -18,6 +18,7 @@ import type { BrowserAuthorizations } from "../src/browser-authorization";
 import { ManagedBrowser } from "../src/managed-browser";
 import { browserAddress, browserPageAction } from "../src/managed-browser-page";
 import { chromeFullVersion, locateChrome, pinnedChromeMajor } from "../src/chrome-locate";
+import { browserRuntimeSettings, cloakBrowserModulePath, localCdpUrl } from "../src/browser-runtime";
 
 function chromeFixture() {
   const platform = process.platform === "win32" ? (process.arch === "ia32" ? "win32" : "win64")
@@ -220,9 +221,9 @@ test("host Chrome uses its reported version unless a major is explicitly pinned"
     expect(pinnedChromeMajor("")).toBeUndefined();
     expect(chromeFullVersion("Chrome/159.0.0.0")).toBe("159.0.0.0");
     expect(() => chromeFullVersion("invalid")).toThrow();
-    expect(await operatorPrintChrome({})).toEqual({ executable, major: undefined });
+    expect(await operatorPrintChrome({})).toEqual({ executable, major: undefined, driver: "rebrowser" });
     process.env.MAO_CHROME_MAJOR = "158";
-    expect(await operatorPrintChrome({})).toEqual({ executable, major: 158 });
+    expect(await operatorPrintChrome({})).toEqual({ executable, major: 158, driver: "rebrowser" });
     expect(() => chromeFullVersion("Chrome/159.0.0.0")).toThrow();
     expect(() => pinnedChromeMajor("158.0")).toThrow();
     expect(chromeFullVersion("Chrome/158.0.8127.107", 158)).toBe("158.0.8127.107");
@@ -230,6 +231,51 @@ test("host Chrome uses its reported version unless a major is explicitly pinned"
     expect(() => chromeFullVersion("Chrome/159.0.0.0", 158)).toThrow();
   } finally {
     restore();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("browser runtime selects CloakBrowser externally and limits Chrome CDP to loopback", () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-cloakbrowser-driver-"));
+  const restore = preserveEnv("MAO_BROWSER_DRIVER", "MAO_CLOAKBROWSER_ROOT", "MAO_CHROME_CDP_URL");
+  const packageRoot = join(root, "node_modules", "cloakbrowser");
+  try {
+    mkdirSync(join(packageRoot, "dist"), { recursive: true });
+    writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "cloakbrowser", version: "0.8.1" }));
+    writeFileSync(join(packageRoot, "dist", "puppeteer.js"), "export async function launchPersistentContext() {}\n");
+    process.env.MAO_BROWSER_DRIVER = "cloakbrowser";
+    process.env.MAO_CLOAKBROWSER_ROOT = root;
+    expect(browserRuntimeSettings()).toEqual({ driver: "cloakbrowser", cloakRoot: root });
+    expect(cloakBrowserModulePath(root)).toBe(join(packageRoot, "dist", "puppeteer.js"));
+    expect(browserRuntimeSettings({ MAO_BROWSER_DRIVER: "rebrowser" })).toEqual({ driver: "rebrowser" });
+
+    process.env.MAO_BROWSER_DRIVER = "rebrowser";
+    process.env.MAO_CHROME_CDP_URL = "http://127.0.0.1:9222";
+    expect(browserRuntimeSettings()).toEqual({ driver: "rebrowser", connectUrl: "http://127.0.0.1:9222" });
+    expect(localCdpUrl("http://127.0.0.1:9222/")).toBe("http://127.0.0.1:9222");
+    for (const url of ["http://localhost:9222", "http://0.0.0.0:9222", "https://127.0.0.1:9222",
+      "http://127.0.0.1:9222/devtools", "http://127.0.0.1:9222?target=other", "http://user@127.0.0.1:9222"]) {
+      expect(() => localCdpUrl(url)).toThrow();
+    }
+    process.env.MAO_BROWSER_DRIVER = "cloakbrowser";
+    expect(() => browserRuntimeSettings()).toThrow("本机 Chrome CDP 连接只能与 rebrowser 驱动同时使用");
+    process.env.MAO_BROWSER_DRIVER = "unsupported";
+    delete process.env.MAO_CHROME_CDP_URL;
+    expect(() => browserRuntimeSettings()).toThrow("MAO_BROWSER_DRIVER 只支持 rebrowser 或 cloakbrowser");
+  } finally {
+    restore();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a Chrome CDP connection cannot silently share one profile across named browser accounts", () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-cdp-account-"));
+  const browser = new ManagedBrowser({ root, connectUrl: "http://127.0.0.1:9222" });
+  try {
+    browser.createAccount({ id: "attached", name: "Attached Chrome" });
+    expect(() => browser.createAccount({ id: "second", name: "Second account" }))
+      .toThrow("连接本机 Chrome 时只能配置一个内置浏览器账号");
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -494,6 +540,42 @@ test("scoped authorization preview survives an unbounded web deadline and fences
 
 const installedChrome = process.env.MAO_TEST_CHROME;
 if (installedChrome && existsSync(installedChrome)) {
+  test("managed browser connects to a local CDP Chrome and detaches without closing it", { timeout: 40_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-browser-cdp-"));
+    const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("reserved") });
+    const port = reservation.port;
+    reservation.stop(true);
+    const endpoint = `http://127.0.0.1:${port}`;
+    const external = Bun.spawn([installedChrome, "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`,
+      `--user-data-dir=${join(root, "external-profile")}`, "--no-first-run", "--no-default-browser-check", "--headless=new", "about:blank"],
+    { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
+    let browser: ManagedBrowser | undefined;
+    try {
+      let available = false;
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline && !available) {
+        try { available = (await fetch(endpoint + "/json/version")).ok; } catch {}
+        if (!available) await pause(100);
+      }
+      expect(available).toBe(true);
+      browser = new ManagedBrowser({ root: join(root, "managed"), driver: "rebrowser", connectUrl: endpoint });
+      await enable(browser);
+      expect(browser.status()).toMatchObject({ state: "ready", connectedToLocalChrome: true, driver: "rebrowser" });
+      const account = browser.createAccount({ id: "attached", name: "Attached Chrome" });
+      const tab = await browser.openTab(account.id, "about:blank");
+      expect(await browser.observe(account.id, tab.id)).toMatchObject({ url: "about:blank", title: "about:blank" });
+      await browser.close();
+      browser = undefined;
+      expect((await fetch(endpoint + "/json/version")).ok).toBe(true);
+      expect(external.exitCode).toBeNull();
+    } finally {
+      await browser?.close();
+      external.kill();
+      await external.exited;
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
   // This case starts Chrome three times, with a fresh profile each time.
   test("real local Chrome probes its version, enforces a pin and prints with separate profiles", { timeout: 100_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-local-chrome-"));
