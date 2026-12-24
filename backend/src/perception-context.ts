@@ -186,7 +186,8 @@ function annotation(change: PerceptionChange, input: PerceptionContextInput) {
 /** Current visual rows remain useful even when the delta is empty. Project
  * only geometry, scoped references and verified workspace annotations. */
 export function perceptionRows(structure: unknown, frame: number, revision: number, budget: number) {
-  const page = structure as { width?: number; height?: number; objects?: Partial<PerceptionChange>[] };
+  const page = structure as { width?: number; height?: number;
+    objects?: Array<Partial<PerceptionChange> & { shape?: string; layer?: string }> };
   if (!Array.isArray(page?.objects) || !Number.isSafeInteger(page.width) || !Number.isSafeInteger(page.height)) return;
   const objects = [];
   for (const [index, row] of page.objects.slice(0, 512).entries()) {
@@ -194,7 +195,11 @@ export function perceptionRows(structure: unknown, frame: number, revision: numb
     const change: PerceptionChange = { ...row, index, type: "added", priority: "unknown" };
     const shape = geometry(change);
     if (!shape.box || shape.box[2] > page.width! || shape.box[3] > page.height!) continue;
-    const safe = { ...shape, ...annotation(change, { structure, frame, revision, ageMs: 0 }) };
+    const { inferred, interacted, ...review } = annotation(change, { structure, frame, revision, ageMs: 0 }) ?? {};
+    const safe = { ...shape, ...review,
+      ...(row.shape && ["model", "outline", "strip", "anchor", "conditional"].includes(row.shape) && { shape: row.shape }),
+      ...(row.layer && ["ui", "content", "overlay"].includes(row.layer) && { layer: row.layer }),
+      ...(inferred && { inferred }), ...(interacted && { interacted }) };
     const bytes = estimatePerceptionTokens(safe) + 1;
     if (bytes > budget) break;
     budget -= bytes;

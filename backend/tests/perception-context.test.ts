@@ -314,9 +314,9 @@ test("current structure projects unchanged rows while hiding private fields and 
   const base = { box: [1, 2, 9, 10], role: "button", source: "vision", can_act: false, label: "private" };
   const a = "r_6_7_2_0_1", b = "r_6_7_2_0_2";
   const page = { frame: 7, revision: 2, width: 16, height: 16, active: [2],
-    objects: [{ ...base, ref: a }, { ...base, ref: b, sources: [2], name: "Confirmed" }] };
+    objects: [{ ...base, ref: a, shape: "model" }, { ...base, ref: b, shape: "private", sources: [2], name: "Confirmed" }] };
   const rows = perceptionRows(page, 7, 2, 128)!;
-  expect(rows).toMatchObject({ objectCount: 2, objectsOmitted: 1, objects: [{ ref: a, box: base.box }] });
+  expect(rows).toMatchObject({ objectCount: 2, objectsOmitted: 1, objects: [{ ref: a, box: base.box, shape: "model" }] });
   expect(JSON.stringify(rows)).not.toContain("private");
   const summary = buildPerceptionContext({ frame: 7, revision: 2, ageMs: 0, changes: [], includeObservation: true });
   expect(deliveredPerceptionRefs({ ...summary, tail: JSON.stringify({
