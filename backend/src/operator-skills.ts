@@ -58,7 +58,20 @@ export type OperatorScriptBundle = {
   files: Array<{ path: string; content: string }>;
 };
 type SkillFile = { path: string; digest: string; size: number };
-type SkillDocument = { summary: string; applicability: string; files: SkillFile[] };
+type SkillDocument = {
+  summary: string; applicability: string; files: SkillFile[];
+  // Only the verified mailbox scope can produce this binding. The digest is part
+  // of the existing version seal, including in a frozen production release.
+  authorship?: { context: string; adoptedFrom?: string };
+};
+export type ScriptOrigin = {
+  originId: string; sourceVersion: string; entry: string; entryDigest: string;
+  context: OperatorSkillScope; contextRef: string; codeDigest: string;
+};
+function contextRef(scope: Scope) {
+  return digest(JSON.stringify(["mao.operator-context/1", scope.businessSystemId, scope.unitId,
+    scope.runId, scope.unitRunId, scope.attempt]));
+}
 type SkillVersion = Scope & { id: string; key: string; baseId: string | null; document: SkillDocument; createdAt: string };
 type VersionRow = { id: string; business_system_id: string; unit_id: string; skill_key: string; base_id: string | null; document: string;
   base_generation: number; source_run_id: string; source_unit_run_id: string; source_attempt: number; created_at: string };
@@ -114,7 +127,11 @@ function checkSkillFiles(files: SkillFile[]) {
   }
 }
 
-function checkVersion({ id, key, unitId, businessSystemId, document }: SkillVersion) {
+function checkVersion(selected: SkillVersion) {
+  const { id, key, unitId, businessSystemId, document } = selected;
+  if (document.authorship && document.authorship.context !== contextRef(selected)) {
+    throw new Error("OPERATOR_SKILL_CONTEXT_MISMATCH");
+  }
   checkSkillFiles(document.files);
   if (skillKey(key) !== key || id !== digest(JSON.stringify({ businessSystemId, unitId, key, document }))) {
     throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
@@ -192,11 +209,16 @@ export class OperatorSkills {
   }
 
   async publish(scope: Pick<Scope, "unitId" | "businessSystemId">, id: string, targetSystemId: string) {
-    const active = await this.db.query<{ id: string }>(`
-      SELECT v.id FROM operator_skill_versions AS v JOIN operator_skill_heads AS h ON h.unit_id=v.unit_id AND h.skill_key=v.skill_key AND h.version_id=v.id
+    const active = await this.db.query<VersionRow>(`
+      SELECT v.* FROM operator_skill_versions AS v JOIN operator_skill_heads AS h ON h.unit_id=v.unit_id AND h.skill_key=v.skill_key AND h.version_id=v.id
       JOIN operator_skill_attempts AS a ON a.trial_version_id=v.id AND a.outcome='promoted'
       WHERE v.business_system_id=? AND v.unit_id=? AND v.id=?`).get(scope.businessSystemId, scope.unitId, id);
     if (!active) throw new Error("OPERATOR_SKILL_NOT_ACTIVE");
+    const selected = version(active);
+    checkVersion(selected);
+    if (selected.document.files.some(f => programEntry(f.path)) && !await this.author(selected)) {
+      throw new Error("OPERATOR_SKILL_ORIGIN_UNAVAILABLE");
+    }
     const result = await this.db.query(insertIgnore(this.db.dialect ?? "sqlite", "operator_skill_publications",
       ["version_id", "business_system_id", "published_at"], ["business_system_id", "version_id"]))
       .run(id, targetSystemId, this.now());
@@ -208,7 +230,11 @@ export class OperatorSkills {
       SELECT v.*,p.published_at FROM operator_skill_publications AS p
       JOIN operator_skill_versions AS v ON v.id=p.version_id
       WHERE p.business_system_id=? ORDER BY p.published_at DESC,p.version_id DESC LIMIT 50`).all(systemId);
-    return rows.map(row => ({ id: row.id, key: row.skill_key, unitId: row.unit_id, sourceSystemId: row.business_system_id, ...version(row).document, publishedAt: row.published_at }));
+    return rows.map(row => {
+      const { summary, applicability, files } = version(row).document;
+      return { id: row.id, key: row.skill_key, unitId: row.unit_id, sourceSystemId: row.business_system_id,
+        summary, applicability, files, publishedAt: row.published_at };
+    });
   }
 
   private async save(scope: Scope, args: Record<string, unknown>, verifyOwnership: () => Promise<void>, redact: (value: string) => string) {
@@ -220,7 +246,11 @@ export class OperatorSkills {
     return this.saveDocument(scope, parsed.key, document, verifyOwnership);
   }
 
-  private async saveDocument(scope: Scope, key: string, document: SkillDocument, verifyOwnership: () => Promise<void>) {
+  private async saveDocument(scope: Scope, key: string, candidate: SkillDocument, verifyOwnership: () => Promise<void>, adoptedFrom?: string) {
+    const { summary, applicability, files } = candidate;
+    const document: SkillDocument = { summary, applicability, files, authorship: {
+      context: contextRef(scope), ...(adoptedFrom && { adoptedFrom }),
+    } };
     await verifyOwnership();
     const base = await this.head(scope.unitId, key);
     const id = digest(JSON.stringify({ businessSystemId: scope.businessSystemId, unitId: scope.unitId, key, document }));
@@ -249,7 +279,12 @@ export class OperatorSkills {
         SELECT v.* FROM operator_skill_publications AS p JOIN operator_skill_versions AS v ON v.id=p.version_id
         WHERE p.business_system_id=? AND p.version_id=?`).get(scope.businessSystemId, id);
       if (!found) throw new Error("OPERATOR_SKILL_PUBLICATION_UNAVAILABLE");
-      return this.saveDocument(scope, args.key === undefined ? found.skill_key : skillKey(args.key), version(found).document, verifyOwnership);
+      const parent = version(found);
+      checkVersion(parent);
+      if (parent.document.files.some(f => programEntry(f.path)) && !await this.author(parent)) {
+        throw new Error("OPERATOR_SKILL_ORIGIN_UNAVAILABLE");
+      }
+      return this.saveDocument(scope, args.key === undefined ? found.skill_key : skillKey(args.key), parent.document, verifyOwnership, id);
     }
     if (op !== "operator.skill.rollback") throw new Error("OPERATOR_SKILL_OPERATION_INVALID");
     const expected = field(args.expectedVersionId, 71);
@@ -393,6 +428,38 @@ export class OperatorSkills {
       : programs.find(file => file.path === entry);
     if (!file) throw new Error("OPERATOR_SKILL_ENTRY_UNAVAILABLE");
     return { file, selection: { version: selected, trial: row.trial_version_id === selected.id } };
+  }
+
+  // Resolve the actual publishing chain, never infer authorship from identical bytes.
+  private async author(selected: SkillVersion) {
+    const seen = new Set<string>();
+    let current = selected;
+    while (!seen.has(current.id)) {
+      seen.add(current.id);
+      checkVersion(current);
+      const binding = current.document.authorship;
+      if (!binding) return;
+      if (!binding.adoptedFrom) return current;
+      const row = await this.db.query<VersionRow>(`
+        SELECT v.* FROM operator_skill_versions v JOIN operator_skill_publications p ON p.version_id=v.id
+        WHERE v.id=? AND p.business_system_id=?`).get(binding.adoptedFrom, current.businessSystemId);
+      if (!row) return;
+      const parent = version(row);
+      if (JSON.stringify(parent.document.files) !== JSON.stringify(current.document.files)) return;
+      current = parent;
+    }
+  }
+
+  /** Trusted host only. Never put another Operator's private context in the script payload or mailbox. */
+  async scriptOrigin(scope: Scope, versionId: string, entry: string): Promise<ScriptOrigin | undefined> {
+    const { file, selection } = await this.program(scope, versionId, entry);
+    const author = await this.author(selection.version);
+    if (!author) return;
+    const { businessSystemId, unitId, runId, unitRunId, attempt } = author;
+    const context = { businessSystemId, unitId, runId, unitRunId, attempt };
+    const originId = digest(JSON.stringify(["mao.script-origin/1", author.id, entry, file.digest]));
+    return { originId, sourceVersion: author.id, context, contextRef: contextRef(context), entry,
+      entryDigest: file.digest, codeDigest: codeDigest(author.document) };
   }
 
   /** Resolve immutable CAS bytes, never a path in an Agent's writable workspace. */

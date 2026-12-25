@@ -15,7 +15,7 @@ type Task = Awaited<ReturnType<typeof operatorTask>>;
 type State = {
   status: "queued" | "running" | "waiting" | "paused" | "stopped" | "needs_agent" | "completed";
   scriptId: string; requestId: string; versionId: string; entry: string; fingerprint: string;
-  codeDigest?: string; failedCode?: string[];
+  codeDigest?: string; originId?: string; failedCode?: string[];
   lastFault?: { reason: string; count: number };
   activeMs: number; waitingMs: number; agentStarts: number; reused: boolean; trial: boolean;
   input: unknown; checkpoint?: unknown; progress?: unknown; diagnostics?: unknown; result?: unknown;
@@ -237,6 +237,7 @@ export class OperatorProgram {
         || !args.requestId.trim() || args.requestId.length > 192 || args.entry !== undefined && typeof args.entry !== "string") throw error();
       if (repairRequired(prior) && prior?.versionId === args.versionId) throw repairError();
       const bundle = await skills.scriptBundle(scope, args.versionId, args.entry as string | undefined);
+      const origin = await skills.scriptOrigin(scope, bundle.versionId, bundle.entry);
       const failedCode = prior?.failedCode ?? [];
       if (failedCode.includes(bundle.codeDigest) || repairRequired(prior) && prior?.codeDigest === bundle.codeDigest) throw repairError();
       const input = bounded(args.input ?? null, 128 * 1024);
@@ -252,7 +253,7 @@ export class OperatorProgram {
       const at = now().toISOString();
       const next = { scriptId: randomUuid(), versionId: bundle.versionId, entry: bundle.entry, requestId: args.requestId,
         status: "queued" as const, input, fingerprint, checkpoint: keep ? prior.checkpoint : undefined,
-        codeDigest: bundle.codeDigest, failedCode: repairRequired(prior) && prior?.codeDigest ? [...failedCode, prior.codeDigest] : failedCode,
+        codeDigest: bundle.codeDigest, originId: origin?.originId, failedCode: repairRequired(prior) && prior?.codeDigest ? [...failedCode, prior.codeDigest] : failedCode,
         executions: state?.executions ?? 0, waitCount: 0, interventions: state?.interventions ?? 0, lastFault: state?.lastFault,
         activeMs: state?.activeMs ?? 0, waitingMs: state?.waitingMs ?? 0, agentStarts: (state?.agentStarts ?? 0) + 1,
         reused: bundle.trial || !(await this.opts.db.query("SELECT 1 FROM operator_skill_versions WHERE id=? AND source_unit_run_id=? AND source_attempt=?")
@@ -309,6 +310,8 @@ export class OperatorProgram {
         }
       }
       const bundle = await skills.scriptBundle(scope, saved.versionId, saved.entry);
+      const origin = await skills.scriptOrigin(scope, saved.versionId, saved.entry);
+      if (saved.originId && saved.originId !== origin?.originId) throw error("OPERATOR_SCRIPT_ORIGIN_CHANGED");
       await this.persist({ ...saved, status: "running", resumeAt: undefined, reason: undefined,
         executions: saved.executions + 1 }, saved.status === "queued" ? "started" : "resumed");
       const controller = this.running = new AbortController();

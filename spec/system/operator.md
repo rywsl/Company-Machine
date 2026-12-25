@@ -90,6 +90,8 @@
 
 `script.readInput()` 读取运行身份、任务、参数和断点。最终输出由 `script.finish` 写入，状态为 `completed`、`waiting`、`retrying`、`needs_agent` 或 `failed`。断点限 512 KiB，进度限 8 KiB，参数和结果各限 128 KiB。较大内容用 `script.writeChunks` 分片，每片至多 512 KiB，按所属工位运行记录摘要和大小，读取时校验。平台仅在运行诊断的 `programHistory` 中展示执行版本、状态、尝试、等待与介入计数等运行信息，不返回脚本输入、断点内容或文件。
 
+新版本由受信的工位邮箱把业务、工位、运行、UnitRun 和尝试号组成的上下文摘要写入版本文档。同一上下文重复保存幂等，不同上下文独立编写相同文件保留各自版本。采用时固定上游版本引用。宿主逐层核对版本、发布范围及完整文件清单，以原始修订、入口及其文件摘要确定脚本编写来源。重命名采用方的技能不改变归责。没有可信编写来源的旧脚本不得再次发布或采用。不会向采用方的脚本注入原作者的运行上下文。
+
 程序快照按 UnitRun 和尝试编号索引。脚本与模型使用同一领取权和不同的邮箱目录。交接时先关闭模型邮箱，排队中的旧请求不能取得程序的交付权限。脚本进程不继承模型凭据。脚本接管后按工位运行条件在本机或独立容器启动，同步和异步控制面执行相同协议。
 
 Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可为 `artifact` 或 `material`，省略时按 `material` 处理。来源证明关联 Machine、可选 Operator、`runId`、`unitRunId`、`attempt`、`callId`，并按实际来源附带 `revisionId` 与 `ownershipDigest`。
@@ -150,6 +152,8 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 数值不合格返回 `quality-number-failed`。缺少、拒绝或失效的独立回执分别对应 `independent-review-required`、`independent-review-rejected`、`independent-review-invalid`。创建运行时如质检配置失效，返回 `BUSINESS_RUN_CONTRACT_INVALID`，连线记录配置故障，不要求补充运行参数。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-skills.test.ts#script authorship binds the writing attempt and follows published copies across distinct entries`
 
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on SQLite`
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on async SQLite`

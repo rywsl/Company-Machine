@@ -94,6 +94,13 @@ test("an Operator writes independent skills, verifies Bun use on real business o
     expect(await skills.mailbox({ ...scope, businessSystemId: unrelated.id }, "operator.skill.catalog", {}, verify, redact)).toEqual([]);
     expect(await skills.mailbox(scope, "operator.skill.adopt", { versionId: selected.id }, verify, redact)).toMatchObject({ saved: true, activeVersionId: null });
     expect((await skills.list(scope)).heads).toMatchObject([{ versionId: null }]);
+    const adopted = (await skills.list(scope)).versions[0];
+    await store.db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,attempt,created_at,updated_at) VALUES(?,?,?,'running',1,?,?)")
+      .run(scope.unitRunId, scope.runId, scope.unitId, store.timestamp(), store.timestamp());
+    await skills.select(scope, false);
+    expect(await skills.scriptOrigin(scope, adopted.id, "render.ts")).toMatchObject({
+      sourceVersion: selected.id, context: { businessSystemId: source.id, unitId: unit.id, runId: selected.runId, unitRunId: selected.unitRunId },
+    });
   } finally {
     await coordinator.close();
     await app.shutdown();
@@ -533,4 +540,43 @@ test("ACP trial completion needs the matching tool call and a successful busines
     store.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("script authorship binds the writing attempt and follows published copies across distinct entries", async () => {
+  const { skills, store, run, save, finish, close } = programFixture();
+  try {
+    const author = run("a7");
+    await skills.select(author, false);
+    const first = await save(author, 1);
+    expect(await save(author, 1)).toBe(first);
+    const original = await skills.scriptOrigin(author, first, "main.ts");
+    expect(original).toMatchObject({ context: author, sourceVersion: first, entry: "main.ts" });
+    expect((await skills.scriptOrigin(author, first, "lib/value.ts"))?.originId).not.toBe(original!.originId);
+    const trial = run("verify-a7");
+    await skills.select(trial, false);
+    await skills.recordScriptUse(trial, first, "main.ts", true);
+    await finish(trial, true);
+    await skills.publish(author, first, "business");
+    const later = run("a9");
+    await skills.select(later, false);
+    const sameBytes = await save(later, 1);
+    expect(sameBytes).not.toBe(first);
+    expect((await skills.scriptOrigin(later, sameBytes, "main.ts"))?.context).toEqual(later);
+    const adopter = { ...run("adoption"), unitId: "B" };
+    store.db.query("UPDATE unit_runs SET unit_id=? WHERE id=?").run(adopter.unitId, adopter.unitRunId);
+    await skills.select(adopter, false);
+    const adopt = async () => (await skills.mailbox(adopter, "operator.skill.adopt",
+      { versionId: first, key: "renamed", authorship: { context: "injected" } }, async () => {}, s => s) as {versionId:string}).versionId;
+    const copy = await adopt();
+    expect(copy).not.toBe(first);
+    expect(await adopt()).toBe(copy);
+    expect(await skills.scriptOrigin(adopter, copy, "main.ts")).toEqual(original);
+    const edit = await save(adopter, 2);
+    expect((await skills.scriptOrigin(adopter, edit, "main.ts"))?.context).toEqual(adopter);
+    expect(JSON.stringify(await skills.mailbox(adopter, "operator.skill.catalog", {}, async () => {}, s => s))).not.toContain(original!.contextRef);
+    store.db.query("UPDATE operator_skill_versions SET source_run_id='a9' WHERE id=?").run(first);
+    await expect(skills.scriptOrigin(adopter, copy, "main.ts")).rejects.toThrow("OPERATOR_SKILL_CONTEXT_MISMATCH");
+    store.db.query("DELETE FROM operator_skill_publications WHERE version_id=?").run(first);
+    expect(await skills.scriptOrigin(adopter, copy, "main.ts")).toBeUndefined();
+  } finally { close(); }
 });
