@@ -222,6 +222,12 @@ test("window semantics preserve model indices and conflicts without granting inp
   expect(result).toMatchObject({objects:[{ref:"r1",role:"button",can_act:false},{role:"button"},
     {source:"window",role:"textbox",can_act:false,conflict:true},{source:"window",role:"listbox",can_act:false,enabled:false}]});
   expect(page.objects[0].role).toBe("unknown");
+  const compact=mergeDesktopControls({objects:[
+    {role:"button",ref:"r2",source:"vision",inferred:false,interacted:false,group:0,sources:[],can_act:false},
+    {role:"label",ref:"r3",source:"vision",inferred:true,interacted:false,group:1,sources:[2],can_act:false},
+  ]},[{role:"list",box:[1,2,20,22],enabled:true}]) as {objects:object[]};
+  expect(compact.objects[0]).toEqual({role:"button",ref:"r2",source:"vision",can_act:false});
+  expect(compact.objects[1]).toMatchObject({ref:"r3",sources:[2],inferred:true,group:1});
 });
 
 if (process.platform==="win32" && process.env.MAO_CROSSDESK_TEST_HOST && process.env.MAO_CROSSDESK_TEST_WINDOW &&
@@ -308,5 +314,84 @@ if (process.platform==="win32" && process.env.MAO_CROSSDESK_TEST_HOST && process
       if(child.exitCode===null)child.kill();
       await child.exited;
     }
+  });
+}
+
+test("signed host upgrades preflight before activation and only fall back to a freshly authorized digest",{timeout:30000},async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-channel-check-"));
+  const keys=generateKeyPairSync("ed25519",{publicKeyEncoding:{type:"spki",format:"pem"},privateKeyEncoding:{type:"pkcs8",format:"pem"}});
+  const good=new TextEncoder().encode("working");
+  const broken=new TextEncoder().encode("failing");
+  const release=(sequence:number,bytes:Uint8Array,fallbackDigest?:string):HostRelease=>({
+    component:"host",platform:process.platform,arch:process.arch,version:String(sequence),source:"a".repeat(40),
+    protocol:crossDeskProtocol,digest:digestBytes(bytes),size:bytes.length,channel:{sequence,expiresAt:new Date(Date.now()+60000).toISOString(),
+      ...(fallbackDigest && {fallbackDigest})},
+  });
+  const first=release(1,good);
+  let manifest=first,bytes=good,invalid=false,checks=0;
+  const service=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
+    const url=new URL(req.url);
+    if(url.pathname==="/manifest"){
+      const signature=sign(null,canonicalBytes(manifest),createPrivateKey(keys.privateKey)).toString("base64");
+      return Response.json({manifest,signature:invalid?"invalid":signature,url:url.origin+"/host?ephemeral=1"});
+    }
+    return new Response(bytes);
+  }});
+  const settings=()=>({cache:root,key:keys.publicKey,manifest:service.url.origin+"/manifest",requireChannel:true});
+  const channel=()=>new CrossDeskRelease(settings,async path=>{
+    checks++;
+    if(await Bun.file(path).text()!=="working")throw Error("failed health");
+  });
+  try{
+    const active=await channel().enable();
+    expect(checks).toBe(1);
+    manifest=release(2,broken,first.digest);bytes=broken;
+    expect(await channel().enable()).toBe(active);
+    expect(checks).toBe(3);
+    manifest=first;bytes=good;
+    await expect(channel().enable()).rejects.toMatchObject({code:"CROSSDESK_RELEASE_INVALID"});
+    manifest=release(2,good);
+    await expect(channel().enable()).rejects.toMatchObject({code:"CROSSDESK_RELEASE_INVALID"});
+    manifest=release(3,broken,first.digest);invalid=true;
+    await expect(channel().enable()).rejects.toMatchObject({code:"CROSSDESK_RELEASE_INVALID"});
+    invalid=false;manifest.channel!.expiresAt=new Date(0).toISOString();
+    await expect(channel().enable()).rejects.toMatchObject({code:"CROSSDESK_RELEASE_INVALID"});
+    delete manifest.channel;
+    await expect(channel().enable()).rejects.toMatchObject({code:"CROSSDESK_RELEASE_INVALID"});
+    expect(checks).toBe(3);
+    manifest=release(3,broken);bytes=broken;
+    await expect(channel().enable()).rejects.toMatchObject({code:"CROSSDESK_RELEASE_INVALID"});
+    expect(checks).toBe(4);
+    expect(await Bun.file(active).text()).toBe("working");
+    expect(await Bun.file(join(root,"channel.sqlite")).text()).not.toContain("ephemeral");
+  }finally{await service.stop(true);rmSync(root,{recursive:true,force:true,maxRetries:5});}
+});
+
+if(process.env.MAO_CROSSDESK_PREFLIGHT_HOST){
+  test("the distribution binary can pass preflight without opening a desktop session",{timeout:10000},async()=>{
+    const {preflightHost}=await import("../src/crossdesk-release");
+    const signal=new AbortController().signal;
+    await preflightHost(process.env.MAO_CROSSDESK_PREFLIGHT_HOST!,signal);
+    if(process.env.MAO_CROSSDESK_CANDIDATE_MANIFEST){
+      const raw=await Bun.file(process.env.MAO_CROSSDESK_CANDIDATE_MANIFEST).text();
+      const manifest=JSON.parse(raw);
+      expect(new TextDecoder().decode(canonicalBytes(manifest))).toBe(raw);
+      const keys=generateKeyPairSync("ed25519",{publicKeyEncoding:{type:"spki",format:"pem"},privateKeyEncoding:{type:"pkcs8",format:"pem"}});
+      const signature=sign(null,canonicalBytes(manifest),createPrivateKey(keys.privateKey)).toString("base64");
+      const root=mkdtempSync(join(tmpdir(),"crossdesk-release-check-"));
+      const service=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+        const url=new URL(req.url);
+        if(url.pathname==="/manifest")return Response.json({manifest,signature,url:url.origin+"/component"});
+        return new Response(await Bun.file(process.env.MAO_CROSSDESK_PREFLIGHT_HOST!).arrayBuffer());
+      }});
+      try {
+        const {hostRelease}=await import("../src/crossdesk-release");
+        const key=join(root,"public.pem");
+        writeFileSync(key,keys.publicKey);
+        const installed=await hostRelease(root,{MAO_CROSSDESK_PUBLIC_KEY:key,MAO_CROSSDESK_MANIFEST:service.url.origin+"/manifest"}).enable();
+        expect(digestBytes(new Uint8Array(await Bun.file(installed).arrayBuffer()))).toBe(manifest.digest);
+      } finally {await service.stop(true);rmSync(root,{recursive:true,force:true,maxRetries:5});}
+    }
+    if(process.env.MAO_CROSSDESK_TEST_HOST)await expect(preflightHost(process.env.MAO_CROSSDESK_TEST_HOST,signal)).rejects.toThrow();
   });
 }

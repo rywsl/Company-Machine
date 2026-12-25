@@ -69,7 +69,16 @@ export function mergeDesktopControls(page:object,controls:ControlGeometry[]) {
       objects.push({...control,source:"window",can_act:false,...(candidates.length && {conflict:true})});
     }
   }
-  return {...page,objects};
+  // A full MCU page repeats these optional defaults for every unannotated region.
+  // Preserve indices, references, role, source and every non-default fact.
+  const compact=objects.map(row=>{
+    const r=row as {source?:string;sources?:number[];group?:number;inferred?:boolean;interacted?:boolean};
+    if(r.source!=="vision" || !Array.isArray(r.sources) || r.sources.length || r.group!==0 ||
+       r.inferred!==false || r.interacted!==false) return row;
+    const {sources,group,inferred,interacted,...result}=r;
+    return result;
+  });
+  return {...page,objects:compact};
 }
 
 function textDriver(driver:Driver,desktop:DesktopBinding,target:Target,access:TextInputPolicy,

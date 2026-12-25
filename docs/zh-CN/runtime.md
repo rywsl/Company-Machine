@@ -35,6 +35,8 @@ Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己�
 
 管理员须配置 `MAO_CROSSDESK_MANIFEST` 和 `MAO_CROSSDESK_PUBLIC_KEY`。前者是 HTTPS 清单地址，后者是本机受信任的 Ed25519 公钥 PEM 文件路径。清单外层含 manifest、signature 和 url。签名覆盖规范 JSON 编码的 manifest，使用标准 Base64。manifest 包含 component 为 host、platform 为 win32、arch、version、source 对应的完整提交号、protocol 为 mao.crossdesk.local/1、size 字节数和以 sha256: 为前缀的 digest。url 可以是临时的 S3 或 COS 地址。仅回环测试允许 HTTP。请勿部署测试宿主或将私钥放到工作台。
 
+服务端要求清单内含已签名的 `channel` 对象。把 `sequence` 设置为递增正整数，`expiresAt` 使用 UTC 到期时间。需要允许回退时，将上一获准版本的完整摘要写入 `fallbackDigest`。更新清单或延长有效期都要增加序号并重新签名。MAO 在启用时运行无控制权的 `--self-test`。仅在当前签名授权时才会回退到已通过体检的缓存版本。测试版不能用作发行程序。
+
 本版只支持能在后台绘制并接受窗口消息的应用。需要全局鼠标、粘贴板、系统热键或切换工作区的操作不在此范围。宿主默认不接受 Agent 写入。部署方接入受信 MCU 运行时并获得本机确认后才能启用。
 
 宿主可将 `crossDeskMcu({createHost, authorize, events})` 作为 `desktopRuntime` 传入服务。`createHost` 用受信的 MCU V6.2 入口 `createMaoV62Host(native, connect)` 和已核准的本机库创建宿主。默认只观察。工位对 `desktop.local` 调用 `mcu.observe`，需要完整控件清单时使用 `includePage: true`。结构信息可以指示控件位置，无法据此认定该控件可操作。
