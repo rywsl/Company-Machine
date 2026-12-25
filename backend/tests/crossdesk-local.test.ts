@@ -159,13 +159,13 @@ import type { DesktopBinding } from "../src/crossdesk-local";
 
 test("desktop takeover invalidates the old MCU source and requires a new observation before agent input", async () => {
   const clock = new FakeClock();
-  let epoch=1, frame=0, changed=false, revoked=0;
+  let epoch=1, frame=0, changed=false, revoked=0,controls=false;
   const ops:string[]=[];
   const send:DesktopCommand = async (op,args)=>{
     if(op==="bind")expect(args.agent).toBe(true);
     if(op==="grant"||op==="pause"){epoch++;frame=0;}
     ops.push(op + (args.actor ? "."+args.actor:""));
-    if(op==="capture")return {ok:true,epoch,width:1,height:1,pixels:changed?"AAAAAA==":"AQIDAA==",frame:++frame,format:"bgrx32"};
+    if(op==="capture")return {ok:true,epoch,width:1,height:1,...(controls && {elements:[{role:"button",box:[0,0,1,1],enabled:true}]}),pixels:changed?"AAAAAA==":"AQIDAA==",frame:++frame,format:"bgrx32"};
     return {ok:true,epoch};
   };
   const desktop=new LocalDesktop({enable:async()=>"signed",disable(){}},()=>({
@@ -185,6 +185,9 @@ test("desktop takeover invalidates the old MCU source and requires a new observa
     await expect(agent.dispatch(packet,()=>{})).rejects.toMatchObject({code:"CROSSDESK_UNAVAILABLE"});
     const input=(await agent.read()).input;
     expect([...input.rgb]).toEqual([3,2,1]);
+    controls=true;
+    await expect(agent.dispatch(packet,()=>{})).rejects.toMatchObject({code:"CROSSDESK_UNAVAILABLE"});
+    await agent.read();
     changed=true;
     await expect(agent.dispatch(packet,()=>{})).rejects.toMatchObject({code:"CROSSDESK_UNAVAILABLE"});
     await agent.read();
@@ -206,3 +209,104 @@ test("desktop takeover invalidates the old MCU source and requires a new observa
     expect(ops.filter(op=>op==="input.agent")).toHaveLength(1);
   }finally{await desktop.disable();runtime.close();}
 });
+
+import { pathToFileURL } from "node:url";
+import { ManagedDatabase } from "../src/sqlite";
+import { PerceptionEventService,SyncPerceptionEventStore } from "../src/perception-events";
+import { crossDeskMcu,mergeDesktopControls } from "../src/crossdesk-mcu";
+
+test("window semantics preserve model indices and conflicts without granting input",()=>{
+  const page={objects:[{box:[10,10,50,40],role:"unknown",ref:"r1"},{box:[60,20,80,40],role:"button"}]};
+  const result=mergeDesktopControls(page,[{role:"button",box:[11,10,50,40],enabled:true},
+    {role:"textbox",box:[60,20,80,40],enabled:true},{role:"listbox",box:[120,20,180,100],enabled:false}]);
+  expect(result).toMatchObject({objects:[{ref:"r1",role:"button",can_act:false},{role:"button"},
+    {source:"window",role:"textbox",can_act:false,conflict:true},{source:"window",role:"listbox",can_act:false,enabled:false}]});
+  expect(page.objects[0].role).toBe("unknown");
+});
+
+if (process.platform==="win32" && process.env.MAO_CROSSDESK_TEST_HOST && process.env.MAO_CROSSDESK_TEST_WINDOW &&
+    process.env.MAO_MCU_TEST_MODULE && process.env.MAO_MCU_TEST_LIBRARY && process.env.MAO_MCU_TEST_ORT) {
+  test("the native MCU model observes an authorized CrossDesk window and retains geometric controls",{timeout:50000},async()=>{
+    const {createMaoV62Host}=await import(pathToFileURL(process.env.MAO_MCU_TEST_MODULE!).href);
+    const child=Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW!],{stdin:"ignore",stdout:"pipe",stderr:"inherit"});
+    const [hwnd,pid,created]=new TextDecoder().decode((await child.stdout.getReader().read()).value).trim().split(" ");
+    const operations:string[]=[];
+    const desktop=new LocalDesktop({enable:async()=>process.env.MAO_CROSSDESK_TEST_HOST!,disable(){}},path=>{
+      const pipe=startCrossDesk(path);
+      return {...pipe,send:(op,args)=>{
+        operations.push(op);
+        return pipe.send(op,op==="bind"?{...args,window:{hwnd:Number(hwnd),pid:Number(pid),created}}:args);
+      }};
+    });
+    const db=new ManagedDatabase(":memory:");
+    const journal=mkdtempSync(join(tmpdir(),"mao-crossdesk-native-"));
+    let approved=false;
+    const runtime=desktop.bindRuntime(crossDeskMcu({
+      approval:{approve:async()=>approved},
+      events:new PerceptionEventService(new SyncPerceptionEventStore(db)),
+      createHost:connect=>createMaoV62Host({library:process.env.MAO_MCU_TEST_LIBRARY,runtime:process.env.MAO_MCU_TEST_ORT,
+        threads:2,v6:{authorized:(_ticket:unknown,mode:string)=>mode==="read"}},connect),
+      authorize:async scope=>["reader","writer"].includes(scope.unitId)?{
+        ...(scope.unitId==="writer" && {text:{
+          journalPath:join(journal,"segment.sqlite"),existing:false,
+          approve:step=>step.target==="fixture" && step.text==="中文",
+          current:()=>child.exitCode===null && Number(pid)===child.pid && approved,
+          inspect:async frame=>{
+            const pixel=[...frame.input.rgb.slice(0,3)].join(",");
+            const same=Number(pid)===child.pid && child.exitCode===null && frame.input.width===320 &&
+              frame.input.height===160 && ["18,99,201","120,150,34"].includes(pixel);
+            return {id:"fixture",revision:1,visible:same,enabled:same,unique:same,unoccluded:same,
+              focused:same && desktop.controlStatus()==="agent",state:pixel,effectObserved:pixel==="120,150,34"};
+          },
+        }}),
+        taskRevision:1,isolationDomain:"test",budget:{maxLeaseDurationMs:30000,maxNewTokensPerDecision:16000,
+          maxVisualTokensPerMinute:0,maxImagesPerDecision:0,maxImagesPerMinute:0,maxCaptureRate:20,maxInferenceRate:20,
+          maxGpuMemoryBytes:0,maxRetainedEvidenceBytes:2048,maxTaskCost:20},
+      }:undefined,
+    }));
+    try{
+      await desktop.enable();
+      const caller={businessSystemId:"app",projectId:"test",unitRunId:"test",runId:"test",unitId:"reader",attempt:1};
+      const request={op:"observe",surfaceId:"desktop.local",consistency:"fresh",includePage:true,timeoutMs:8000,
+        perception:{mode:"on_demand",purpose:"test"}};
+      await expect(runtime.invoke({...caller,unitId:"unrelated"},request,()=>true)).rejects.toThrow();
+      const response=await runtime.invoke(caller,request,()=>true);
+      expect(response.status).toBe("ok");
+      expect(response.sourceSequence).toBeGreaterThan(0);
+      expect(response.page).toMatchObject({width:320,height:160});
+      const objects=(response.page as {objects:Array<Record<string,unknown>>}).objects;
+      expect(objects.some(o=>o.role==="button" && o.can_act===false)).toBe(true);
+      expect(JSON.stringify(response)).not.toContain("private label");
+      expect(operations.filter(op=>op==="input"||op==="grant")).toEqual([]);
+      await runtime.invoke(caller,{op:"stop",surfaceId:"desktop.local",leaseId:response.leaseId},()=>true);
+      const writer={...caller,unitId:"writer",unitRunId:"authorized"};
+      const observed=await runtime.invoke(writer,{...request,includePage:false},()=>true);
+      const execute=(view:Record<string,unknown>)=>runtime.invoke(writer,{op:"execute",surfaceId:"desktop.local",leaseId:view.leaseId,
+        plan:{scope:view.scope,basis:view.decision,planId:"type_test",maxSteps:1,deadlineMs:8000,onUnexpected:"pause",
+          preconditions:[],invalidationConditions:[],deferredPolicy:{maxDeferredSteps:0,maxDeferredDurationMs:0,maxVerificationDistance:0},
+          steps:[{actionId:"type_text",kind:"type",target:"fixture",text:"中文",risk:"low",
+            verify:{mode:"effect",conditions:[{kind:"state_equals",target:"fixture",value:"120,150,34"}]}}]}},()=>true);
+      await expect(execute(observed)).rejects.toMatchObject({code:"EXECUTION_AUTHORITY_DENIED"});
+      expect(operations.filter(op=>op==="input" || op==="grant")).toEqual([]);
+      approved=true;
+      const live=await runtime.invoke(writer,{op:"observe",surfaceId:"desktop.local",leaseId:observed.leaseId,
+        consistency:"fresh",includePage:false,timeoutMs:8000},()=>true);
+      const executed=await execute(live);
+      expect({executed,operations}).toMatchObject({executed:{status:"completed"}});
+      expect(operations.filter(op=>op==="input")).toHaveLength(1);
+      expect([...(await desktop.frame()).pixels.slice(0,3)]).toEqual([34,150,120]);
+      const tab=desktop.tab()!;
+      const current=async()=>true;
+      const {token}=await desktop.claim(tab.accountId,tab.id,current);
+      await expect(runtime.invoke(writer,{op:"observe",surfaceId:"desktop.local",leaseId:live.leaseId},current)).rejects.toThrow();
+      await desktop.finishControl(tab.accountId,tab.id,token,"handback",current);
+    } finally {
+      await runtime.close();
+      await desktop.disable();
+      db.close();
+      rmSync(journal,{recursive:true,force:true,maxRetries:5});
+      if(child.exitCode===null)child.kill();
+      await child.exited;
+    }
+  });
+}

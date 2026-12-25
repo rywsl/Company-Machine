@@ -17,6 +17,10 @@ Administrators set `MAO_CROSSDESK_MANIFEST` to the HTTPS manifest endpoint and `
 
 Only compatible windows supporting background rendering and window messages are covered. Global input, clipboard access and workspace switching are unavailable. Agent input requires both local consent and a trusted MCU runtime binding.
 
+A host can pass `crossDeskMcu({createHost, authorize, events})` as `desktopRuntime`. In `createHost`, call the trusted MCU V6.2 entry point `createMaoV62Host(native, connect)` with approved local libraries. Observation is the default. Use `mcu.observe` on `desktop.local` and request `includePage: true` when a full list is needed. Control geometry alone grants no action rights.
+
+Low-risk text entry needs a separate `approval` and a per-application `text` policy with focus and target checks, allowed text, independent effect verification and a persistent journal path. Advance taskRevision whenever this policy changes. Use manual control when the prerequisites are missing. Observe afresh after takeover or reconnection.
+
 ## Inside services
 
 An administrator registers trusted services in `capabilities/inside.json` under the factory root. Discovery and child processes stay off until an Operator is assigned a plan. Replace the example IDs, source reference, loopback endpoint and operation names with real values. Keep credentials out of this file.

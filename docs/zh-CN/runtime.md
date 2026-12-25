@@ -37,6 +37,10 @@ Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己�
 
 本版只支持能在后台绘制并接受窗口消息的应用。需要全局鼠标、粘贴板、系统热键或切换工作区的操作不在此范围。宿主默认不接受 Agent 写入。部署方接入受信 MCU 运行时并获得本机确认后才能启用。
 
+宿主可将 `crossDeskMcu({createHost, authorize, events})` 作为 `desktopRuntime` 传入服务。`createHost` 用受信的 MCU V6.2 入口 `createMaoV62Host(native, connect)` 和已核准的本机库创建宿主。默认只观察。工位对 `desktop.local` 调用 `mcu.observe`，需要完整控件清单时使用 `includePage: true`。结构信息可以指示控件位置，无法据此认定该控件可操作。
+
+低风险文本输入需要另行提供 `approval` 和应用专用的 `text` 策略，包括目标检查、当前焦点、允许的文本、独立效果回读和持久日志路径。变更策略须提升 taskRevision。没有这些条件时请使用人工接管。每次接管或重新共享后要重新观察。
+
 ## Inside 接口
 
 管理员在工厂目录的 `capabilities/inside.json` 中登记可信服务。没有登记或工位没有分配时，不会查找服务或启动子进程。下面的示例只授予某个已发布主 Machine 的两项读取操作。把业务、工位、Machine、源码引用、回环地址和操作名替换为实际值。不要在清单中存放密钥。

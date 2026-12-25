@@ -5,14 +5,18 @@ import type { BrowserInput } from "./managed-browser";
 
 const unavailable = () => new FactoryError("CROSSDESK_UNAVAILABLE", "此桌面连接已失效或未获授权");
 const accountId = "::mao-desktop";
-type Reply = { ok:boolean; epoch:number; writer?:string; frame?:number; format?:string; width?:number; height?:number; pixels?:string };
-export type DesktopFrame = { width:number; height:number; frame:number; pixels:Uint8Array; generation:string };
+export type ControlGeometry={role:string;box:number[];enabled:boolean};
+type Reply = { elements?:unknown; ok:boolean; epoch:number; writer?:string; frame?:number; format?:string; width?:number; height?:number; pixels?:string };
+export type DesktopFrame = { elements?:ControlGeometry[]; width:number; height:number; frame:number; pixels:Uint8Array; generation:string };
 export type DesktopCommand = (op:string, args:Record<string,unknown>) => Promise<Reply>;
 type Agent = { id: string; generation: string; epoch: number; live: () => Promise<boolean>; revoke: () => void };
+export type DesktopObservation={input:{width:number;height:number;rgb:Uint8Array};sourceSequence:number;sourceGeneration:string;
+  independent:true;elements:ControlGeometry[]};
 export type DesktopBinding = {
+  observe(generation:string,epoch:number,live:()=>Promise<boolean>):Promise<DesktopObservation>;
   source: () => {surfaceId:string; sourceGeneration:string; controlDomain:string; authorityEpoch:number} | undefined;
   open: (generation:string, authorityEpoch:number, live:()=>Promise<boolean>, revoke:()=>void) => Promise<{
-    read(): Promise<{input:{width:number;height:number;rgb:Uint8Array}; sourceSequence:number; sourceGeneration:string; independent:true}>;
+    read(): Promise<DesktopObservation>;
     dispatch(input:BrowserInput, beforeInput:()=>void): Promise<boolean>;
     close():Promise<void>;
   }>;
@@ -123,6 +127,16 @@ export class LocalDesktop {
     return factory(this.applicationBinding());
   }
 
+  private observation(frame:DesktopFrame):DesktopObservation {
+    const {width,height,pixels,generation}=frame;
+    const rgb = new Uint8Array(width*height*3);
+    for (let i=0,j=0;i<pixels.length;i+=4) {
+      rgb[j++]=pixels[i+2]; rgb[j++]=pixels[i+1]; rgb[j++]=pixels[i];
+    }
+    return {input:{width,height,rgb},sourceSequence:++this.sourceSequence,sourceGeneration:generation,
+      independent:true,elements:frame.elements??[]};
+  }
+
   applicationBinding():DesktopBinding & {
     operate<T>(generation:string, authority:number, action:()=>Promise<T>):Promise<T>;
   } {
@@ -131,6 +145,14 @@ export class LocalDesktop {
       source: () => this.mode === "watch" && !this.handoff && this.tab() ? {
         surfaceId:"desktop.local", sourceGeneration:this.generation, controlDomain:"desktop.local", authorityEpoch:this.authority,
       } : undefined,
+      observe:(generation,epoch,live)=>this.serial(async()=>{
+        const active=()=>this.mode==="watch" && !this.handoff && !this.token && !this.agent &&
+          generation===this.generation && epoch===this.authority;
+        if (!active() || !await live() || !active()) throw unavailable();
+        const frame=await this.read(true);
+        if (!active() || !await live() || !active()) throw unavailable();
+        return this.observation(frame);
+      }),
       open: (generation,epoch,live,revoke)=>this.agentSession(generation,epoch,live,revoke),
       // Drain a dispatched application call before granting human or MCU input.
       // A pending takeover prevents new calls, including calls queued earlier.
@@ -157,7 +179,7 @@ export class LocalDesktop {
 
   private async agentSession(generation:string, epoch:number, live:()=>Promise<boolean>, revoke:()=>void) {
     const agent = {id:randomUuid(),generation,epoch,live,revoke};
-    let observation: {digest:string; width:number; height:number; until:number}|undefined;
+    let observation: {digest:string; controls:string; width:number; height:number; until:number}|undefined;
     const valid = () => this.agent === agent && generation === this.generation && epoch === this.authority
       && this.mode === "watch" && !this.handoff && !this.token;
     const verify = async () => {
@@ -190,14 +212,10 @@ export class LocalDesktop {
     return {
       read: () => this.serial(async () => {
         await verify();
-        const {width,height,pixels} = await this.read();
+        const frame = await this.read(true);
         await verify();
-        const rgb = new Uint8Array(width*height*3);
-        for (let i=0,j=0;i<pixels.length;i+=4) {
-          rgb[j++]=pixels[i+2]; rgb[j++]=pixels[i+1]; rgb[j++]=pixels[i];
-        }
-        observation = {digest:digestBytes(pixels),width,height,until:this.clock.monotonic()+3};
-        return { input:{width,height,rgb},sourceSequence:++this.sourceSequence, sourceGeneration:generation, independent:true as const };
+        observation = {digest:digestBytes(frame.pixels),controls:JSON.stringify(frame.elements),width:frame.width,height:frame.height,until:this.clock.monotonic()+3};
+        return this.observation(frame);
       }),
       dispatch: (input:BrowserInput,beforeInput:()=>void) => this.serial(async () => {
         await verify();
@@ -205,8 +223,8 @@ export class LocalDesktop {
         const proof = observation;
         observation = undefined;
         if (!proof || proof.until <= this.clock.monotonic()) throw unavailable();
-        const fresh = await this.read();
-        if (fresh.width!==proof.width || fresh.height!==proof.height || digestBytes(fresh.pixels)!==proof.digest) throw unavailable();
+        const fresh = await this.read(true);
+        if (JSON.stringify(fresh.elements)!==proof.controls || fresh.width!==proof.width || fresh.height!==proof.height || digestBytes(fresh.pixels)!==proof.digest) throw unavailable();
         await verify();
         if (proof.until <= this.clock.monotonic()) throw unavailable();
         beforeInput();
@@ -297,13 +315,25 @@ export class LocalDesktop {
     }
   }
 
-  private async read() {
-    const {width,height,pixels,frame,format} = await this.send("capture");
+  private async read(structure=false) {
+    const {width,height,pixels,frame,format,elements} = await this.send("capture",structure?{structure:true}:{});
     if (format!=="bgrx32" || !frame || !width || !height || !pixels || ![width,height,frame].every(Number.isSafeInteger)
         || width<1 || height<1 || width*height>16777216) throw unavailable();
     const bytes = Buffer.from(pixels,"base64");
     if (bytes.length !== width*height*4) throw unavailable();
-    return this.last = { width,height,frame,pixels:bytes,generation:this.generation };
+    const controls:ControlGeometry[]=[];
+    if (structure && elements!==undefined) {
+      if (!Array.isArray(elements) || elements.length>256) throw unavailable();
+      for (const item of elements) {
+        const box=item?.box;
+        if (!Array.isArray(box) || box.length!==4 || !box.every(Number.isSafeInteger) ||
+            box[0]<0 || box[1]<0 || box[2]<=box[0] || box[3]<=box[1] || box[2]>width || box[3]>height ||
+            !["button","textbox","combobox","listbox","list","tree","label"].includes(item.role) ||
+            typeof item.enabled!=="boolean") throw unavailable();
+        controls.push({role:item.role,box:[...box],enabled:item.enabled});
+      }
+    }
+    return this.last = { width,height,frame,pixels:bytes,generation:this.generation,...(structure && {elements:controls}) };
   }
 
   frame() {

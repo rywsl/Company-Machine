@@ -93,6 +93,8 @@
 - 实现：`backend/src/browser-workbench.ts#BrowserWorkbench`
 - 实现：`backend/src/browser-control.ts#BrowserControl`
 - 实现：`backend/src/crossdesk-release.ts#CrossDeskRelease`
+- 实现：`backend/src/crossdesk-mcu.ts#crossDeskMcu`
+- 实现：`backend/src/crossdesk-mcu.ts#mergeDesktopControls`
 - 实现：`backend/src/crossdesk-local.ts#LocalDesktop`
 - 实现：`backend/src/crossdesk-local.ts#startCrossDesk`
 - 实现：`backend/src/crossdesk-local.ts#desktopBitmap`
@@ -201,6 +203,10 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 人工接管先等待标签串行队列，确认后才签发租约。心跳每 8 秒续期，30 秒无续期即停写。导航、关闭、键鼠、中文输入、上传分块和弹窗答复都要持有效授权。失焦清理已按下的键鼠，隐藏、换页或断线撤回本连接的控制权并保留持久暂停。手势结束没有自动交还。重新接管后须明确交还，旧的 Agent 令牌始终失效。交还后重新取得标签控制权与业务效果核对是独立步骤，不能据此重放未知效果。
 
 本机 Windows 窗口的开关使用独立的管理员入口 `POST /api/v1/browser/desktop`，只接受布尔 enabled。要求有效来源并禁止邮箱请求。未开启时不访问制品源、缓存或宿主进程。宿主校验可信公钥对规范 JSON 清单的签名及系统、架构、协议、长度和摘要。并发开启合并，撤销使所有未完成的启动回调失效。启用后父子进程使用匿名管道，受控端在本机选择和确认单个窗口并能独立停止共享。断开、退出和进程重启不自动重新授权。
+
+使用 crossDeskMcu 时，授权回调绑定业务、工位、尝试、来源和权限代次。观察不申请输入。Windows 受控端按显式请求收集同进程可见子控件类型、相对位置和启用状态，最多 256 个。不查询控件名称、内容和系统句柄，不向 Agent 发布原始像素。密码输入框不进入控件列表，窗口图像仍可能包含敏感信息。仅同序号独立新鲜帧允许关联。交并比达到 0.8 且双向唯一的相容记录可补充视觉区域。歧义单列，保留模型下标，结构单独不能提供输入权。
+
+启用输入还要求宿主为目标提供持久日志、任务审批、单步低风险文本策略和独立目标检查。每个计划最多一条文本动作。仅在批准后进入目标复核才领取控制。检查版本、可见性、焦点、唯一性、遮挡及启用状态后，在输入边界再次检查控件几何和像素。效果证据要求相同目标修订的后续观测和宿主确认。此适配器不提供业务验收证明、拖放或高风险输入。宿主更新映射或操作许可必须推进任务修订。
 
 工作台不要求同时开启 Chrome。管理员连接按当前代次订阅已授权窗口，私人浏览器连接不发布桌面。画面使用 BGRX32 到 BMP 的局部适配，当前仅用于本机兼容窗口。手动输入沿用显式接管。可选的受信 `desktopRuntime` 为已授权 MCU 会话提供 RGB 观察、输入前复核和授权失效通知。未配置时仅开放人工操作。接管先冻结旧代，新输入需等待原生进程确认释放。Agent 每次发送前要有未消费、未过期且与当前内容一致的观察。输入已分发不代表业务成功。
 
@@ -326,6 +332,9 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 浏览器会话已撤销、Machine 授权已结束或检查点已变化时，原有会话和 Machine 错误继续生效。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/crossdesk-local.test.ts#window semantics preserve model indices and conflicts without granting input`
+- 验收：`backend/tests/crossdesk-local.test.ts#the native MCU model observes an authorized CrossDesk window and retains geometric controls`
 
 - 验收：`backend/tests/crossdesk-local.test.ts#desktop installation is opt-in, coalesced, pinned to the platform and cancelled by revocation`
 - 验收：`backend/tests/crossdesk-local.test.ts#a desktop-only workbench streams a real frame format, gates input on source confirmation and pauses on viewer loss`
