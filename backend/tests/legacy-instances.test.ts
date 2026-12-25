@@ -152,7 +152,7 @@ test("local reattachment requires a live supervisor for the exact generation and
     for (let i = 0; i < 100 && !existsSync(marker); i++) await new Promise(resolve => setTimeout(resolve, 25));
     expect(existsSync(marker)).toBe(true);
     const attached = await next.attach(spec);
-    expect(await attached.alive!()).toBe(true);
+    expect(await Promise.all([attached.alive!(),sandbox.alive!()])).toEqual([true,true]);
     await expect(next.attach({ ...spec, localLaunch: undefined })).rejects.toMatchObject({ code: "INSTANCE_UNCONFIRMED" });
     const wrong = await next.attach({ ...spec, localLaunch: { directory, generation: "wrong" } });
     await expect(Promise.resolve(wrong.alive!())).rejects.toMatchObject({ code: "INSTANCE_UNCONFIRMED" });
@@ -339,5 +339,65 @@ test("unstable residents retain their retry budget across generations and contro
     await Promise.all([first.close(), next.close()]);
     context.close();
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+import { compileResidentPolicy, residentRevision } from "../src/machine-lifecycle";
+
+const customPolicy = (facts:string) => ({mode:"custom",baseRef:residentRevision,mrl:
+  "module project.\nrel step(stage:string, hook:string, target:string, seconds:int).\n"+facts});
+
+test("resident MRL rejects missing, ambiguous, cyclic and over-budget checks before starting", async () => {
+  const hooks={ health:["health"] };
+  const start='step("attached","health","check_document",10).\n';
+  const end='step("check_document","health","probe",10).\n';
+  const policy=compileResidentPolicy(customPolicy(start+end),hooks);
+  expect(policy.revision).not.toBe(residentRevision);
+  expect(compileResidentPolicy({mode:"default"}).revision).toBe(residentRevision);
+  for(const facts of [start, end, start+start+end, start+'step("attached","health","probe",3).'+end,
+    start+'step("check_document","health","check_document",1).',
+    start+end+'step("check_unreachable","health","probe",1).',start+end.replace(",10",",0"),
+    start+end.replace(",10",",61"),start+end.replace("health","exec"),start+end.replace("probe","admit"),
+    start+end.replace(",10",",2+1"),start+end+'step("probe","health","ready",1).']) {
+    expect(()=>compileResidentPolicy(customPolicy(facts),hooks)).toThrow();
+  }
+  expect(()=>compileResidentPolicy({...customPolicy(start+end),baseRef:"unpublished"},hooks)).toThrow();
+  expect(await policy.run(async()=>true,async()=>false)).toMatchObject({action:"drain"});
+  expect(await policy.run(async()=>false,async()=>true)).toMatchObject({action:"drain"});
+  expect(policy.outcome("check_document","unknown")).toMatchObject({action:"inspect",owner:"foreman"});
+  expect(policy.disposition("stopped","unknown",false)).toMatchObject({action:"inspect",owner:"foreman"});
+  expect(policy.disposition("stopped","absent",false).action).toBe("retire");
+  expect(policy.disposition("running","absent",true).action).toBe("quarantine");
+});
+
+test("custom resident probes run before mandatory health and the policy revision is recorded", {timeout:30_000}, async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-resident-policy-"));
+  const marker=join(root,"checks.txt");
+  const context=Context.open(root);
+  const snapshot=await residentSnapshot([process.execPath,"-e","await Bun.sleep(60000)"]);
+  const runtime=snapshot.docs["Machine:toolbox@1"].spec.runtime;
+  const check=(stage:string)=>[process.execPath,"--no-env-file","-e",
+    "import {appendFileSync} from 'node:fs';appendFileSync("+JSON.stringify(marker)+","+JSON.stringify(stage)+")"];
+  runtime.health={probes:{document:check("doc "),tools:check("mcp ")},run:check("healthy")};
+  runtime.lifecycle=customPolicy('step("attached","document","check_tools",5).\nstep("check_tools","tools","probe",5).');
+  const instances=new Instances(context,snapshot,new LocalProvider());
+  try{
+    const result=await instances.reconcile();
+    if (!result.started.length) {
+      const row=instances.list()[0];
+      const logs=join(root,"instances",row.id,"logs");
+      const detail=await Promise.all(["attached","check_tools","health"].map(key=>Bun.file(join(logs,key+".stderr")).text().catch(()=>"absent")));
+      throw Error(JSON.stringify([result,row.error,detail]));
+    }
+    expect(result.started).toEqual([residentStation]);
+    expect(await Bun.file(marker).text()).toBe("doc mcp healthy");
+    const row=context.db.query("SELECT data FROM business_events WHERE type='instance.starting'").get();
+    expect(JSON.parse(row.data).policy).toBe(compileResidentPolicy(runtime.lifecycle,runtime.health.probes).revision);
+    expect(instances.ready(residentStation)).toBe(true);
+  }finally{
+    await instances.stop(residentStation);
+    await instances.close();
+    context.close();
+    rmSync(root,{recursive:true,force:true,maxRetries:5});
   }
 });

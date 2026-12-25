@@ -62,6 +62,24 @@ Foreman 在该 Operator 的 `metadata.capabilityPlan` 中配置 `{"editor.inspec
 
 看到 `reconciling` 时，请保留实例目录和日志，核对原执行主机、监督进程、运行配置及未完成的作业。此状态不能证明进程已经退出。旧版本的本机进程如果没有监督记录，不会自动接管或再启动一份。Windows 常驻主命令由系统作业对象管理。其他平台当前只能确认直接子进程的退出。
 
+常驻 Machine 可省略 runtime.lifecycle 使用默认策略。要在健康检查之前验证应用，先在 runtime.health.probes 中登记允许重复执行的只读探针，再将以下配置放在 runtime 下。每个 step 给出阶段、探针名、下一阶段和超时秒数。不得把有业务副作用的命令当成探针。
+
+```yaml
+instance: resident
+health:
+  probes:
+    project: ["check-project"]
+    catalog: ["check-tools"]
+lifecycle:
+  mode: custom
+  baseRef: "sha256:9ed7634576696e826f794f3a6f4d202b37d03878a34cd65af6e6ab173050a642"
+  mrl: |
+    module readiness.
+    rel step(stage:string, hook:string, target:string, seconds:int).
+    step("attached", "project", "check_tools", 15).
+    step("check_tools", "catalog", "probe", 10).
+```
+
 ## 本机运行
 
 在仓库根目录执行 `bun start`。首次启动在 `.factory` 初始化 SQLite、文件存储和本地保险箱，不安装浏览器驱动。已有 Web 构建时无需全量安装开发依赖。受限网络可以在启动前设置 `BUN_CONFIG_REGISTRY`。切换运行模式无需重新初始化数据。

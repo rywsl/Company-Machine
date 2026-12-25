@@ -1,0 +1,14 @@
+// Source state and result are observations. Only the host can act on them.
+module resident.
+@input rel observed(stage: string, outcome: string).
+@input rel disposition(intent: string, evidence: string, budget: string).
+rel next(action: string, owner: string, seconds: int).
+next("probe", "supervisor", 30) :- observed("attached", "ok").
+next("admit", "supervisor", 0) :- observed("probe", "ok").
+next("inspect", "foreman", 60) :- observed(_, "unknown").
+next("drain", "supervisor", 30) :- observed(_, "failed").
+next("drain", "supervisor", 30) :- observed(_, "cancelled").
+next("inspect", "foreman", 60) :- disposition(_, "unknown", _).
+next("retire", "supervisor", 0) :- disposition("stopped", "absent", _).
+next("backoff", "supervisor", 60) :- disposition("running", "absent", "open").
+next("quarantine", "foreman", 300) :- disposition("running", "absent", "spent").

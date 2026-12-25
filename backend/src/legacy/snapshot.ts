@@ -1,4 +1,5 @@
 import type { StateDatabase } from "../state-database";
+import { compileResidentPolicy } from "../machine-lifecycle";
 import { readConfiguredConstitutionAuthority } from "../constitution-authority";
 import { existsSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
@@ -31,6 +32,12 @@ export class Snapshot {
 
   constructor(readonly root: string, readonly epoch: string, readonly docs: Record<string, any>, readonly result: RegistryCheckResult,
     readonly registryCommit?: string) {
+    for (const id of this.keys("Machine")) {
+      const runtime = docs[id]?.spec?.runtime;
+      if (runtime?.lifecycle === undefined) continue;
+      if (runtime.instance !== "resident") throw new FactoryError("MACHINE_POLICY_INVALID", "常驻实例才能发布此生命周期规则");
+      compileResidentPolicy(runtime.lifecycle, runtime.health?.probes);
+    }
     const rows = result.typeRelations;
     for (const [type, key] of rows.type_key) {
       this.types.set(type, { key, supertypes: new Set(), facts: new Map(), properties: new Map(), always: new Set() });

@@ -1,6 +1,7 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { ContainerProvider, Sandbox, SandboxSpec } from "../../runtime/podman";
+import { compileResidentPolicy } from "../machine-lifecycle";
 import { insertIgnore } from "../sql";
 import { FactoryError } from "./errors";
 import { installFactoryctl, type Context } from "./context";
@@ -15,6 +16,7 @@ export type InstanceMode = "once" | "pooled" | "resident";
 
 export type InstanceConfig = {
   mode: InstanceMode;
+  policy?: ReturnType<typeof compileResidentPolicy>;
   poolSize: number;
   reset: string[];
   command: string[];
@@ -117,6 +119,7 @@ export function instanceConfig(machine: Record<string, any>): InstanceConfig {
   const rawMode = runtime.instance ?? "once";
   const mode = rawMode === "per_job" ? "once" : rawMode;
   if (mode !== "once" && mode !== "pooled" && mode !== "resident") return invalid("instance");
+  if (runtime.lifecycle !== undefined && mode !== "resident") return invalid("lifecycle");
   const reset = argv(runtime.reset, "reset", mode === "pooled");
   if (mode === "resident" && runtime.reset !== undefined) return invalid("reset-resident");
   if (mode !== "pooled" && runtime.pool_size !== undefined) return invalid("pool_size");
@@ -128,6 +131,7 @@ export function instanceConfig(machine: Record<string, any>): InstanceConfig {
   const health = runtime.health && typeof runtime.health === "object" ? runtime.health : {};
   const healthRun = health.run === undefined ? [] : argv(health.run, "health.run", true);
   return {
+    ...(mode === "resident" && {policy:compileResidentPolicy(runtime.lifecycle,health.probes)}),
     mode, poolSize, reset, command: argv(runtime.command, "command", false), health: healthRun,
     healthTimeoutMs: positive(health.timeout_s, 30, "health.timeout_s"),
     resetTimeoutMs: positive(runtime.reset_timeout_s, 120, "reset_timeout_s"),
@@ -226,12 +230,23 @@ export class Instances {
   }
 
   private async healthy(managed: ManagedInstance, runProbe: boolean) {
-    const { sandbox, config, root } = managed;
-    if (sandbox.alive ? !await sandbox.alive() : managed.record.mode === "resident") return false;
-    if (!runProbe || !config.health.length) return true;
-    const result = await sandbox.exec(config.health, { timeoutMs: config.healthTimeoutMs,
-      stdout: join(root, "logs", "health.stdout"), stderr: join(root, "logs", "health.stderr") });
-    return !result.timedOut && result.exitCode === 0 && (!sandbox.alive || await sandbox.alive());
+    const { sandbox, config, root, record } = managed;
+    if (sandbox.alive ? !await sandbox.alive() : record.mode === "resident") return false;
+    if (!runProbe) return true;
+    const current = async () => !config.policy || (await this.rows()).some(row => row.id === record.id &&
+      row.desired === "running" && Number(row.revision) === record.revision && ["starting","ready","busy","reconciling"].includes(row.state));
+    const probe = async (name:string,command:string[],timeoutMs:number) => {
+      const result = await sandbox.exec(command, {timeoutMs, stdout:join(root,"logs",name+".stdout"),
+        stderr:join(root,"logs",name+".stderr")});
+      return !result.timedOut && result.exitCode === 0;
+    };
+    if (config.policy) {
+      const step = await config.policy.run(probe,current);
+      if (step.action!=="probe" || !await current()) return false;
+    }
+    const passed = (!config.health.length || await probe("health",config.health,config.healthTimeoutMs))
+      && (!sandbox.alive || await sandbox.alive()) && await current();
+    return config.policy ? config.policy.outcome("probe",passed?"ok":"failed").action === "admit" : passed;
   }
 
   private async hold(record: InstanceRecord, error: unknown) {
@@ -239,7 +254,9 @@ export class Instances {
     record.nextRestartAt = undefined;
     record.error = { code: error instanceof FactoryError ? error.code : "INSTANCE_UNCONFIRMED", message: "实例归属或清理结果仍需核实" };
     await this.stopControl(record.id);
-    await this.saveRecord(record, ["instance.reconciling", { instance: record.id, station: record.station, code: record.error.code }]);
+    const decision = compileResidentPolicy(undefined).disposition(record.desired ?? "running","unknown",false);
+    await this.saveRecord(record, ["instance.reconciling", { instance: record.id, station: record.station, code: record.error.code,
+      disposition:decision.action, owner:decision.owner, deadlineSeconds:decision.seconds }]);
   }
 
   private async failed(managed: ManagedInstance, code: string) {
@@ -251,10 +268,12 @@ export class Instances {
     catch (error) { return this.hold(record, error); }
     record.failures++;
     record.error = { code, message: "实例启动或健康检查失败" };
-    record.state = record.failures >= config.restartMax ? "crashed" : "failed";
+    const decision = config.policy!.disposition(record.desired ?? "running","absent",record.failures>=config.restartMax);
+    record.state = decision.action === "backoff" ? "failed" : decision.action === "retire" ? "stopped" : "crashed";
     const delay = Math.min(config.backoffBaseMs * 2 ** Math.min(30, record.failures - 1), config.backoffMaxMs);
-    record.nextRestartAt = record.state === "crashed" ? undefined : new Date(this.context.clock.now().getTime() + delay).toISOString();
+    record.nextRestartAt = record.state !== "failed" ? undefined : new Date(this.context.clock.now().getTime() + delay).toISOString();
     await this.save(managed, ["instance." + record.state, { instance: record.id, station: record.station, code, failures: record.failures,
+      policy:config.policy!.revision, owner:decision.owner, deadlineSeconds:decision.seconds,
       receipt: managed.sandbox.stopReceipt?.() ?? null }]);
   }
 
@@ -265,7 +284,7 @@ export class Instances {
       failures: previous?.digest === digest ? previous.failures : 0, revision: previous?.revision, desired: "running",
       startedAt: this.now(), digest, sandbox: "mao-" + this.provider.name + "-" + randomUuid() };
     const spec = await this.instanceSpec(record, machine, config);
-    await this.saveRecord(record, ["instance.starting", { instance: id, station, sandbox: record.sandbox }]);
+    await this.saveRecord(record, ["instance.starting", { instance: id, station, sandbox: record.sandbox, policy:config.policy!.revision }]);
     let sandbox: Sandbox;
     try {
       for (const mount of spec.mounts) if (!mount.readonly || mount.target === "/factory/in") mkdirSync(mount.source, { recursive: true });
@@ -310,7 +329,7 @@ export class Instances {
       if (unavailableServiceOperator(snapshot, station, snapshot.spec(station), found.machine.form)) continue;
       desired.add(station);
       const { machine, config } = found;
-      const digest = JSON.stringify({ station, machine, command: config.command });
+      const digest = JSON.stringify({ station, machine, command: config.command, policy:config.policy?.revision });
       try {
         await this.serial(station, async () => {
           const rows = (await this.rows()).filter(row => row.station === station && row.mode === "resident");
@@ -408,6 +427,23 @@ export class Instances {
       return;
     }
     const { machine, config } = found;
+    const expected = JSON.stringify({station:row.station,machine,command:config.command,policy:config.policy?.revision});
+    const unversioned = row.digest === JSON.stringify({station:row.station,machine,command:config.command}) && !machine.runtime?.lifecycle;
+    if (row.mode === "resident" && !unversioned && row.digest !== expected) {
+      // Never run probes from a new revision against an old process. The
+      // original launch specification is also required to drain it safely.
+      try {
+        const frozen = JSON.parse(row.digest);
+        if (frozen.station !== row.station || !frozen.machine || !Array.isArray(frozen.command)) throw staleInstance(row.station);
+        const oldConfig = instanceConfig(frozen.machine);
+        const prior = await this.provider.attach(await this.instanceSpec(record, frozen.machine, oldConfig));
+        if (record.job) return this.hold(record, undefined);
+        await this.retire({record,config:oldConfig,root,sandbox:prior},"replaced");
+      } catch (error) {
+        if (record.state !== "reconciling") await this.hold(record,error);
+      }
+      return;
+    }
     if (row.state === "failed" || row.state === "crashed") {
       // Only new, fenced failure rows follow a confirmed close. A retry
       // needs no connection to an already removed container.
@@ -442,7 +478,8 @@ export class Instances {
       return;
     }
     if (!healthy) return this.failed(managed, "INSTANCE_DIED");
-    if (record.state !== "ready") {
+    if (record.state !== "ready" || unversioned) {
+      record.digest = expected;
       record.state = "ready";
       record.error = undefined;
       record.idleSince = this.now();
@@ -699,7 +736,7 @@ export class Instances {
     // and must not prevent a pooled lease from reusing the same instance.
     // The machine declaration and command define the reusable instance
     // configuration and are stable across jobs.
-    const digest = JSON.stringify({ station, machine, command: config.command });
+    const digest = JSON.stringify({ station, machine, command: config.command, policy:config.policy?.revision });
     const candidates = [...this.active.values()].filter((instance) => instance.record.station === station && instance.record.mode === config.mode && instance.record.state === "ready");
     let managed = candidates.find((instance) => instance.record.digest === digest);
     const occupied = [...this.active.values()].filter((instance) => instance.record.station === station && instance.record.mode === config.mode && instance.record.state !== "stopped");

@@ -48,3 +48,42 @@ test("the shipped Lean decision table is exactly the one evaluated and dispatche
   expect(rejected.exitCode).not.toBe(0);
   expect(new TextDecoder().decode(rejected.stdout)).toContain("Trigger.unknown");
 });
+
+import { compileResidentPolicy } from "../src/machine-lifecycle";
+
+test("resident startup and stop rules match the Lean table and a stopped restart fails kernel checking", {timeout:60_000}, async()=>{
+  const policy=compileResidentPolicy(undefined);
+  const text=readFileSync("spec/mrl/machine/resident.mrl","utf8");
+  const program=buildRuleProgram([{name:"machine/resident.mrl",source:text}]);
+  const lines=["def startup : Stage → Outcome → Decision"];
+  const row=(keys:string[],decision:{action:string;owner:string;seconds:number},actual:unknown[][])=>{
+    const {action,owner,seconds}=decision;
+    expect(actual).toEqual([[action,owner,seconds]]);
+    lines.push("  | "+keys.map(key=>"."+key).join(", ")+" => ⟨."+action+", ."+owner+", "+seconds+"⟩");
+  };
+  for(const stage of ["attached","probe"]) for(const event of ["ok","failed","cancelled","unknown"] as const) {
+    row([stage,event],policy.outcome(stage,event),program.evaluate({observed:[[stage,event]],disposition:[]},256).rowsOf("next"));
+  }
+  lines.push("def disposition : Intent → Evidence → Budget → Decision");
+  for(const intent of ["running","stopped"] as const) for(const evidence of ["absent","unknown"] as const)
+    for(const budget of ["open","spent"] as const) {
+      row([intent,evidence,budget==="open"?"available":budget],policy.disposition(intent,evidence,budget==="spent"),
+        program.evaluate({observed:[],disposition:[[intent,evidence,budget]]},256).rowsOf("next"));
+    }
+  const path="spec/mrl/machine/Resident.lean";
+  const proof=readFileSync(path,"utf8").replaceAll("\r\n","\n");
+  expect(proof.split("-- BEGIN RESIDENT TABLE\n")[1].split("\n-- END RESIDENT TABLE")[0]).toBe(lines.join("\n"));
+  expect(proof).not.toMatch(/\b(sorry|admit\s*\(|axiom|native_decide|unsafe|partial|skipKernelTC)\b/);
+  const lean=process.env.LEAN_EXE;
+  if(!lean)return;
+  const checked=Bun.spawnSync([lean,"--trust=0",path]);
+  expect(checked.exitCode).toBe(0);
+  const log=new TextDecoder().decode(checked.stdout);
+  for(const name of ["only_after_probe","retry_guard","unknown_stays_owned","custom_checks"])expect(log).toContain("MAO.Resident."+name);
+  expect(log).not.toContain("sorryAx");
+  const broken=proof.replace(".stopped, .absent, .available => ⟨.retire", ".stopped, .absent, .available => ⟨.backoff");
+  expect(broken).not.toEqual(proof);
+  const rejected=Bun.spawnSync([lean,"--trust=0","--stdin"],{stdin:new TextEncoder().encode(broken)});
+  expect(rejected.exitCode).not.toBe(0);
+  expect(new TextDecoder().decode(rejected.stdout)).toContain("Intent.stopped");
+});

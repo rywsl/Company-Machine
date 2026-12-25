@@ -1,6 +1,6 @@
 // This process owns the launch handle. Its only post-launch messages are
 // a liveness challenge and an irreversible request to stop this generation.
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const request = JSON.parse(await Bun.stdin.text());
@@ -74,7 +74,7 @@ async function createJob() {
   };
 }
 
-let child, job, main, exitCode = null, lastChallenge;
+let child, job, main, exitCode = null;
 let failed = false;
 try {
   mkdirSync(join(directory, "home"), { mode: 0o700 });
@@ -99,12 +99,10 @@ try {
   if (!stopped()) {
     publish("running", { ...identity, main, group: job ? "windows-job" : "direct" });
     while (!stopped() && (!child || child.exitCode === null)) {
-      if (existsSync(file("challenge"))) {
-        const nonce = readFileSync(file("challenge"), "utf8");
-        if (nonce !== lastChallenge && /^[0-9a-f-]{36}$/.test(nonce)) {
-          publish("reply", { ...identity, main, nonce });
-          lastChallenge = nonce;
-        }
+      for (const path of readdirSync(directory)) {
+        if (!/^challenge-[0-9a-f-]{36}$/.test(path)) continue;
+        const nonce = path.slice("challenge-".length);
+        if (!existsSync(file("reply-" + nonce))) publish("reply-" + nonce, { ...identity, main, nonce });
       }
       await sleep();
     }

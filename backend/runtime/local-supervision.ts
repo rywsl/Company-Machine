@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FactoryError } from "../src/legacy/errors";
 import { canonicalBytes, digestBytes, randomUuid } from "../src/legacy/foundation";
@@ -75,16 +75,22 @@ export class LocalSupervisor {
     const running = this.receipt("running");
     if (!running || !lstatSync(this.spec.directory).isDirectory() || existsSync(this.path("stop"))) return uncertain();
     const nonce = randomUuid();
-    writeFileSync(this.path(nonce), nonce, { encoding: "utf8", flag: "wx", mode: 0o600 });
-    renameSync(this.path(nonce), this.path("challenge"));
-    for (let i = 0; i < 80; i++) {
-      if (this.exit()) return false;
-      const reply = this.receipt("reply");
-      if (reply?.nonce === nonce && reply.supervisor === running.supervisor && reply.main === running.main
-        && reply.started === running.started && !existsSync(this.path("stop"))) return true;
-      await pause();
+    const challenge = this.path("challenge-" + nonce);
+    const replyName = "reply-" + nonce;
+    writeFileSync(challenge, nonce, { encoding:"utf8", flag:"wx", mode:0o600 });
+    try {
+      for (let i = 0; i < 80; i++) {
+        if (this.exit()) return false;
+        const reply = this.receipt(replyName);
+        if (reply?.nonce === nonce && reply.supervisor === running.supervisor && reply.main === running.main
+          && reply.started === running.started && !existsSync(this.path("stop"))) return true;
+        await pause();
+      }
+      return uncertain();
+    } finally {
+      rmSync(challenge,{force:true});
+      rmSync(this.path(replyName),{force:true});
     }
-    return uncertain();
   }
 
   async close() {

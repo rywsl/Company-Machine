@@ -42,6 +42,24 @@ Use `instance list` to inspect the last observation. After `instance stop INSTAN
 
 If the state is `reconciling`, keep the instance directory and logs. Check the original host, supervisor, launch configuration and unfinished jobs. Exit is still unconfirmed. MAO will not adopt or duplicate a legacy local process without ownership evidence. Windows uses a Job Object for the resident main command. Other platforms currently confirm only direct process exit.
 
+Omit runtime.lifecycle for the default resident policy. For additional readiness checks, register repeatable read-only probes in runtime.health.probes and place the following configuration under runtime. Each step gives a stage, probe name, next stage and timeout in seconds. Never use a business write as a health probe.
+
+```yaml
+instance: resident
+health:
+  probes:
+    project: ["check-project"]
+    catalog: ["check-tools"]
+lifecycle:
+  mode: custom
+  baseRef: "sha256:9ed7634576696e826f794f3a6f4d202b37d03878a34cd65af6e6ab173050a642"
+  mrl: |
+    module readiness.
+    rel step(stage:string, hook:string, target:string, seconds:int).
+    step("attached", "project", "check_tools", 15).
+    step("check_tools", "catalog", "probe", 10).
+```
+
 ## Container runtimes
 
 New factories default to local Bun execution. Run `bun start` in a writable checkout. Startup initializes local storage without installing the browser driver. Set `BUN_CONFIG_REGISTRY` before launch to select a package mirror.
