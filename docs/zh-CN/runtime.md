@@ -64,6 +64,8 @@ Foreman 在该 Operator 的 `metadata.capabilityPlan` 中配置 `{"editor.inspec
 
 ### 通过 CrossDesk 维护应用 MCP
 
+支持原生复选框的 Windows 受控端可以用结构化状态核对设置。宿主审核配方可指定 `enable={"type":"enable_checkbox","box":[20,96,140,120]}`，坐标应来自目标窗口本次观察。只有唯一、可用、未勾选的标准复选框才能启用。配方仍需区分用户主动停用和受管设置漂移。若无法确认或应用不支持，停止自动操作。重启后核对未决设置只会观察，无须取得输入权。
+
 只有集成了 `desktopApplications` 的宿主支持此配置。先确认受控窗口并登记应用专用的只读身份检查、允许的工具合同、受管设置识别和已批准的启用动作。在 MCP 源中加入 `application` 字段，包含 `mode=custom`、`template=crossdesk_app_mcp`、`recipeRef` 和宿主审核的 `revision`。普通 MCP 源无需此字段。禁止把用户关闭或无法解释的变化判成受管漂移。
 
 首次连接失败时，MAO 会先尝试重连。需要维护时才使用已授权的窗口。每次设置输入后复查画面、身份和工具。人工接管后要明确交还并重新建立绑定。写操作丢失回执时，可通过已登记的只读查询核对原效果键。无法证明已生效时保持挂起。查看 `application.lifecycle` 事件了解原因，避免更换审批号重复提交。

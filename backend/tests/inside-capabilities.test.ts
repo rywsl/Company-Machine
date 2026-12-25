@@ -156,7 +156,7 @@ import type { AppGate } from "../src/capabilities/application-policy";
 
 import {canonicalBytes,digestBytes} from "../src/legacy/foundation";
 
-async function appFixture(synchronous:boolean, windows=false,write=false,persistent=false) {
+async function appFixture(synchronous:boolean, windows:boolean|"checkbox"=false,write=false,persistent=false) {
   const f=await fixture(synchronous,persistent);
   const counts={probes:0,settings:0,inputs:0,business:0};
   let enabled=false,epoch=1,frame=0,online=false,identity="doc-A",mismatch=false,unknownAfterEnable=false;
@@ -190,13 +190,15 @@ async function appFixture(synchronous:boolean, windows=false,write=false,persist
     }
     return new Response(null,{status:400});
   }});
-  const child=windows ? Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW!],{stdin:"ignore",stdout:"pipe",stderr:"inherit"}) : undefined;
+  const child=windows ? Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW!,...(windows==="checkbox"?["--checkbox"]:[])],
+    {stdin:"ignore",stdout:"pipe",stderr:"inherit"}) : undefined;
   const [hwnd,pid,created]=child?new TextDecoder().decode((await child.stdout.getReader().read()).value).trim().split(" "):[];
   const desktop=new LocalDesktop({enable:async()=>process.env.MAO_CROSSDESK_TEST_HOST ?? "approved",disable(){}},path=>{
     if(child) {
       const pipe=startCrossDesk(path);
       return {...pipe,send:(op,args)=>{
-        if(op==="input")counts.inputs++;
+        if(op==="input"||op==="enable_checkbox")counts.inputs++;
+        if(windows==="checkbox" && op==="input") throw Error("generic input not permitted");
         return pipe.send(op,op==="bind"?{...args,window:{hwnd:Number(hwnd),pid:Number(pid),created}}:args);
       }};
     }
@@ -210,10 +212,16 @@ async function appFixture(synchronous:boolean, windows=false,write=false,persist
   const recipe:ApplicationRecipe={revision:"sha256:"+"c".repeat(64),contract:expected,
     identity:{name:"identity",input:{id:"current"},expected:{document:"doc-A"}},
     ...(write && {lookup:{name:"lookup",key:"id"}}),
-    authorize:async()=>gate,enable:{type:"text",text:"enable"},
+    authorize:async()=>gate,enable:windows==="checkbox"?{type:"enable_checkbox",box:[20,96,140,120]}:{type:"text",text:"enable"},
     inspect:async observation=>{
       counts.settings++;
       if(disabled)return "disabled";
+      if(windows==="checkbox") {
+        const item=observation.elements.find(entry=>entry.role==="checkbox" && entry.box.join(",")==="20,96,140,120");
+        if(!item?.enabled || typeof item.checked!=="boolean")return "unknown";
+        if(item.checked) online=true;
+        return item.checked?"enabled":"managed_off";
+      }
       const pixel=[...observation.input.rgb.slice(0,3)].join(",");
       if(pixel==="120,150,34"){
         online=true;
@@ -304,6 +312,16 @@ test("application MCP refuses human opt-out, missing approval and schema drift w
 });
 
 if(process.platform==="win32" && process.env.MAO_CROSSDESK_TEST_WINDOW && process.env.MAO_CROSSDESK_TEST_HOST){
+  if(process.env.MAO_CROSSDESK_TEST_CHECKBOX==="1") test("native checkbox state alone verifies a CrossDesk application configuration before MCP production",{timeout:25_000},async()=>{
+    const app=await appFixture(true,"checkbox");
+    try {
+      await app.desktop.enable();
+      const session=await app.open();
+      expect(await session.handle("capability.call",inspectApp)).toMatchObject({data:{structuredContent:{document:"doc-A"}}});
+      expect(app.counts).toEqual({probes:3,settings:2,inputs:1,business:1});
+      expect(await app.changes()).toEqual([{status:"confirmed"}]);
+    }finally{await app.close();}
+  });
   test("a CrossDesk Windows test window gates the real application MCP handshake and direct reads",{timeout:25_000},async()=>{
     const app=await appFixture(true,true);
     try{
@@ -347,6 +365,7 @@ test("a restarted application-MCP supervisor reconciles a pending setting receip
       if(desiredState==="managed_off")app.disconnect();
       if(desiredState==="human")app.setGate("human");
       await app.restart();
+      const before=app.desktop.applicationBinding().source();
       if(desiredState==="enabled") {
         const resumed=await app.open();
         expect(app.counts.inputs).toBe(1);
@@ -359,6 +378,7 @@ test("a restarted application-MCP supervisor reconciles a pending setting receip
         expect(app.counts.inputs).toBe(1);
         expect(await app.changes()).toEqual([{status:"pending"}]);
       }
+      expect(app.desktop.applicationBinding().source()).toEqual(before);
     } finally {await app.close();}
   }
 });

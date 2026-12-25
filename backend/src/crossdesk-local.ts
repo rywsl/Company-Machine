@@ -5,8 +5,9 @@ import type { BrowserInput } from "./managed-browser";
 
 const unavailable = () => new FactoryError("CROSSDESK_UNAVAILABLE", "此桌面连接已失效或未获授权");
 const accountId = "::mao-desktop";
-export type ControlGeometry={role:string;box:number[];enabled:boolean};
-type Reply = { elements?:unknown; ok:boolean; epoch:number; writer?:string; frame?:number; format?:string; width?:number; height?:number; pixels?:string };
+export type ControlGeometry={role:string;box:number[];enabled:boolean;checked?:boolean};
+export type CheckboxEnable={type:"enable_checkbox";box:[number,number,number,number]};
+type Reply = { status?:string; elements?:unknown; ok:boolean; epoch:number; writer?:string; frame?:number; format?:string; width?:number; height?:number; pixels?:string };
 export type DesktopFrame = { elements?:ControlGeometry[]; width:number; height:number; frame:number; pixels:Uint8Array; generation:string };
 export type DesktopCommand = (op:string, args:Record<string,unknown>) => Promise<Reply>;
 type Agent = { id: string; generation: string; epoch: number; live: () => Promise<boolean>; revoke: () => void };
@@ -17,7 +18,7 @@ export type DesktopBinding = {
   source: () => {surfaceId:string; sourceGeneration:string; controlDomain:string; authorityEpoch:number} | undefined;
   open: (generation:string, authorityEpoch:number, live:()=>Promise<boolean>, revoke:()=>void) => Promise<{
     read(): Promise<DesktopObservation>;
-    dispatch(input:BrowserInput, beforeInput:()=>void): Promise<boolean>;
+    dispatch(input:BrowserInput|CheckboxEnable, beforeInput:()=>void): Promise<boolean>;
     close():Promise<void>;
   }>;
 };
@@ -28,7 +29,8 @@ type Pipe = { send: DesktopCommand; close(): Promise<void>; exited: Promise<unkn
 export function startCrossDesk(executable:string): Pipe {
   const env: Record<string,string> = {};
   for (const key of ["SystemRoot","WINDIR","TMP","TEMP"]) if (process.env[key]) env[key] = process.env[key]!;
-  const child = Bun.spawn([executable],{stdin:"pipe",stdout:"pipe",stderr:"ignore",env});
+  const child = Bun.spawn([executable],{stdin:"pipe",stdout:"pipe",stderr:"ignore",env,
+    ...(process.platform==="win32" && {windowsHide:true})});
   const reader = child.stdout.getReader();
   const session = randomUuid();
   const target = randomUuid();
@@ -84,6 +86,12 @@ export function desktopBitmap(image:DesktopFrame) {
     for (let x=0;x<width;x++) info.setUint32(54+4*(y*width+x),from.getUint32((row+Math.floor(x*image.width/width))*4));
   }
   return bytes;
+}
+
+export function checkboxState(elements:ControlGeometry[],box:CheckboxEnable["box"]) {
+  if (!Array.isArray(box) || box.length!==4 || !box.every(Number.isSafeInteger)) return;
+  const matches=elements.filter(item=>item.role==="checkbox" && item.box.every((n,i)=>n===box[i]));
+  if (matches.length===1 && matches[0].enabled) return matches[0].checked;
 }
 
 function wire(input:BrowserInput | {type:"clipboard";action:"paste";text:string}) {
@@ -217,19 +225,23 @@ export class LocalDesktop {
         observation = {digest:digestBytes(frame.pixels),controls:JSON.stringify(frame.elements),width:frame.width,height:frame.height,until:this.clock.monotonic()+3};
         return this.observation(frame);
       }),
-      dispatch: (input:BrowserInput,beforeInput:()=>void) => this.serial(async () => {
+      dispatch: (input:BrowserInput|CheckboxEnable,beforeInput:()=>void) => this.serial(async () => {
         await verify();
-        const packet = wire(input);
+        const action = input.type==="enable_checkbox" ? {op:"enable_checkbox",box:[...input.box] as CheckboxEnable["box"]} :
+          {op:"input",packet:wire(input)};
         const proof = observation;
         observation = undefined;
         if (!proof || proof.until <= this.clock.monotonic()) throw unavailable();
         const fresh = await this.read(true);
-        if (JSON.stringify(fresh.elements)!==proof.controls || fresh.width!==proof.width || fresh.height!==proof.height || digestBytes(fresh.pixels)!==proof.digest) throw unavailable();
+        if (JSON.stringify(fresh.elements)!==proof.controls || fresh.width!==proof.width || fresh.height!==proof.height) throw unavailable();
+        if (action.box ? checkboxState(fresh.elements??[],action.box)!==false : digestBytes(fresh.pixels)!==proof.digest) throw unavailable();
         await verify();
         if (proof.until <= this.clock.monotonic()) throw unavailable();
         beforeInput();
         if (!valid()) throw unavailable();
-        await this.send("input",{actor:"agent",seq:++this.seq,frame:fresh.frame,packet});
+        const reply=await this.send(action.op,{actor:"agent",seq:++this.seq,frame:fresh.frame,
+          ...(action.box?{box:action.box}:{packet:action.packet})});
+        if (action.box && reply.status!=="checked") throw unavailable();
         await verify();
         return true;
       }),
@@ -316,7 +328,7 @@ export class LocalDesktop {
   }
 
   private async read(structure=false) {
-    const {width,height,pixels,frame,format,elements} = await this.send("capture",structure?{structure:true}:{});
+    const {width,height,pixels,frame,format,elements} = await this.send("capture",structure?{structure:true,checkboxes:true}:{});
     if (format!=="bgrx32" || !frame || !width || !height || !pixels || ![width,height,frame].every(Number.isSafeInteger)
         || width<1 || height<1 || width*height>16777216) throw unavailable();
     const bytes = Buffer.from(pixels,"base64");
@@ -328,9 +340,10 @@ export class LocalDesktop {
         const box=item?.box;
         if (!Array.isArray(box) || box.length!==4 || !box.every(Number.isSafeInteger) ||
             box[0]<0 || box[1]<0 || box[2]<=box[0] || box[3]<=box[1] || box[2]>width || box[3]>height ||
-            !["button","textbox","combobox","listbox","list","tree","label"].includes(item.role) ||
+            !["button","textbox","combobox","listbox","list","tree","label","checkbox"].includes(item.role) ||
+            (item.role==="checkbox" ? typeof item.checked!=="boolean" : item.checked!==undefined) ||
             typeof item.enabled!=="boolean") throw unavailable();
-        controls.push({role:item.role,box:[...box],enabled:item.enabled});
+        controls.push({role:item.role,box:[...box],enabled:item.enabled,...(item.role==="checkbox" && {checked:item.checked})});
       }
     }
     return this.last = { width,height,frame,pixels:bytes,generation:this.generation,...(structure && {elements:controls}) };

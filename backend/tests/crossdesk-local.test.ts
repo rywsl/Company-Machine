@@ -157,6 +157,50 @@ if (process.platform === "win32" && process.env.MAO_CROSSDESK_TEST_HOST && proce
 import { PerceptionRuntime } from "../src/perception-runtime";
 import type { DesktopBinding } from "../src/crossdesk-local";
 
+test("configuration input needs a unique unchanged unchecked native control even when pixels are unchanged",async()=>{
+  let epoch=1,frame=0,sends=0,pixel=1;
+  const input={type:"enable_checkbox" as const,box:[0,0,1,1] as [number,number,number,number]};
+  const off={role:"checkbox",box:input.box,enabled:true,checked:false};
+  let elements=[off];
+  const send:DesktopCommand=async(op,args)=>{
+    if (op==="grant" || op==="pause") epoch++;
+    if (op==="enable_checkbox") {
+      sends++;
+      expect(args).toMatchObject({actor:"agent",box:input.box,seq:1,frame});
+      return {ok:true,epoch,status:"checked"};
+    }
+    if (op==="capture")return {ok:true,epoch,width:1,height:1,frame:++frame,format:"bgrx32",
+      pixels:Buffer.from([pixel,0,0,0]).toString("base64"),...(args.checkboxes&&{elements})};
+    return {ok:true,epoch};
+  };
+  const desktop=new LocalDesktop({enable:async()=>"approved",disable(){}},()=>({
+    send,close:async()=>{},exited:new Promise(()=>{}),
+  }));
+  const binding=desktop.applicationBinding();
+  try {
+    await desktop.enable();
+    const target=binding.source()!;
+    const agent=await binding.open(target.sourceGeneration,target.authorityEpoch,async()=>true,()=>{});
+    for (const controls of [[],[off,off],[{...off,checked:true}],[{...off,enabled:false}]]) {
+      elements=controls;
+      await agent.read();
+      await expect(agent.dispatch(input,()=>{})).rejects.toHaveProperty("code","CROSSDESK_UNAVAILABLE");
+    }
+    elements=[off];
+    await agent.read();
+    elements=[{...off,checked:true}];
+    await expect(agent.dispatch(input,()=>{})).rejects.toHaveProperty("code","CROSSDESK_UNAVAILABLE");
+    expect(sends).toBe(0);
+    elements=[off];
+    await agent.read();
+    pixel=2;
+    expect(await agent.dispatch(input,()=>{})).toBe(true);
+    await expect(agent.dispatch(input,()=>{})).rejects.toHaveProperty("code","CROSSDESK_UNAVAILABLE");
+    expect(sends).toBe(1);
+    await agent.close();
+  }finally{await desktop.disable();}
+});
+
 test("desktop takeover invalidates the old MCU source and requires a new observation before agent input", async () => {
   const clock = new FakeClock();
   let epoch=1, frame=0, changed=false, revoked=0,controls=false;

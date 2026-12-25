@@ -18,7 +18,8 @@ export async function preflightHost(path:string,signal:AbortSignal) {
   signal.throwIfAborted();
   const env:Record<string,string>={};
   for (const k of ["SystemRoot","WINDIR"]) if(process.env[k])env[k]=process.env[k]!;
-  const child=Bun.spawn([path,"--self-test"],{stdin:"ignore",stdout:"pipe",stderr:"ignore",env,timeout:5000});
+  const child=Bun.spawn([path,"--self-test"],{stdin:"ignore",stdout:"pipe",stderr:"ignore",env,timeout:5000,
+    ...(process.platform==="win32" && {windowsHide:true})});
   const cancel=()=>{if(child.exitCode===null)child.kill(9);};
   signal.addEventListener("abort",cancel,{once:true});
   try {

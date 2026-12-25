@@ -1,4 +1,4 @@
-import type { LocalDesktop } from "../crossdesk-local";
+import { checkboxState,type CheckboxEnable,type LocalDesktop } from "../crossdesk-local";
 import type { BrowserInput } from "../managed-browser";
 import { canonicalBytes, digestBytes } from "../legacy/foundation";
 import { check, Fault, obj, own, safeName, timed, validate, type Action, type Obj, type Provider, type Source } from "./common";
@@ -14,7 +14,7 @@ export type ApplicationRecipe={
   revision:string; contract:string; identity:{name:string;input:Obj;expected:Obj};
   authorize:(step:"operate"|"inspect"|"configure",target:Target)=>Promise<AppGate>;
   inspect:(frame:Observation)=>Promise<"enabled"|"managed_off"|"unknown"|"disabled">;
-  enable: BrowserInput;
+  enable: BrowserInput|CheckboxEnable;
   // The named read-only tool must return a receipt bound to the exact approved input.
   lookup?:{name:string;key:string};
 };
@@ -50,6 +50,10 @@ export async function applicationProvider(source:Source,context:Context):Promise
   const probe=structuredClone(recipe.identity);
   const approved=hash([recipe.revision,recipe.contract,probe,recipe.lookup??null,recipe.enable]);
   const enable=structuredClone(recipe.enable);
+  function verifySetting(observation:Observation,expected:boolean) {
+    if (enable.type==="enable_checkbox")
+      check(checkboxState(observation.elements,enable.box)===expected,"APPLICATION_SETTING_UNKNOWN");
+  }
   check(!own(source.allow,probe.name) || source.allow[probe.name].effect==="read","APPLICATION_PROBE_INVALID");
   const local:Source={...source,allow:{...source.allow,[probe.name]:{effect:"read",surface:"cli"}}};
   const lookup=recipe.lookup && {...recipe.lookup};
@@ -120,24 +124,17 @@ export async function applicationProvider(source:Source,context:Context):Promise
     if (!pendingChanges.length) return;
     const decision=await decide("uncertain","inspect");
     check(decision.action==="reconcile","APPLICATION_POLICY_INVALID");
-    let revoked=false;
-    const live=async()=>!revoked && await gate("inspect")==="approved";
-    const agent=await desktop.open(original!.sourceGeneration,epoch,live,()=>{revoked=true;});
-    let verified=false;
-    try {
-      const observation=await agent.read();
-      const setting=await timed(recipe!.inspect(observation),decision.seconds*1000);
-      check(!revoked && await live(),"APPLICATION_HELD");
-      if(setting!=="enabled") {
-        await decide("unresolved","inspect");
-        throw new Fault("APPLICATION_REVIEW_REQUIRED");
-      }
-      verified=true;
-    } finally { await agent.close(); }
-    const next=desktop.source();
-    check(next && next.sourceGeneration===original!.sourceGeneration && next.authorityEpoch===epoch+1,"APPLICATION_HELD");
-    epoch=next.authorityEpoch;
-    if (!verified) throw new Fault("APPLICATION_SETTING_UNKNOWN");
+    // A pending receipt only authorizes observation. Do not even acquire a
+    // transient input grant, or disturb other readers' desktop generation.
+    const live=async()=>await gate("inspect")==="approved";
+    const observation=await desktop.observe(original!.sourceGeneration,epoch,live);
+    const setting=await timed(recipe!.inspect(observation),decision.seconds*1000);
+    check(await live(),"APPLICATION_HELD");
+    if(setting!=="enabled") {
+      await decide("unresolved","inspect");
+      throw new Fault("APPLICATION_REVIEW_REQUIRED");
+    }
+    verifySetting(observation,true);
     remaining=await desktop.operate(original!.sourceGeneration,epoch,async()=>{
       check(await gate("inspect")==="approved","APPLICATION_HELD");
       await active();
@@ -159,6 +156,7 @@ export async function applicationProvider(source:Source,context:Context):Promise
       const setting=await timed(recipe!.inspect(before),decision.seconds*1000);
       if (setting==="disabled") throw new Fault("APPLICATION_DISABLED");
       if (setting!=="managed_off") {await decide("unresolved");return;}
+      verifySetting(before,false);
       const change=await decide("managed_off","configure");
       check(change.action==="configure" && !revoked && await live(),"APPLICATION_HELD");
       writing=true;
@@ -167,6 +165,7 @@ export async function applicationProvider(source:Source,context:Context):Promise
       remaining--;
       await timed(agent.dispatch(enable,()=>{if (revoked) throw new Fault("APPLICATION_HELD");}),change.seconds*1000);
       const after=await agent.read();
+      verifySetting(after,true);
       check(await timed(recipe!.inspect(after),decision.seconds*1000)==="enabled","APPLICATION_SETTING_UNKNOWN");
     } finally {
       await agent.close();

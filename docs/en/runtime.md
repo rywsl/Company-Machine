@@ -46,6 +46,8 @@ Use `--dry-run` to check inputDigest and revision. An administrator must authori
 
 This requires a host integration with `desktopApplications`. Confirm the window and register a reviewed identity probe, tool contract, setting inspector and enable action for the application. Add an `application` object to the MCP source with `mode=custom`, `template=crossdesk_app_mcp`, `recipeRef` and the approved `revision`. Omit it for direct MCP. Never treat user choice or unexplained drift as a managed change.
 
+On supported Windows hosts, a reviewed recipe can set `enable={"type":"enable_checkbox","box":[20,96,140,120]}` using the observed control bounds. MAO requires one enabled, unchecked native checkbox and verifies its state again after the action. The recipe still needs independent evidence of managed drift. Recovery of a pending setting uses only observation and acquires no input grant.
+
 MAO tries a reconnect before using the authorized window. It checks the new frame, application identity and tools after a change. Hand control back explicitly and reopen the binding after a takeover. A registered read-only lookup can verify a missing write receipt under the original operation key. Unproven results stay pending. Inspect `application.lifecycle` events and avoid resubmitting under a new approval.
 
 ## Resident Registry processes
