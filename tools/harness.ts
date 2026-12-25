@@ -14,7 +14,12 @@ const decoder = new TextDecoder();
 
 function run(label: string, argv: string[], quiet = false): void {
   const output = quiet ? "pipe" : "inherit";
-  const result = Bun.spawnSync(argv, { cwd: root, stdout: output, stderr: output });
+  const result = Bun.spawnSync(argv, {
+    cwd: root,
+    stdout: output,
+    stderr: output,
+    ...(process.platform === "win32" ? { windowsHide: true } : {}),
+  });
   if (quiet && result.exitCode !== 0) {
     process.stdout.write(decoder.decode(result.stdout));
     process.stderr.write(decoder.decode(result.stderr));
@@ -82,6 +87,7 @@ async function runAcceptanceShard(files: string[], report: string, json: boolean
     env,
     stdout: quiet ? "pipe" : "inherit",
     stderr: quiet ? "pipe" : "inherit",
+    ...(process.platform === "win32" ? { windowsHide: true } : {}),
   });
   const stdout = quiet ? new Response(child.stdout).text() : Promise.resolve("");
   const stderr = quiet ? new Response(child.stderr).text() : Promise.resolve("");
