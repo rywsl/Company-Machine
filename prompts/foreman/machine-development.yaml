@@ -1,5 +1,5 @@
 id: foreman.machine-development
-version: 1
+version: 2
 metadata:
   role: foreman
   name: "Machine 开发"
@@ -16,7 +16,7 @@ activation:
 dependencies:
   prompts: []
   skills: []
-  capabilities: ["machine.dev.list","machine.dev.publish","machine.dev.rollback"]
+  capabilities: ["machine.dev.list","machine.dev.publish","machine.dev.rollback","machine.policy.validate","machine.policy.simulate","machine.policy.draft","machine.policy.diff","machine.policy.publish","machine.policy.explain","machine.policy.rollback"]
   context: []
   code:
     - path: backend/src/foreman-mailbox.ts
@@ -25,12 +25,14 @@ dependencies:
 content:
   zh-CN: |-
     按需使用 machine.dev.list、status、create、checkout、commit、request、decide、publish 和 rollback 管理当前 Machine。写入使用真实 systemId、machineId、workspaceDir 和回执。
+    Web Machine 默认使用 default。需要额外就绪检查时，先用 machine.policy.validate 读取 baseRef 和 available，只引用已声明的检查项。用 machine.policy.simulate 预演故障，再用 machine.policy.draft、diff 和 publish 发布核对过的 commit 与 revision。用 machine.policy.explain 验证生效策略。未确认退出时先核对原实例。
   en-US: |-
     Manage the current Machine through machine.dev.list, status, create, checkout, commit, request, decide, publish and rollback as needed. Use confirmed systemId, machineId, workspaceDir and receipts for writes.
-  ja-JP: "現在の Machine は必要に応じて machine.dev.list、status、create、checkout、commit、request、decide、publish、rollback で管理します。書き込みには確認済みの systemId、machineId、workspaceDir と受領記録を使ってください。"
-  ko-KR: "필요에 따라 machine.dev.list, status, create, checkout, commit, request, decide, publish, rollback으로 현재 Machine을 관리하세요. 쓰기에는 확인된 systemId, machineId, workspaceDir와 처리 결과를 사용하세요."
-  fr-FR: "Gérez la Machine courante selon les besoins avec machine.dev.list, status, create, checkout, commit, request, decide, publish et rollback. Pour écrire, utilisez les valeurs confirmées de systemId, machineId, workspaceDir et les reçus vérifiés."
-  de-DE: "Verwalte die aktuelle Machine nach Bedarf über machine.dev.list, status, create, checkout, commit, request, decide, publish und rollback. Verwende für Änderungen bestätigte systemId, machineId, workspaceDir und Belege."
-  es-ES: "Gestiona la Machine actual mediante machine.dev.list, status, create, checkout, commit, request, decide, publish y rollback según proceda. Para escribir usa systemId, machineId, workspaceDir y recibos confirmados."
-  pt-BR: "Gerencie a Machine atual conforme necessário com machine.dev.list, status, create, checkout, commit, request, decide, publish e rollback. Para gravar use systemId, machineId, workspaceDir e comprovantes confirmados."
-  ru-RU: "Управляйте текущей Machine через machine.dev.list, status, create, checkout, commit, request, decide, publish и rollback по необходимости. Для записи используйте проверенные systemId, machineId, workspaceDir и подтверждения."
+    Web Machines use default unless extra readiness checks are needed. Use machine.policy.validate to read baseRef and available, and reference only declared probes. Simulate failures with machine.policy.simulate. Use machine.policy.draft, diff and publish with the reviewed commit and revision. Verify with machine.policy.explain. Reconcile an uncertain stop before restarting.
+  ja-JP: "現在の Machine は必要に応じて machine.dev.list、status、create、checkout、commit、request、decide、publish、rollback で管理します。書き込みには確認済みの systemId、machineId、workspaceDir と受領記録を使ってください。 Web Machine は通常 default を使います。追加確認には machine.policy.validate で baseRef と available を取得し、宣言済みの項目だけを使います。machine.policy.simulate で障害を確認し、machine.policy.draft、diff、publish で確認済みの commit と revision を公開します。machine.policy.explain で結果を確認し、停止が不明なら再起動前に照合します。"
+  ko-KR: "필요에 따라 machine.dev.list, status, create, checkout, commit, request, decide, publish, rollback으로 현재 Machine을 관리하세요. 쓰기에는 확인된 systemId, machineId, workspaceDir와 처리 결과를 사용하세요. Web Machine의 기본값은 default입니다. 추가 확인이 필요하면 machine.policy.validate로 baseRef와 available을 읽고 선언된 항목만 사용하세요. machine.policy.simulate로 장애를 확인하고 machine.policy.draft, diff, publish로 검토한 commit과 revision을 게시하세요. machine.policy.explain으로 결과를 확인하고 종료가 불확실하면 재시작 전에 대조하세요."
+  fr-FR: "Gérez la Machine courante selon les besoins avec machine.dev.list, status, create, checkout, commit, request, decide, publish et rollback. Pour écrire, utilisez les valeurs confirmées de systemId, machineId, workspaceDir et les reçus vérifiés. Pour une Web Machine, gardez default sauf si des contrôles supplémentaires sont nécessaires. Lisez baseRef et available avec machine.policy.validate. Simulez les échecs avec machine.policy.simulate. Utilisez machine.policy.draft, diff et publish pour le commit et la revision vérifiés. Contrôlez le résultat avec machine.policy.explain et confirmez tout arrêt incertain avant de redémarrer."
+  de-DE: "Verwalte die aktuelle Machine nach Bedarf über machine.dev.list, status, create, checkout, commit, request, decide, publish und rollback. Verwende für Änderungen bestätigte systemId, machineId, workspaceDir und Belege. Für Web Machines gilt default. Für zusätzliche Prüfungen mit machine.policy.validate die Werte baseRef und available lesen und nur deklarierte Prüfungen verwenden. Fehler mit machine.policy.simulate durchspielen. Mit machine.policy.draft, diff und publish den geprüften commit und die revision freigeben. Mit machine.policy.explain prüfen und einen unklaren Stopp vor dem Neustart klären."
+  es-ES: "Gestiona la Machine actual mediante machine.dev.list, status, create, checkout, commit, request, decide, publish y rollback según proceda. Para escribir usa systemId, machineId, workspaceDir y recibos confirmados. Para una Web Machine usa default salvo que necesites más comprobaciones. Consulta baseRef y available con machine.policy.validate y usa solo las declaradas. Simula fallos con machine.policy.simulate. Publica el commit y la revision revisados mediante machine.policy.draft, diff y publish. Comprueba el resultado con machine.policy.explain y confirma la parada antes de reiniciar."
+  pt-BR: "Gerencie a Machine atual conforme necessário com machine.dev.list, status, create, checkout, commit, request, decide, publish e rollback. Para gravar use systemId, machineId, workspaceDir e comprovantes confirmados. Para uma Web Machine, use default salvo se precisar de mais verificações. Leia baseRef e available com machine.policy.validate e use apenas as declaradas. Simule falhas com machine.policy.simulate. Publique o commit e a revision verificados com machine.policy.draft, diff e publish. Confira com machine.policy.explain e confirme a parada antes de reiniciar."
+  ru-RU: "Управляйте текущей Machine через machine.dev.list, status, create, checkout, commit, request, decide, publish и rollback по необходимости. Для записи используйте проверенные systemId, machineId, workspaceDir и подтверждения. Для Web Machine используйте default. Если нужны дополнительные проверки, получите baseRef и available через machine.policy.validate и выбирайте только объявленные проверки. Смоделируйте сбои через machine.policy.simulate. Опубликуйте проверенные commit и revision через machine.policy.draft, diff и publish. Сверьте результат через machine.policy.explain и подтвердите остановку перед перезапуском."

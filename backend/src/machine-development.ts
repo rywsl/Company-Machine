@@ -11,6 +11,7 @@ import {
   type MachinePublishPrepared, type MachineRelease, type MachineRequest, type MachineWorkspace,
 } from "./machine-development-types";
 import { MachineGit } from "./machine-git";
+import { webLifecycle } from "./machine-web-policy";
 import type { CommandLedger } from "./management-command";
 import type { AsyncStateDatabase } from "./state-database";
 import { readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
@@ -23,9 +24,11 @@ type Store = SqliteStore | AsyncBusinessStore;
 type Row = { machine_id: string; business_system_id: string; revision: number; state: string };
 export type MachineDevelopmentRecord = { machineId: string; businessSystemId: string; projectId?: string; name: string; state: MachineDevelopmentState };
 
-const readOperations = new Set(["machine.dev.list", "machine.dev.status", "machine.dev.history", "machine.dev.diff"]);
-const optionsRead = ["machine.dev.list", "machine.dev.status", "machine.dev.history", "machine.dev.diff", "machine.dev.checkout"];
-const optionsWrite = ["machine.dev.create", "machine.dev.invite", "machine.dev.commit", "machine.dev.branch", "machine.dev.request", "machine.dev.decide", "machine.dev.publish", "machine.dev.rollback"];
+const readOperations = new Set(["machine.dev.list", "machine.dev.status", "machine.dev.history", "machine.dev.diff",
+  "machine.policy.validate","machine.policy.simulate","machine.policy.diff","machine.policy.explain"]);
+const optionsRead = [...readOperations, "machine.dev.checkout"];
+const optionsWrite = ["machine.dev.create", "machine.dev.invite", "machine.dev.commit", "machine.dev.branch", "machine.dev.request", "machine.dev.decide", "machine.dev.publish", "machine.dev.rollback",
+  "machine.policy.draft","machine.policy.publish","machine.policy.rollback"];
 export const machineDevelopmentOperations = new Set([...optionsRead, ...optionsWrite]);
 export const isMachineDevelopmentRead = (op: string) => readOperations.has(op);
 
@@ -35,7 +38,7 @@ export class MachineDevelopment {
     authority?:()=>Promise<CommandLedger>;
     blob: Pick<BlobProvider, "get" | "head" | "put">;
     store: Store;
-    publish?: (candidate: MachinePublishCandidate) => Promise<MachinePublishPrepared>;
+    publish?: (candidate: MachinePublishCandidate,current:()=>Promise<boolean>) => Promise<MachinePublishPrepared>;
     prepareApproval?: (record: MachineDevelopmentRecord, audit: MachineDecision) => Promise<{ activate(): void; discard(): Promise<void> }>;
     onChange?: (machineId: string) => void | Promise<void>;
     notifyForeman?: (record: MachineDevelopmentRecord, request: MachineRequest, actor: MachineActor) => void | Promise<void>;
@@ -231,8 +234,10 @@ export class MachineDevelopment {
       return record;
     }
     if (op === "machine.dev.decide") return this.decide(record, row, args, actor);
+    if (op.startsWith("machine.policy.")) this.requireForeman(actor);
     const git = new MachineGit(this.options.root, machineId, this.options.blob, false);
     await git.openVersions(state);
+    if (op.startsWith("machine.policy.")) return this.policy(git,record,row,op,args,actor);
     if (op === "machine.dev.publish" || op === "machine.dev.rollback") return this.release(git, record, row, op, args, actor);
     const branch = args.branch ?? "main";
     if (op === "machine.dev.branch") {
@@ -424,6 +429,45 @@ export class MachineDevelopment {
     return record;
   }
 
+  private async policy(git:MachineGit,record:MachineDevelopmentRecord,row:Row,op:string,args:Record<string,unknown>,actor:MachineActor) {
+    const {state,machineId}=record;
+    const draft=state.policyDraft;
+    if (op==="machine.policy.publish") {
+      if (!draft || args.revision!==draft.lifecycle.revision || args.commit!==draft.commit ||
+        draft.approvalId!==state.approval?.id || draft.releaseId!==state.active?.id) {
+        machineFailure("MACHINE_DEVELOPMENT_CONFLICT","策略草案、授权或生效版本已改变，请重新核对");
+      }
+      return this.release(git,record,row,"machine.dev.publish",{commit:draft.commit,lifecycle:draft.lifecycle},actor);
+    }
+    if (op==="machine.policy.rollback") return this.release(git,record,row,"machine.dev.rollback",args,actor);
+    const active=state.active;
+    if (op==="machine.policy.explain") {
+      const release=args.releaseId===undefined ? active : state.releases.find(item=>item.id===args.releaseId);
+      if (!release) machineFailure("MACHINE_DEVELOPMENT_INVALID","找不到已发布的策略");
+      return {machineId,releaseId:release.id,commit:release.commit,...webLifecycle(release.runtime,release.lifecycle,true).preview(args.frame)};
+    }
+    const commit=await git.resolve(args.commit??draft?.commit??"main");
+    const runtime=manifestFor(await git.readFiles(commit));
+    if (op==="machine.policy.draft" && (!args.commit || args.lifecycle===undefined))
+      machineFailure("MACHINE_POLICY_INVALID","请指定草案的代码版本和生命周期");
+    const prior=active ?? (state.restored?.commit===commit ? state.restored : undefined);
+    const input=args.lifecycle!==undefined ? args.lifecycle : draft && draft.commit===commit ? draft.lifecycle :
+      prior?.lifecycle?.mode==="custom" ? prior.lifecycle : undefined;
+    if (op==="machine.policy.simulate" && args.frame===undefined) machineFailure("MACHINE_POLICY_INVALID","预演需要阶段与结果");
+    const policy=webLifecycle(runtime,input);
+    const preview={machineId,commit,...policy.preview(args.frame)};
+    if (op==="machine.policy.diff") {
+      const current=active && webLifecycle(active.runtime,active.lifecycle,true).preview();
+      return {current,proposed:preview,changed:current?.lifecycle.revision!==preview.lifecycle.revision};
+    }
+    if (op==="machine.policy.draft") {
+      state.policyDraft={commit,lifecycle:policy.lifecycle,approvalId:state.approval?.id,releaseId:active?.id,
+        author:actor.id,createdAt:this.store.timestamp()};
+      await this.update(machineId,row,state,actor,record.projectId);
+    }
+    return preview;
+  }
+
   private async release(git: MachineGit, record: MachineDevelopmentRecord, row: Row, op: string, args: Record<string, unknown>, actor: MachineActor) {
     const { machineId, businessSystemId, projectId, state } = record;
     const approval = state.approval;
@@ -458,11 +502,21 @@ export class MachineDevelopment {
       ?? (state.restored?.scope.postgres?.resourceId === postgres.resourceId ? state.restored.runtime.databaseSchema : undefined));
     assertDatabaseCompatibility(priorSchema, runtime.databaseSchema);
     const restored = state.restored;
-    const candidate = { machineId, businessSystemId, projectId, commit, sourceRef, scope: approval.scope, runtime,
+    if (previous && args.lifecycle!==undefined) machineFailure("MACHINE_POLICY_INVALID","回滚只能使用原发布策略");
+    const inherited=previous ?? state.active ?? (restored?.commit===commit ? restored : undefined);
+    const pinned=previous!==undefined || args.lifecycle===undefined && inherited?.lifecycle?.mode==="custom";
+    const {lifecycle}=webLifecycle(runtime,pinned?inherited?.lifecycle:args.lifecycle,pinned);
+    const candidate = { machineId, businessSystemId, projectId, commit, sourceRef, scope: approval.scope, runtime, lifecycle,
       expectedImageDigest: previous?.imageDigest ?? (restored && restored.commit === commit ? restored.imageDigest : undefined) };
     let prepared: MachinePublishPrepared;
     await this.guard();
-    try { prepared = await this.options.publish(candidate); }
+    try {
+      prepared = await this.options.publish(candidate,async()=>{
+        if (actor.active && !await actor.active()) return false;
+        await this.guard();
+        return Number((await this.row(machineId))?.revision)===Number(row.revision);
+      });
+    }
     catch (error) {
       state.error = { code: error instanceof FactoryError ? error.code : "MACHINE_RUNTIME_UNAVAILABLE",
         message: error instanceof FactoryError ? error.message : "Machine 构建或启动失败" };
@@ -470,13 +524,14 @@ export class MachineDevelopment {
       throw error;
     }
     const imageDigest = prepared.imageDigest;
-    const release = { machineId, businessSystemId, projectId, commit, sourceRef, scope: approval.scope, runtime, imageDigest,
+    const release = { machineId, businessSystemId, projectId, commit, sourceRef, scope: approval.scope, runtime, lifecycle, imageDigest,
       id: `release-${randomUuid()}`, approvalId: approval.id, publishedBy: actor.id, publishedAt: this.store.timestamp() };
     try {
       if (!/^sha256:[0-9a-f]{64}$/.test(imageDigest) || candidate.expectedImageDigest && candidate.expectedImageDigest !== imageDigest) {
         machineFailure("MACHINE_IMAGE_MISMATCH", "候选镜像与期望摘要不符");
       }
       state.active = release;
+      delete state.policyDraft;
       state.releases.push(release);
       state.error = undefined;
       await this.saveVersions(git, record, row, actor);
@@ -498,6 +553,7 @@ export class MachineDevelopment {
     const active = record.state.active ?? record.state.restored;
     const restored = active && { id: active.id, machineId, businessSystemId: active.businessSystemId,
       projectId: active.projectId, scope: { ...active.scope, publishers: [] }, runtime: active.runtime,
+      ...(active.lifecycle && {lifecycle:active.lifecycle}),
       commit: active.commit, sourceRef: active.sourceRef, imageDigest: active.imageDigest };
     return gitBundleRef ? { gitBundleRef, restored } : undefined;
   }

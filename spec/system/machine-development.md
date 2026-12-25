@@ -20,6 +20,9 @@
 - 实现：`backend/src/machine-web-instance.ts#startMachineWebInstance`
 - 实现：`backend/src/machine-web-ownership.ts#reapWebInstances`
 - 实现：`backend/src/machine-web-platform.ts#MachineWebPlatform`
+- 实现：`backend/src/machine-web-policy.ts#webLifecycle`
+- 实现：`backend/src/machine-development-types.ts#webProbePath`
+- 实现：`backend/src/machine-lifecycle.ts#compileResidentPolicy`
 - 实现：`backend/src/machine-git-local.ts#LocalMachineGit`
 - 实现：`backend/src/machine-git-store.ts#MachineRevisionStore`
 - 实现：`backend/src/machine-git-store.ts#machineRevisionObjects`
@@ -64,6 +67,8 @@
 
 ## 3. 接口
 
+Web Machine 的厂长使用 `machine.policy.validate` 读取基线和候选检查图。`simulate` 只求值一个 `frame{stage,outcome}`，`diff` 返回当前版、候选版和差异。`draft` 绑定提交、作者、当前审批和活动版本。`publish` 核对提交和摘要后按普通发布流程启动候选。`explain` 读取已发布策略的有效图和决策。`rollback` 同时恢复原代码和策略。以上操作使用 `machine.policy.` 前缀，受业务、项目和厂长回合约束。
+
 厂长使用受信邮箱，开发型 Operator 通过 `machine.mjs` 和 `MAO_MACHINE_WORKSPACE` 工作。操作使用 `machine.dev.` 前缀，按 `systemId` 和目标 `machineId` 定位。
 
 | 操作 | 参数或结果 |
@@ -94,6 +99,8 @@ Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管
 
 ## 4. 数据格式
 
+在 `machine.web.json` 中可用 `healthProbes` 声明最多 24 个具名只读 HTTP 路径，须满足与 `healthPath` 相同的路径校验。发布参数 `lifecycle` 使用 `default` 或 `custom`。后者以当前 `baseRef` 和静态 MRL 的 `step` 事实引用检查项。规则不接收地址、命令或凭据。策略摘要绑定规则、有效步骤、路径和最终健康检查。已发布自定义策略在未显式切换时保留并核对摘要。归档保留活动策略，排除审批和草案。
+
 资源目录使用 `mao.resource-tree/1`。每层清单按文件名排序，子目录引用子树摘要，文件引用内容摘要和字节数。更新只改写发生变化的文件及其祖先目录。读取前由调用方核对根的访问权限，按路径读取时校验所经对象的 SHA-256 摘要及文件长度。未选择的路径保持不变，删除须明确列出文件。备份可沿目录引用枚举可达对象。
 
 目录清单中普通文件省略可选的 `executable`，可执行文件保存为 `true`。工作区的 Base64 文件变更可显式指定该布尔值，省略时沿用基线。仅修改执行位也纳入变更和裁决。文件替换为目录时必须明确删除原文件，目录替换为文件时必须删除原有全部叶子文件，未列出的稀疏路径不可隐式删除。
@@ -105,6 +112,8 @@ Git 网关导入普通文件时保留 `100644` 和 `100755`，导出修订及生
 - 厂长通过 `machine.gateway.settings.get` 读取 `mappingAddresses.path` 和 `mappingAddresses.port`。工厂范围执行轮可用 `machine.gateway.settings.configure` 指定 1 到 65535 的 `sharedPort` 或用 `null` 关闭共享监听。
 
 ## 5. 行为
+
+本机、Podman 和 Kiri 共用启动准入图。按 [常驻规则](instances.md) 顺序向该实例的环回端口发 GET，不跟随重定向。额外检查通过后仍须通过 `healthPath`、存活和当前发布权核验。新策略不得复用旧策略下的就绪结论。启动失败保留原活动版本。无策略字段的历史版本按默认流程启动。
 
 本机终端的 `bun run` 包脚本由 Bun 执行，包括脚本中的 `node` 兼容命令。本机 Web Machine 直接用 Bun 启动已校验的源码文件，兼容声明为 `node` 的 JavaScript 入口。用户明确指定的外部终端程序仍按原命令调用。
 
@@ -137,6 +146,8 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 无效请求、范围和清单分别报 `MACHINE_DEVELOPMENT_INVALID`、`MACHINE_SCOPE_INVALID`、`MACHINE_MANIFEST_INVALID`。共享头或审批变化报 `MACHINE_DEVELOPMENT_CONFLICT`，无权发布报 `MACHINE_PUBLISH_APPROVAL`，数据库不兼容报 `MACHINE_DATABASE_SCHEMA_INCOMPATIBLE`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/machine-web-runtime.test.ts#Foreman validates, simulates and publishes pinned Web Machine probes before admission and rollback`
 
 - 验收：`backend/tests/git-gateway.test.ts#Git push preflight leaves no dispatch record and reconciles only provable descendants`
 - 验收：`backend/tests/host-git.test.ts#paired Git host transfers only the approved branch and reconciles a lost push reply after reconnect`

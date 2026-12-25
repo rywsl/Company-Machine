@@ -691,8 +691,14 @@ test("Foreman and Developer mailboxes share the approval while fencing the works
     expect(await ask(operator.root, "machine.dev.decide", decision)).toMatchObject({ error: { code: "MACHINE_DEVELOPMENT_FORBIDDEN" } });
     expect(await ask(foreman.root, "machine.dev.decide", { ...decision, systemId: other.id })).toMatchObject({ error: { code: "MACHINE_DEVELOPMENT_FORBIDDEN" } });
     expect(await ask(foreman.root, "machine.dev.decide", decision)).toMatchObject({ ok: true });
+    expect(await ask(operator.root,"machine.policy.draft",{machineId,lifecycle:{mode:"default"}}))
+      .toMatchObject({error:{code:"MACHINE_DEVELOPMENT_FORBIDDEN"}});
+    expect(await ask(foreman.root,"machine.policy.validate",{machineId}))
+      .toMatchObject({ok:true,result:{lifecycle:{mode:"default"},mandatory:"/"}});
     expect(await ask(operator.root, "machine.dev.publish", { machineId })).toMatchObject({ error: { code: "MACHINE_PUBLISH_APPROVAL" } });
     expect(await ask(foreman.root, "machine.dev.publish", { machineId })).toMatchObject({ ok: true });
+    expect(await ask(foreman.root,"machine.policy.explain",{machineId,frame:{stage:"probe",outcome:"ok"}}))
+      .toMatchObject({ok:true,result:{decision:{action:"admit",owner:"supervisor"}}});
     running = false;
     expect(await ask(operator.root, "machine.dev.publish", { machineId })).toMatchObject({ error: { code: "AUTHORED_MACHINE_CALL_ENDED" } });
   } finally {

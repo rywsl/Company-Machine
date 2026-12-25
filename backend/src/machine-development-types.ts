@@ -18,6 +18,7 @@ export function machineBasePath(scope: MachineScope): string {
 export type MachineRuntimeManifest = {
   internalPort: number;
   healthPath: string;
+  healthProbes?: Record<string,string>;
   runtime?: "bun" | "container" | "node" | "python";
   command?: string[];
   containerfile?: string;
@@ -68,6 +69,7 @@ export type MachinePublishCandidate = {
   sourceRef: string;
   scope: MachineScope;
   runtime: MachineRuntimeManifest;
+  lifecycle?: import("./machine-web-policy").WebLifecycle;
   expectedImageDigest?: string;
 };
 
@@ -133,6 +135,10 @@ export type MachineDevelopmentState = {
   decision?: MachineDecision;
   decisions: MachineDecision[];
   active?: MachineRelease;
+  policyDraft?: {
+    commit:string; lifecycle:import("./machine-web-policy").WebLifecycle;
+    approvalId?:string; releaseId?:string; author:string; createdAt:string;
+  };
   releases: MachineRelease[];
   restored?: Omit<MachineRelease, "approvalId" | "publishedBy" | "publishedAt">;
   gitBundleRef?: string;
@@ -188,8 +194,15 @@ export function parseMachineScope(value: unknown): MachineScope {
     ...(db && { postgres: { mode: db.mode as "managed" | "binding", resourceId: db.resourceId as string } }) };
 }
 
+export function webProbePath(value:unknown):value is string {
+  return typeof value==="string" && value.length<=300 &&
+    /^\/(?:[A-Za-z0-9_~-][A-Za-z0-9_.~-]*\/)*[A-Za-z0-9_~.-]*$/.test(value) &&
+    !value.split("/").some(part=>part==="." || part==="..");
+}
+
 export function parseMachineManifest(value: unknown): MachineRuntimeManifest {
   const raw = machineObject(value);
+  const probes = machineObject(raw?.healthProbes);
   const databaseSchema = machineObject(raw?.databaseSchema);
   const ownershipRaw = machineObject(raw?.ownership);
   const version = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value);
@@ -217,9 +230,9 @@ export function parseMachineManifest(value: unknown): MachineRuntimeManifest {
   }) && new Set((toolEntries ?? []).map((entry) => machineObject(entry)?.name)).size === (toolEntries ?? []).length;
   if (!raw || !machinePort(raw.internalPort)
     || raw.runtime !== undefined && raw.runtime !== "bun" && raw.runtime !== "container" && raw.runtime !== "node" && raw.runtime !== "python"
-    || raw.healthPath !== undefined && (typeof raw.healthPath !== "string" || raw.healthPath.length > 300
-      || !/^\/(?:[A-Za-z0-9_~-][A-Za-z0-9_.~-]*\/)*[A-Za-z0-9_~.-]*$/.test(raw.healthPath)
-      || raw.healthPath.split("/").some(part => part === "." || part === ".."))
+    || raw.healthPath !== undefined && !webProbePath(raw.healthPath)
+    || raw.healthProbes !== undefined && (!probes || Object.keys(probes).length>24 ||
+      Object.entries(probes).some(([key,path])=>!/^[a-z][a-z0-9_]{0,47}$/.test(key) || !webProbePath(path)))
     || raw.command !== undefined && (!Array.isArray(raw.command) || !raw.command.length || raw.command.length > 32
       || raw.command.some(arg => typeof arg !== "string" || !arg.length || arg.length > 2048 || /[\x00-\x1f\x7f]/.test(arg)))
     || raw.containerfile !== undefined && !portable(raw.containerfile)
@@ -228,7 +241,7 @@ export function parseMachineManifest(value: unknown): MachineRuntimeManifest {
     || !validTools || !validOwnership
     || raw.databaseSchema !== undefined && (!databaseSchema || !version(databaseSchema.version) || !Array.isArray(databaseSchema.reads)
       || databaseSchema.reads.length > 32 || !databaseSchema.reads.every(version) || Object.keys(databaseSchema).some(key => key !== "version" && key !== "reads"))
-    || Object.keys(raw).some(key => !["internalPort", "healthPath", "runtime", "command", "containerfile", "entrypoint", "image", "databaseSchema", "tools", "ownership"].includes(key))) {
+    || Object.keys(raw).some(key => !["internalPort", "healthPath", "healthProbes", "runtime", "command", "containerfile", "entrypoint", "image", "databaseSchema", "tools", "ownership"].includes(key))) {
     machineFailure("MACHINE_MANIFEST_INVALID", "machine.web.json 的启动配置无效");
   }
   const tools = (toolEntries ?? []).map((entry) => {
@@ -245,6 +258,7 @@ export function parseMachineManifest(value: unknown): MachineRuntimeManifest {
       ...(Array.isArray(rule.operators) && { operators: [...new Set(rule.operators as string[])] }) };
   }) };
   return { internalPort: raw.internalPort, healthPath: raw.healthPath as string | undefined ?? "/",
+    ...(probes && {healthProbes:{...probes} as Record<string,string>}),
     runtime: (raw.runtime as MachineRuntimeManifest["runtime"] | undefined) ?? "bun",
     ...(raw.command && { command: raw.command as string[] }),
     ...(raw.containerfile && { containerfile: raw.containerfile }),

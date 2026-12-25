@@ -14,6 +14,23 @@
 
 例如，管理端为 3000、共享端口为 8080，Machine 子路径为 /orders，独立端口为 9101 时，三个入口分别为 http://127.0.0.1:3000/orders/、http://127.0.0.1:8080/orders/ 和 http://127.0.0.1:9101/。本机 Bun 网关直接监听这些端口。
 
+## 自定义启动检查
+
+默认检查 `healthPath`。如果还要等待文档或插件就绪，在 `machine.web.json` 加入 `"healthProbes":{"document":"/ready/document","tools":"/ready/tools"}`。这些端点应只读，就绪时返回 2xx。
+
+1. 厂长用 `machine.policy.validate` 指定 `systemId`、`machineId`、`commit`，读取 `lifecycle.baseRef` 和 `available`。
+2. 将下面的规则放入 `lifecycle.mrl`，同时提供 `mode=custom` 和返回的 `baseRef`。用 `machine.policy.simulate` 和 `frame={"stage":"check_tools","outcome":"unknown"}` 检查故障去向。预演不会启动应用。
+3. 用 `machine.policy.draft` 保存提交与规则，核对 `machine.policy.diff` 后，将草案的 `commit` 与 `lifecycle.revision` 作为 `commit` 和 `revision` 提交给 `machine.policy.publish`。仍需有效的入口审批。用 `machine.policy.explain` 查看生效规则，或用 `machine.policy.rollback` 指定 `releaseId` 恢复对应代码和策略。
+
+```text
+module orders.
+rel step(stage:string, hook:string, target:string, seconds:int).
+step("attached","document","check_tools",10).
+step("check_tools","tools","probe",5).
+```
+
+两个额外检查通过后仍会检查 `healthPath`。要恢复默认流程，显式提交 `lifecycle={"mode":"default"}`。
+
 ## 应用页面和 API
 
 将容器内 HTTP 服务绑定到 0.0.0.0 并在 machine.web.json 中填写 internalPort。浏览器在每台 Machine 的独立来源加载应用，因此可从 / 引用脚本、样式和 API。打开管理站或共享网关上的深层链接时，浏览器地址保留原子路径，应用收到移除入口前缀后的路径和查询串。独立端口上的浏览器页面直接跳转到该 Machine 的浏览器来源。独立来源在本机形如 http://m-〈Machine 标识的摘要〉.localhost:3000。

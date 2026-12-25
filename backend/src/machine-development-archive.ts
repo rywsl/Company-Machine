@@ -3,6 +3,7 @@ import {
   type MachineDevelopmentState,
 } from "./machine-development-types";
 import type { AsyncStateDatabase } from "./state-database";
+import { webLifecycle } from "./machine-web-policy";
 
 const ref = /^cas:\/\/sha256:[0-9a-f]{64}$/;
 const digest = /^sha256:[0-9a-f]{64}$/;
@@ -33,10 +34,11 @@ export function validateMachineDevelopmentArchive(value: unknown, units: readonl
       throw new Error("invalid Machine development archive release");
     }
     const scope = parseMachineScope(release.scope);
+    const runtime = parseMachineManifest(release.runtime);
     if (scope.publishers.length) throw new Error("Machine development archive contains publisher grants");
     return { machineId: unit.id, gitBundleRef, restored: { machineId: unit.id, id: release.id, businessSystemId: release.businessSystemId,
       projectId: unit.projectId, commit: release.commit, sourceRef: release.sourceRef, imageDigest: release.imageDigest,
-      scope, runtime: parseMachineManifest(release.runtime) } };
+      scope, runtime, ...(release.lifecycle!==undefined && {lifecycle:webLifecycle(runtime,release.lifecycle,true).lifecycle}) } };
   });
 }
 

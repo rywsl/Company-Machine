@@ -18,6 +18,63 @@ import { reapWebInstances, requireWebCleanup } from "../src/machine-web-ownershi
 import { MachinePostgres } from "../src/machine-postgres";
 import { createZip } from "../src/zip";
 
+test("Foreman validates, simulates and publishes pinned Web Machine probes before admission and rollback",{timeout:30_000},async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-web-policy-"));
+  const workspace={root:join(root,"workspace"),container:false};
+  const app=startServer({storageRoot:root,dbPath:join(root,"state.db"),legacyPath:join(root,"legacy.db"),
+    runtime:new LocalProvider(),port:0,dispatchWork:false});
+  try {
+    const system=app.store.createBusinessSystem({name:"Checks"});
+    const actor={role:"foreman" as const,id:"foreman",businessSystemId:system.id};
+    const service=app.machineWeb.development;
+    const {machineId}=await service.execute("machine.dev.create",{name:"Orders"},actor) as MachineDevelopmentRecord;
+    const run=(op:string,args:Record<string,unknown>={})=>service.execute("machine."+op,{machineId,...args},actor,workspace);
+    await mkdir(workspace.root);
+    await writeFile(join(workspace.root,"machine.web.json"),JSON.stringify({internalPort:3010,healthPath:"/live",
+      entrypoint:"main.ts",healthProbes:{document:"/document",tools:"/tools",invalid:"/wrong"}}));
+    await writeFile(join(workspace.root,"main.ts"),`
+      const calls=[];
+      Bun.serve({port:3010,fetch(req){
+        const path=new URL(req.url).pathname;
+        if (path==="/calls") return Response.json(calls);
+        calls.push(path);
+        return path==="/wrong"?new Response(null,{status:302,headers:{location:"/live"}}):new Response("ok");
+      }});
+    `);
+    const {commit}=await run("dev.commit",{workspaceDir:".",expectedHead:null,message:"Add health routes"}) as {commit:string};
+    const request=await run("dev.request",{reason:"Orders",scope:{path:"/orders",onManagementPort:true,access:"machine",publishers:[]}}) as MachineDevelopmentRecord;
+    await run("dev.decide",{decision:"approve",requestId:request.state.pending!.id,reason:"Approved"});
+    const baseline=await run("policy.validate",{commit}) as {lifecycle:{baseRef:string}};
+    const custom={mode:"custom",baseRef:baseline.lifecycle.baseRef,mrl:
+      'module orders.\nrel step(stage:string, hook:string, target:string, seconds:int).\n'+
+      'step("attached","document","check_tools",1).\nstep("check_tools","tools","probe",1).'};
+    await expect(run("policy.validate",{commit,lifecycle:{...custom,baseRef:"old"}})).rejects.toHaveProperty("code","MACHINE_POLICY_INVALID");
+    await expect(run("policy.validate",{commit,lifecycle:{...custom,mrl:custom.mrl.replace('"tools"','"unapproved"')}})).rejects.toHaveProperty("code","MACHINE_POLICY_INVALID");
+    await expect(run("policy.simulate",{commit,lifecycle:custom,frame:{stage:"check_tools",outcome:"unknown"}}))
+      .resolves.toMatchObject({decision:{action:"inspect",owner:"foreman"}});
+    const draft=await run("policy.draft",{commit,lifecycle:custom}) as {lifecycle:{revision:string}};
+    expect(await run("policy.diff")).toMatchObject({changed:true,proposed:{mandatory:"/live",
+      steps:[{path:"/document"},{path:"/tools"}]}});
+    expect(existsSync(join(root,"machine-web-instances"))).toBe(false);
+    await expect(run("policy.publish",{commit,revision:"old"})).rejects.toHaveProperty("code","MACHINE_DEVELOPMENT_CONFLICT");
+    const release=await run("policy.publish",{commit,revision:draft.lifecycle.revision}) as MachineDevelopmentRecord;
+    const calls=()=>fetch(new URL("/orders/calls",app.server.url),{headers:{accept:"application/json"}}).then(r=>r.json()) as Promise<string[]>;
+    expect((await calls()).slice(0,3)).toEqual(["/document","/tools","/live"]);
+    expect(await run("policy.explain")).toMatchObject({lifecycle:draft.lifecycle,commit});
+    await expect(run("dev.publish",{commit,lifecycle:{...custom,mrl:custom.mrl.replace('"tools"','"invalid"')}}))
+      .rejects.toHaveProperty("code","MACHINE_HEALTH_FAILED");
+    expect((await calls()).slice(0,3)).toEqual(["/document","/tools","/live"]);
+    await run("dev.publish",{commit,lifecycle:{mode:"default"}});
+    expect((await calls())[0]).toBe("/live");
+    await run("policy.rollback",{releaseId:release.state.active!.id});
+    expect((await calls()).slice(0,3)).toEqual(["/document","/tools","/live"]);
+    expect((await service.get(machineId))!.state.active!.lifecycle).toEqual(draft.lifecycle);
+  } finally {
+    await app.shutdown();
+    await rm(root,{recursive:true,force:true,maxRetries:5});
+  }
+});
+
 test("Web Machine controller loss stops owned work and recovery requires the original exit receipt", {timeout:15_000}, async()=>{
   const root = mkdtempSync(join(tmpdir(),"mao-web-owner-"));
   const parent = join(root,"machine-web-instances");

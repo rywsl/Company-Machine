@@ -20,6 +20,23 @@ http://127.0.0.1:8080/orders/
 http://127.0.0.1:9101/
 ~~~
 
+## Custom readiness checks
+
+Use `healthPath` for the final health check. If a document and its tools must be ready first, add `"healthProbes":{"document":"/ready/document","tools":"/ready/tools"}` to `machine.web.json`. Each path should be read-only and return 2xx when ready.
+
+1. As Foreman, call `machine.policy.validate` with `systemId`, `machineId` and `commit` to read `lifecycle.baseRef` and `available`.
+2. Set `lifecycle.mode` to `custom`, copy the returned `baseRef` and put the following source in `lifecycle.mrl`. Use `machine.policy.simulate` with `frame={"stage":"check_tools","outcome":"unknown"}` to preview failure handling without launching the service.
+3. Save the approved commit and policy with `machine.policy.draft`. Review `machine.policy.diff` and send the draft's commit and policy revision to `machine.policy.publish`. A current route approval is required. Inspect the release with `machine.policy.explain`. Use `machine.policy.rollback` with `releaseId` to restore code and policy together.
+
+```text
+module orders.
+rel step(stage:string, hook:string, target:string, seconds:int).
+step("attached","document","check_tools",10).
+step("check_tools","tools","probe",5).
+```
+
+Set `lifecycle={"mode":"default"}` to return to the default check.
+
 ## Browser and API access
 
 Each Machine gets a separate browser origin such as `http://m-<digest>.localhost:3000`. Reference scripts, styles and APIs from `/`. Deep links on management and shared ports keep the public path in the address bar. The app receives the path without the prefix and retains the query string. Browser navigation on a dedicated port redirects to the isolated origin.

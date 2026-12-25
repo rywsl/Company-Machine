@@ -388,8 +388,12 @@ export class MachineGit {
     return [...new Set(output!.toString().split(/\r?\n/u).map((value: string) => value.trim()).filter(Boolean))].sort();
   }
 
+  async readFiles(commit:string) {
+    return this.files(await this.resolve(commit));
+  }
+
   async snapshot(commit: string) {
-    const files = await this.files(await this.resolve(commit));
+    const files = await this.readFiles(commit);
     const bytes = await createZip(files);
     await readAuthoredProjectSourceArchive(bytes);
     const digest = digestBytes(bytes);

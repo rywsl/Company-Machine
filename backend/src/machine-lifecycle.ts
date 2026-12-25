@@ -8,7 +8,7 @@ type Outcome = typeof outcomes[number];
 type Action = "probe"|"admit"|"inspect"|"drain"|"retire"|"backoff"|"quarantine"|"check";
 type Owner = "supervisor"|"foreman";
 type Decision = { action:Action; owner:Owner; seconds:number; target?:string };
-type Probe = { command:string[]; seconds:number };
+type Probe = { command:string[]; seconds:number; hook:string };
 const phases = ["attached","probe"] as const;
 const baseline = new Map<string,Decision>();
 const base = buildRuleProgram([{name:"machine/resident.mrl",source}]);
@@ -68,7 +68,7 @@ export function compileResidentPolicy(raw:unknown, approved:unknown = {}) {
         const argv = approved[hook];
         if (probes.has(stage) || !Array.isArray(argv) || !argv.length || argv.length>64 ||
             argv.some(item=>typeof item!=="string" || item.length>2048 || item.includes("\0")) || !argv[0]) invalid("hook_or_conflict",stage);
-        probes.set(stage,{command:[...argv],seconds});
+        probes.set(stage,{command:[...argv],seconds,hook});
         decisions.set(stage+"/ok",{action:"check",owner:"supervisor",seconds,target});
         for (const outcome of ["failed","cancelled","unknown"]) decisions.set(stage+"/"+outcome,baseline.get("probe/"+outcome)!);
       }
@@ -88,7 +88,10 @@ export function compileResidentPolicy(raw:unknown, approved:unknown = {}) {
       invalid("invalid_mrl");
     }
   }
-  const revision = probes.size ? digestBytes(canonicalBytes([residentRevision,Array.from(decisions),Array.from(probes)])) : residentRevision;
+  // Keep deployed Registry revisions stable. The original digest identifies
+  // the resolved command and budget, independent of the hook's display name.
+  const resolved = Array.from(probes,([stage,{command,seconds}])=>[stage,{command,seconds}]);
+  const revision = probes.size ? digestBytes(canonicalBytes([residentRevision,Array.from(decisions),resolved])) : residentRevision;
   function decide(key:string) {
     const result = decisions.get(key);
     if (!result) return invalid("unknown_frame",key);
@@ -96,6 +99,17 @@ export function compileResidentPolicy(raw:unknown, approved:unknown = {}) {
   }
   return {
     revision,
+    steps() {
+      const steps = [];
+      let stage="attached";
+      while (probes.has(stage)) {
+        const {hook,seconds}=probes.get(stage)!;
+        const target=decide(stage+"/ok").target!;
+        steps.push({stage,hook,seconds,target});
+        stage=target;
+      }
+      return steps;
+    },
     outcome: (stage:string,outcome:Outcome)=>decide(stage+"/"+outcome),
     disposition: (desired:"running"|"stopped",evidence:"absent"|"unknown",spent:boolean)=>
       decide([desired,evidence,spent?"spent":"open"].join("/")),

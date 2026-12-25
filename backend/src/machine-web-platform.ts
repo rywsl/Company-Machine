@@ -25,7 +25,8 @@ const settingsKey = "machine_web_gateway";
 const cleanupPolicy = compileResidentPolicy(undefined);
 const cleanupDecision = cleanupPolicy.disposition("stopped","unknown",false);
 const tokenKey = (id: string) => "machine_web_token_" + createHash("sha256").update(id).digest("hex");
-const keyFor = (c: MachinePublishCandidate) => JSON.stringify([c.commit, c.sourceRef, c.runtime, machineBasePath(c.scope), c.scope.postgres ?? null]);
+const keyFor = (c: MachinePublishCandidate) => JSON.stringify([c.commit,c.sourceRef,c.runtime,machineBasePath(c.scope),
+  c.scope.postgres??null,c.lifecycle??null]);
 
 export class MachineWebPlatform {
   readonly gateway: MachineWebGateway;
@@ -57,7 +58,7 @@ export class MachineWebPlatform {
       applicationOrigin:env.MAO_MACHINE_APPS_ORIGIN, isolatedOriginTemplate:env.MAO_MACHINE_ORIGIN_TEMPLATE });
     this.postgres = new MachinePostgres(options);
     this.start = options.start ?? startMachineWebInstance({...options, postgres:this.postgres});
-    this.development = new MachineDevelopment({...options, publish: candidate => this.prepare(candidate.machineId, candidate.scope, candidate),
+    this.development = new MachineDevelopment({...options, publish: (candidate,current) => this.prepare(candidate.machineId, candidate.scope, candidate,current),
       prepareApproval: (record, audit) => this.prepare(record.machineId, audit.scope, record.state.active && {
         ...record.state.active, scope:audit.scope, expectedImageDigest:record.state.active.imageDigest }),
       onChange: id => this.remove(id),
@@ -89,7 +90,7 @@ export class MachineWebPlatform {
     return { sharedPort:this.sharedPort, routes:[...routes.values()] };
   }
 
-  private async prepare(id: string, scope: MachineScope, candidate?: MachinePublishCandidate) {
+  private async prepare(id: string, scope: MachineScope, candidate?: MachinePublishCandidate,current?:()=>Promise<boolean>) {
     if (this.closing || this.preparations.has(id)) throw new FactoryError("MACHINE_DEVELOPMENT_CONFLICT","Machine 正在切换版本");
     let finished!: () => void;
     this.preparations.set(id,new Promise<void>(resolve => { finished = resolve; }));
@@ -105,7 +106,7 @@ export class MachineWebPlatform {
       const reuse = old && key === old.key && await old.instance.alive();
       if (old && key === old.key && !reuse) await old.instance.close();
       if (candidate && !reuse) {
-        created = await this.start(candidate);
+        created = await this.start(candidate,async()=>!this.closing && this.running.get(id)===old && (!current || await current()));
         this.unresolved.delete(id);
       }
       const instance = created ?? (reuse ? old.instance : undefined);
