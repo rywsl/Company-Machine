@@ -37,6 +37,7 @@
 5. SQLite 初始化时检查转换唯一索引和空摘要。需要升级时，按数据库的 ID 顺序计算五个字段的摘要，每组保留最小 ID。先删除重复行，再回填摘要并建立唯一索引。重复启动不再逐行读取转换，新增转换直接用摘要查重。
 6. SQLite 补齐历史列后，用 `unit_runs_run` 的前两列支持按运行和状态查询，移除三个重复索引。故障恢复按故障单元及尝试查验证记录，分别按来源和关联 ID 查待办卡，按收件箱及状态查信号。
 7. 同步 SQLite 只取当前厂长轮次之前最近四条已完成的用户、人工或操作员消息，按队列顺序提供上下文。仅匹配元数据中字符串类型的 `inbox_id`，忽略损坏的 JSON，按时间再按 ID 取各轮最新回复。其他提供方不执行 SQLite 表达式索引语句。
+8. 异步 SQLite 的单条语句或事务第一条语句遇到 SQLITE_BUSY 时让出事件循环，最多退避 12 次。多语句、已读后的锁升级和事务回调均不重放。等待耗尽则返回失败。
 
 ## 6. 错误
 
@@ -47,6 +48,7 @@
 - 验收：`backend/tests/storage-providers.test.ts#SQLite upgrades conversion identities once and checks new rows by digest`
 - 验收：`backend/tests/storage-providers.test.ts#SQLite replaces duplicate unit indexes and probes fault evidence by key`
 - 验收：`backend/tests/storage-providers.test.ts#SQLite fetches four eligible Foreman turns and the latest indexed replies`
+- 验收：`backend/tests/storage-bun-sql.test.ts#async SQLite waits for an external writer without replaying the transaction callback`
 - 验收：`backend/tests/storage-bun-sql.test.ts#Bun SQLite upgrades mixed conversion rows and installs fault indexes on reopen`
 - 验收：`backend/tests/storage-bun-sql.test.ts#SQLite conversion indexes tolerate concurrent initialization on one file`
 - 验收：`backend/tests/operator-handoff.test.ts#a permission grant during business pause settles the exact wait without dispatching`

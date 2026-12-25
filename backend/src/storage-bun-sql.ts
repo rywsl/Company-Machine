@@ -285,15 +285,30 @@ export class BunSqlStateProvider implements AsyncStateProvider {
     if (this.closed) throw new ProviderError("PROVIDER_UNAVAILABLE", `${this.kind} provider is closed`, { reason: "closed" });
   }
 
+  // Native busy_timeout blocks the Bun thread, including a writer on
+  // another local connection. Yield instead. Never retry a transaction
+  // callback, a multi-statement batch or an upgrade of an existing read.
+  private async statement<T>(client: BunSqlClient, sql: string, params: readonly unknown[], first = true): Promise<T[]> {
+    const query = translate(this.kind, sql);
+    if (!first || this.kind !== "sqlite" || query.includes(";")) return client.unsafe<T>(query, params);
+    for (let attempt = 0; ; attempt++) {
+      try { return await client.unsafe<T>(query, params); }
+      catch (error) {
+        if (attempt >= 12 || (error as { code?: string })?.code !== "SQLITE_BUSY") throw error;
+        await new Promise(resolve => setTimeout(resolve, Math.min(10 * 2 ** attempt, 100)));
+      }
+    }
+  }
+
   async query<T = Record<string, unknown>>(sql: string, params: readonly unknown[] = []): Promise<T[]> {
     this.ensureOpen();
-    try { return await this.client.unsafe<T>(translate(this.kind, sql), params); }
+    try { return await this.statement<T>(this.client, sql, params); }
     catch (error) { throw providerError(this.kind, error); }
   }
 
   async execute(sql: string, params: readonly unknown[] = []): Promise<{ changes: number; lastInsertRowid?: number }> {
     this.ensureOpen();
-    try { return resultMetadata(await this.client.unsafe(translate(this.kind, sql), params)); }
+    try { return resultMetadata(await this.statement(this.client, sql, params)); }
     catch (error) { throw providerError(this.kind, error); }
   }
 
@@ -306,14 +321,15 @@ export class BunSqlStateProvider implements AsyncStateProvider {
     try {
       this.ensureOpen();
       return await this.client.begin(async (client) => {
+        let statements = 0;
         try {
           return await work({
             query: async <R = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) => {
-              try { return await client.unsafe<R>(translate(this.kind, sql), params); }
+              try { return await this.statement<R>(client, sql, params, statements++ === 0); }
               catch (error) { throw new TransactionClientError(error); }
             },
             execute: async (sql: string, params: readonly unknown[] = []) => {
-              try { return resultMetadata(await client.unsafe(translate(this.kind, sql), params)); }
+              try { return resultMetadata(await this.statement(client, sql, params, statements++ === 0)); }
               catch (error) { throw new TransactionClientError(error); }
             },
           });

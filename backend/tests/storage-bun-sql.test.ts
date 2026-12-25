@@ -252,6 +252,37 @@ test("Bun SQLite provider uses the Promise-only SQL boundary and idempotent migr
   } finally { await provider.close(); }
 });
 
+test("async SQLite waits for an external writer without replaying the transaction callback", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-writer-"));
+  const path = join(root, "state.db");
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://" + path });
+  const writer = Bun.spawn([process.execPath, "--no-env-file", "-e", `
+    import { Database } from "bun:sqlite";
+    const db = new Database(process.argv[1]);
+    db.exec("CREATE TABLE attempts(id INTEGER PRIMARY KEY); BEGIN IMMEDIATE; INSERT INTO attempts VALUES(1)");
+    console.log("locked");
+    await Bun.sleep(350);
+    db.exec("COMMIT");
+    db.close();
+  `, path], { stdout: "pipe", stderr: "inherit" });
+  try {
+    expect(new TextDecoder().decode((await writer.stdout.getReader().read()).value).trim()).toBe("locked");
+    let calls = 0;
+    await provider.transaction(async tx => {
+      calls++;
+      await tx.execute("INSERT INTO attempts VALUES(2)");
+    });
+    expect(calls).toBe(1);
+    expect(await writer.exited).toBe(0);
+    expect(await provider.query("SELECT id FROM attempts ORDER BY id")).toEqual([{ id: 1 }, { id: 2 }]);
+    expect((await provider.query<{ timeout: number }>("PRAGMA busy_timeout"))[0].timeout).toBe(0);
+  } finally {
+    await writer.exited;
+    await provider.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Bun SQLite upgrades mixed conversion rows and installs fault indexes on reopen", async () => {
   const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
   const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider), { uuid: () => "z" });
