@@ -9,7 +9,7 @@ type LaunchSpec = LocalLaunch & { command: string[]; cwd: string; env: Record<st
 type Receipt = {
   fingerprint: string; generation: string; supervisor: number; main?: number; nonce?: string;
   group: "direct" | "windows-job"; started: string; ended?: string; exitCode?: number | null;
-  remaining?: number | null; stopped?: boolean; failed?: boolean;
+  remaining?: number | null; stopped?: boolean; failed?: boolean; timedOut?: boolean;
 };
 
 function uncertain(): never {
@@ -57,13 +57,17 @@ export function ownedLocalExit({directory,generation}: LocalLaunch) {
 
 export type OwnedProcess = {
   alive(): boolean;
+  ready(): Promise<void>;
   stop(): void;
   wait(): Promise<Receipt>;
 };
 
-export function startOwnedLocal(spec: LocalLaunch & {
+type OwnedLaunch = LocalLaunch & {
   command: string[]; cwd: string; env: Record<string,string>; stdout?: string; stderr?: string; stdin?: Uint8Array;
-}): OwnedProcess {
+  deadlineMs?:number;
+};
+
+export function startOwnedLocal(spec: OwnedLaunch): OwnedProcess {
   const {command, generation, env, stdin} = spec;
   const directory = resolve(spec.directory), cwd = resolve(spec.cwd);
   const stdout = spec.stdout ? resolve(spec.stdout) : null, stderr = spec.stderr ? resolve(spec.stderr) : null;
@@ -89,18 +93,56 @@ export function startOwnedLocal(spec: LocalLaunch & {
   try {
     writeFileSync(join(directory,"launch"),JSON.stringify({generation,fingerprint,supervisor:child.pid}),
       {flag:"wx",mode:0o600,encoding:"utf8"});
-    child.stdin!.write(JSON.stringify({command,generation,env,directory,cwd,stdout,stderr,fingerprint,truncate:true,
+    child.stdin!.write(JSON.stringify({command,generation,env,directory,cwd,stdout,stderr,fingerprint,truncate:true,deadlineMs:spec.deadlineMs,
       ...(stdin && {input:Buffer.from(stdin).toString("base64")})}) + "\n");
     void Promise.resolve(child.stdin!.flush()).catch(stop);
   } catch (error) { stop(); throw error; }
+  const alive = ()=>!stopping && child.exitCode===null;
+  let confirmed: Receipt | undefined;
   return {
-    alive:()=>!stopping && child.exitCode===null,
+    alive,
+    async ready() {
+      for (let i=0;i<400 && alive();i++) {
+        const running = receiptAt(join(directory,"running"));
+        if (running) {
+          if (running.fingerprint!==fingerprint || running.generation!==generation || running.supervisor!==child.pid ||
+              !running.main || (process.platform==="win32" && running.group!=="windows-job")) return uncertain();
+          return;
+        }
+        await pause();
+      }
+      throw new FactoryError("INSTANCE_DIED","本机主进程未能确认启动");
+    },
     stop,
     async wait() {
       if (await Promise.race([exited,deadline]) !== 0) return uncertain();
-      return ownedLocalExit({directory,generation});
+      return confirmed ??= ownedLocalExit({directory,generation});
     },
   };
+}
+
+/** Wait for the supervisor to release the generation before using a result,
+ * returning a timeout, or propagating cancellation to the scheduler. */
+export async function runOwnedLocal(spec:OwnedLaunch, timeoutMs:number, signal?:AbortSignal) {
+  signal?.throwIfAborted();
+  const child = startOwnedLocal({...spec,deadlineMs:Date.now()+timeoutMs});
+  return waitForOwnedExit(child,timeoutMs,signal);
+}
+
+export async function waitForOwnedExit(child:OwnedProcess, timeoutMs:number, signal?:AbortSignal) {
+  let timedOut = false;
+  const timer = setTimeout(()=>{timedOut=true;child.stop();},timeoutMs);
+  signal?.addEventListener("abort",child.stop,{once:true});
+  try {
+    const receipt = await child.wait();
+    signal?.throwIfAborted();
+    timedOut ||= receipt.timedOut === true;
+    if (!timedOut && (receipt.failed || receipt.stopped || !receipt.main)) return uncertain();
+    return {exitCode:timedOut ? null : receipt.exitCode ?? null,timedOut,receipt};
+  } finally {
+    signal?.removeEventListener("abort",child.stop);
+    clearTimeout(timer);
+  }
 }
 
 /** Launch once. Reattachment uses an active challenge, never a process name,

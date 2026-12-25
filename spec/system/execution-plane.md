@@ -30,6 +30,8 @@
 - 实现：`backend/src/owner-resources.ts#OwnerResources`
 - 实现：`backend/src/execution-model.ts#ownerMatches`
 - 实现：`backend/src/execution-worker.ts#ExecutionWorker`
+- 实现：`backend/runtime/local-supervision.ts#runOwnedLocal`
+- 实现：`backend/runtime/local-supervision.ts#ownedLocalExit`
 - 实现：`backend/src/execution-worker.ts#darwinAvailableMiB`
 - 实现：`backend/src/execution-worker.ts#darwinMemorySnapshot`
 - 实现：`backend/src/execution-offline.ts#OfflineWindow`
@@ -90,6 +92,8 @@
 8. 管理权威变更后，旧连接、旧控制面和旧任务均不能提交，主机必须在新代次重新连接。接管者再次失败时，未被新进度取代的已封存检查点仍可再次接管。结果提交与生产回执登记使用同一 SQL 事务。
 
 9. 受控子进程明确以非零状态码退出时，保存失败原因并返回 `AUTHORED_MACHINE_FAILED`。执行中失联、收到终止信号或上传未确认时进入 `result_unknown`。两类结果均不自动重跑原生程序。
+
+   本地与远端节点按分配号独占工作目录。运行回执代次绑定完整的分配授权摘要。监督器确认停止后才能读取结果或封存检查点。未确认清理时保存 `stop_unconfirmed` 和占用，包括准备中的依赖安装。节点重启后再次收到取消时核对同一目录中的监督记录。错误代次或缺失退出证明不能释放占用。确认停止只释放资源，业务结果仍须核对。
 10. 执行节点按应用版本主版本相同、当前或前一次版本接收任务。升级必须由管理员排空主机，本机操作人提供可信的独立包及摘要。先校验摘要，另目录自检，重新核对设备和连接，再原子切换本地版本指针。保留上一版本直到下一次成功切换。详见[节点操作指南](../../docs/zh-CN/execution-nodes.md)。
 11. 每次获取输入需确认该分配权限，即使本地已有缓存或其他任务正在下载。节点默认保留至多 20 GiB 的已完成对象，按近期使用顺序回收。执行中输入和未完成分块保留，空间占用可能暂时超过额度。
 
@@ -196,6 +200,7 @@
 - 验收：`backend/tests/execution-plane.test.ts#cancellation reserves exclusive slots until the assigned worker acknowledges shutdown`
 
 - 验收：`backend/tests/execution-plane.test.ts#a witnessed Machine exit fails once while loss of the running worker requires reconciliation`
+- 验收：`backend/tests/execution-plane.test.ts#a restarted worker cannot acknowledge cancellation until the allocated process has stopped`
 - 验收：`backend/tests/execution-plane.test.ts#node update verifies a Bun bundle, requires drain and preserves its rollback target`
 - 验收：`backend/tests/execution-plane.test.ts#cache hits reauthorize every consumer and eviction retains active input leases`
 - 验收：`backend/tests/execution-plane.test.ts#a Bun Machine resumes its sealed application state after worker loss only with explicit reconciliation`

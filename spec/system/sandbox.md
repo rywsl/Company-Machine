@@ -23,6 +23,8 @@
 - 实现：`backend/src/legacy/sandbox.ts#LocalProvider`
 
 - 实现：`backend/runtime/local-supervision.ts#LocalSupervisor`
+- 实现：`backend/runtime/local-supervision.ts#startOwnedLocal`
+- 实现：`backend/runtime/local-supervision.ts#waitForOwnedExit`
 
 ## 3. 接口
 
@@ -52,6 +54,8 @@
 
 8. Registry 本机常驻主命令通过独立监督进程启动。Windows 启动器在执行应用前加入专用 Job Object，监督器在关闭时检查活跃进程数为零。其他系统当前仅跟踪直接子进程，退出记录中的 remaining 为 null。历史记录缺失或监督器失联时不得补造存活和停止回执。普通本机作业的 reap 只回收当前提供方登记的指定尝试。
 
+9. 一次性命令、池化主程序、重置和健康检查、Machine 终端、安装依赖及执行节点上的源码任务使用独立的监督代次。控制管道与程序的标准输入分开。管道断开、取消和超时要求监督器停机。只有匹配本次启动的退出回执可以结束资源占用。常驻主进程仍按持久化期望状态管理，执行它的某次健康检查结束不会使常驻主进程退出。
+
 ## 6. 错误
 
 非法规格或不安全挂载应在启动前失败。无可用受管出网能力时 Registry 报 `EGRESS_UNSUPPORTED`，Harness 可产生待处理的启动网络授权请求。无镜像却携带 Operator 沙箱授权时返回 `SANDBOX_GRANT_UNSUPPORTED`。无法附着已消失的实例时报告 `INSTANCE_LOST`。
@@ -65,6 +69,7 @@
 - 验收：`backend/tests/local-runtime.test.ts#fresh factories use local Bun and retain the selected provider across restarts on both stores`
 - 验收：`backend/tests/local-runtime.test.ts#local CLI login does not inject a separate deployment key`
 - 验收：`backend/tests/local-runtime.test.ts#local execution isolates scratch paths, maps stdin and rejects traversal or use after close`
+- 验收：`backend/tests/local-runtime.test.ts#a completed local command releases its process group before the sandbox can be reused`
 - 验收：`backend/tests/local-business-matrix.test.ts#local business runs a script Operator and a Bun Machine with real receipts and product validation on both stores`
 - 验收：`backend/tests/objective-worker.test.ts#local objective planning, Worker execution and evaluation use private host workspaces`
 - 验收：`backend/runtime/kiri.test.ts#routes Linux sandbox and Harness commands to the official Unix socket`

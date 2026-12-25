@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import type { ContainerProvider } from "../runtime/podman";
 import { ownedLocalExit } from "../runtime/local-supervision";
 import { FactoryError } from "./legacy/errors";
+import { confirmInstallerExit } from "./machine-local";
 import { randomUuid } from "./legacy/foundation";
 
 const directoryFor = (root: string) => resolve(root,"machine-web-instances");
@@ -51,6 +52,7 @@ async function removeFiles(directory:string, provider:string) {
   if (provider === "local") {
     const launch = launchFor(directory);
     if (existsSync(launch.directory)) ownedLocalExit(launch);
+    confirmInstallerExit(localWorkspace(directory));
     await rm(localWorkspace(directory),{recursive:true,force:true,maxRetries:4});
   }
   await rm(directory,{recursive:true,force:true,maxRetries:4});

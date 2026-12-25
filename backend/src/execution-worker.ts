@@ -2,13 +2,14 @@ import { hostResult, type HostHandler, type HostOperation } from "./host-service
 import { checkOffline, offlineProof, OfflineWindow, type OfflineProof } from "./execution-offline";
 import { existsSync } from "node:fs";
 import * as os from "node:os";
-import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { extractAuthoredProjectSource, readAuthoredProjectSourceArchive } from "./authored-project-source";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes, digestFile } from "./legacy/foundation";
-import { prepareLocalMachine } from "./machine-local";
+import { confirmInstallerExit, prepareLocalMachine } from "./machine-local";
+import { ownedLocalExit, runOwnedLocal } from "../runtime/local-supervision";
 import { allocationFits, hash, heartbeatMs, record, requireExecution, type Allocation, type Capacity, type ExecutionAuthority } from "./execution-model";
 
 export type MachineValue={output:unknown;state:unknown;products:Record<string,unknown>[]};
@@ -65,6 +66,18 @@ const runner=[
 ].join("\n");
 
 type Start=()=>Promise<Allocation>;
+// Resolve by allocation, but verify the full authority. Cancellation after
+// worker restart must see the same outstanding process as the original owner.
+function machineWork(root:string,authority:ExecutionAuthority) {
+  const work=join(root,"machine-"+hash(authority.allocationId).slice(7));
+  const launch={directory:join(work,"supervisor"),generation:hash(authority)};
+  function confirmStop() {
+    confirmInstallerExit(work);
+    if (existsSync(launch.directory)) ownedLocalExit(launch);
+  }
+  return {work,launch,confirmStop};
+}
+
 async function executeMachine(task:Allocation,root:string,channel:TaskChannel,signal:AbortSignal,cap:Capacity,start:Start) {
   const {spec,authority}=task;
   requireExecution(authority&&spec.operation.kind==="machine"&&spec.inputs.length===2);
@@ -89,13 +102,14 @@ async function executeMachine(task:Allocation,root:string,channel:TaskChannel,si
   const entry=spec.operation.entrypoint;
   requireExecution(files.has(entry),"AUTHORED_MACHINE_SOURCE","源码入口不存在");
   await mkdir(root,{recursive:true,mode:0o700});
-  const work=await mkdtemp(join(root,"machine-"));
+  const {work,launch,confirmStop}=machineWork(root,authority);
+  await mkdir(work,{mode:0o700});
   try {
     const source=join(work,"source");
     await mkdir(source,{mode:0o700});
     await extractAuthoredProjectSource(files,source);
     signal.throwIfAborted();
-    const env=await prepareLocalMachine(work,source);
+    const env=await prepareLocalMachine(work,source,signal);
     if (cap.gpus.length) {
       const ids=(task.devices??[]).join(",");
       const backend=task.spec.requirements.gpu?.backend;
@@ -120,33 +134,28 @@ async function executeMachine(task:Allocation,root:string,channel:TaskChannel,si
     await Bun.write(requestPath,JSON.stringify({entrypoint:pathToFileURL(join(source,entry)).href,request,checkpointable}));
     await start();
     signal.throwIfAborted();
-    const child=Bun.spawn([process.execPath,"--no-env-file","--no-install",script,requestPath,result,checkpoint],{
-      env,cwd:source,stdin:"ignore",stdout:"ignore",stderr:"ignore",timeout:30_000,
-    });
-    const cancel=()=>{if(child.exitCode===null) child.kill();};
-    signal.addEventListener("abort",cancel,{once:true});
-    try {
-      const exit=await child.exited;
-      signal.throwIfAborted();
-      if (exit!==0) {
-        // A witnessed non-zero exit is a failed attempt. Termination by signal,
-        // a missing receipt or loss of the channel remains uncertain.
-        if (exit>0&&exit<128&&!(child as {signalCode?:string}).signalCode) await channel.update("exited",authority,exit);
-        throw new FactoryError("AUTHORED_MACHINE_FAILED","Machine 执行失败");
-      }
-      // The child must have exited before its safe point can release a reservation.
-      if (checkpointable&&existsSync(checkpoint)) {
-        const info=await lstat(checkpoint);
-        requireExecution(info.isFile()&&info.nlink===1&&info.size<=resultLimit&&!existsSync(result));
-        const bytes=canonicalBytes(machineCheckpoint(await readFile(checkpoint)));
-        await channel.checkpoint(authority,bytes,signal);
-        return;
-      }
-      const info=await lstat(result);
-      requireExecution(info.isFile()&&info.nlink===1&&info.size<=resultLimit,"AUTHORED_MACHINE_RESULT","Machine 返回的数据无效或过大");
-      return canonicalBytes(machineValue(await readFile(result)));
-    } finally {signal.removeEventListener("abort",cancel);}
-  } finally {await rm(work,{recursive:true,force:true,maxRetries:3});}
+    const {exitCode:exit}=await runOwnedLocal({...launch,env,cwd:source,
+      command:[process.execPath,"--no-env-file","--no-install",script,requestPath,result,checkpoint]},30_000,signal);
+    if (exit!==0) {
+      // A signal, missing receipt or transport failure remains uncertain.
+      if (exit!==null&&exit>0&&exit<128) await channel.update("exited",authority,exit);
+      throw new FactoryError("AUTHORED_MACHINE_FAILED","Machine 执行失败");
+    }
+    // A checkpoint can release the reservation only after witnessed exit.
+    if (checkpointable&&existsSync(checkpoint)) {
+      const info=await lstat(checkpoint);
+      requireExecution(info.isFile()&&info.nlink===1&&info.size<=resultLimit&&!existsSync(result));
+      const bytes=canonicalBytes(machineCheckpoint(await readFile(checkpoint)));
+      await channel.checkpoint(authority,bytes,signal);
+      return;
+    }
+    const info=await lstat(result);
+    requireExecution(info.isFile()&&info.nlink===1&&info.size<=resultLimit,"AUTHORED_MACHINE_RESULT","Machine 返回的数据无效或过大");
+    return canonicalBytes(machineValue(await readFile(result)));
+  } finally {
+    confirmStop();
+    await rm(work,{recursive:true,force:true,maxRetries:3});
+  }
 }
 
 async function snapshot(task:Allocation,channel:TaskChannel,signal:AbortSignal,start:Start) {
@@ -262,8 +271,10 @@ export class ExecutionWorker {
     private availableMiB=availableMemoryMiB) {}
   async cancel(authority:ExecutionAuthority) {
     const entry=this.running.get(authority.allocationId);
+    if (entry) requireExecution(hash(entry.task.authority)===hash(authority),"EXECUTION_FENCED","任务分配已变化");
     entry?.controller.abort();
     await entry?.work.catch(()=>undefined);
+    machineWork(this.root,authority).confirmStop();
     await this.channel.update("stopped",authority);
   }
   detached() {
@@ -342,7 +353,9 @@ export class ExecutionWorker {
       // native executions with uncertain outcomes out of the automatic retry queue.
       if (!signal.aborted&&!window?.detached) {
         const decline=error instanceof FactoryError&&error.code==="EXECUTION_CAPACITY_CHANGED";
-        await this.channel.update(decline?"reject":"failed",owner,decline?"capacity":undefined).catch(()=>undefined);
+        const unconfirmed=error instanceof FactoryError&&error.code==="INSTANCE_UNCONFIRMED";
+        await this.channel.update(decline?"reject":"failed",owner,
+          decline?"capacity":unconfirmed?"stop_unconfirmed":undefined).catch(()=>undefined);
       }
       if (error instanceof FactoryError) throw error;
       throw new FactoryError("EXECUTION_INCOMPLETE","执行未完成，请核对节点和任务状态");

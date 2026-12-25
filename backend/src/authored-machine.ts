@@ -6,7 +6,7 @@ import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { copyMachineSource, localMachineDatabase, prepareLocalMachine } from "./machine-local";
+import { confirmInstallerExit, copyMachineSource, localMachineDatabase, prepareLocalMachine } from "./machine-local";
 import type { ContainerProvider, Sandbox } from "../runtime/podman";
 import { authoredProjectSourceFormat, extractAuthoredProjectSource } from "./authored-project-source";
 import { readResourceTree } from "./resource-tree";
@@ -352,8 +352,11 @@ export class AuthoredMachineRuntime {
       const stderr = await Bun.file(stderrPath).text();
       return { exitCode: execution.timedOut ? null : execution.exitCode, timedOut: execution.timedOut, durationMs: execution.durationMs, stdout, stderr };
     } finally {
-      try { await sandbox?.close(); }
-      finally { prepared.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
+      try {
+        await sandbox?.close();
+        if (provider.name==="local") confirmInstallerExit(root);
+        rmSync(root, { recursive:true, force:true, maxRetries:3 });
+      } finally { prepared.close(); }
     }
   }
 
@@ -601,10 +604,9 @@ export class AuthoredMachineRuntime {
     } finally {
       try {
         await sandbox?.close();
-      } finally {
-        prepared.close();
+        if (root && provider.name==="local") confirmInstallerExit(root);
         if (root) rmSync(root, { recursive: true, force: true, maxRetries: 3 });
-      }
+      } finally { prepared.close(); }
     }
   }
 }

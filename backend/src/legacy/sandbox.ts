@@ -1,11 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { ContainerProvider, RuntimeHealth, Sandbox, SandboxSpec } from "../../runtime/podman";
-import { spawnLoggedProcess, type LoggedProcess } from "../../runtime/process-logs";
-import { LocalSupervisor } from "../../runtime/local-supervision";
+import { LocalSupervisor, startOwnedLocal, waitForOwnedExit, type OwnedProcess } from "../../runtime/local-supervision";
 import { FactoryError } from "./errors";
-import { SystemClock, type Clock } from "./foundation";
+import { randomUuid, SystemClock, type Clock } from "./foundation";
 import { startLocalSandboxEgress, type SandboxEgress, type StartSandboxForwarder } from "./sandbox-egress";
 
 export type LocalCommandMap = Record<string, string[]>;
@@ -121,7 +120,8 @@ export class LocalProvider implements ContainerProvider {
 }
 
 class LocalSandboxImpl implements Sandbox {
-  private readonly children = new Set<LoggedProcess>();
+  private readonly children = new Set<OwnedProcess>();
+  private lastExit?: Awaited<ReturnType<OwnedProcess["wait"]>>;
   private closing?: Promise<void>;
   private mainExited = false;
   private readonly home: string;
@@ -149,14 +149,18 @@ class LocalSandboxImpl implements Sandbox {
       return;
     }
     if (spec.command?.length) {
-      try { this.startMain(spec.command); }
-      catch (error) { rmSync(this.home, { recursive: true, force: true }); throw error; }
+      try { await this.startMain(spec.command); }
+      catch (error) {
+        if (error instanceof FactoryError && error.code==="INSTANCE_UNCONFIRMED") throw error;
+        rmSync(this.home, { recursive: true, force: true });
+        throw error;
+      }
     }
   }
 
   get name(): string { return this.spec.name; }
   alive(): boolean | Promise<boolean> { return !this.closing && !this.mainExited && (this.supervisor?.alive() ?? true); }
-  stopReceipt() { return this.supervisor?.exit(); }
+  stopReceipt() { return this.supervisor ? this.supervisor.exit() : this.lastExit; }
   private command(argv: string[], mappings: Array<[string, string]>): string[] {
     const prefix = Object.hasOwn(this.commands, argv[0]) ? this.commands[argv[0]]
       : argv[0] === "bun" ? [process.execPath, "--no-env-file", ...(argv[1] === "run" ? ["--bun"] : [])] : [replacePath(argv[0], mappings)];
@@ -164,7 +168,8 @@ class LocalSandboxImpl implements Sandbox {
   }
   async exec(argv: string[], options: Parameters<Sandbox["exec"]>[1]) {
     if (this.closing || this.mainExited || (this.supervisor && (!await this.supervisor.alive() || this.closing))) throw new FactoryError("SANDBOX_CLOSED", "Local sandbox is closed", { name: this.name });
-    if (!argv.length || options.timeoutMs <= 0) throw new FactoryError("SANDBOX_SPEC_INVALID", "Invalid local exec request");
+    if (!argv.length || !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs <= 0 || options.timeoutMs>2147483647)
+      throw new FactoryError("SANDBOX_SPEC_INVALID", "Invalid local exec request");
     const mappings = mapping(this.spec);
     let command = this.command(argv, mappings);
     // The installed factoryctl is a shebang script without a Windows extension.
@@ -177,14 +182,26 @@ class LocalSandboxImpl implements Sandbox {
     const mappedWorkdir = replacePath(options.workdir ?? this.spec.workdir ?? "/workspace", mappings);
     const workdir = existsSync(mappedWorkdir) ? mappedWorkdir : dirname(resolve(options.stdout));
     const started = this.clock.monotonic();
-    const child = spawnLoggedProcess(command, options, { cwd: workdir, env: this.egress?.env(environment) ?? environment, stdin: options.stdin });
+    // Even a timeout before process creation has two empty result streams.
+    for (const log of [options.stdout,options.stderr]) {
+      mkdirSync(dirname(log),{recursive:true});
+      writeFileSync(log,"",{mode:0o600});
+    }
+    const generation = randomUuid();
+    const directory = join(this.home,"exec-"+generation);
+    const child = startOwnedLocal({command,generation,directory,cwd:workdir,env:this.egress?.env(environment)??environment,
+      stdout:options.stdout,stderr:options.stderr,stdin:options.stdin,deadlineMs:Date.now()+options.timeoutMs});
     this.children.add(child);
-    let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; child.kill(9); }, options.timeoutMs);
     try {
-      const exitCode = await child.exited;
-      return { exitCode: timedOut ? null : exitCode, timedOut, durationMs: Math.round((this.clock.monotonic() - started) * 1000) };
-    } finally { clearTimeout(timer); this.children.delete(child); }
+      const {exitCode,timedOut,receipt} = await waitForOwnedExit(child,options.timeoutMs);
+      this.lastExit = receipt;
+      this.children.delete(child);
+      rmSync(directory,{recursive:true,force:true,maxRetries:3});
+      return { exitCode, timedOut, durationMs: Math.round((this.clock.monotonic() - started) * 1000) };
+    } catch (error) {
+      this.mainExited = true;
+      throw error;
+    }
   }
 
   private environment(mappings: Array<[string, string]>, overrides?: Record<string, string>): Record<string, string> {
@@ -201,7 +218,7 @@ class LocalSandboxImpl implements Sandbox {
     return environment;
   }
 
-  private startMain(argv: string[]): void {
+  private async startMain(argv: string[]) {
     const mappings = mapping(this.spec);
     let command = this.command(argv, mappings);
     if (process.platform === "win32" && command.length > 0 && /(?:^|[\\/])factoryctl$/i.test(command[0]) && existsSync(command[0])) command = [Bun.argv[0], ...command];
@@ -209,9 +226,13 @@ class LocalSandboxImpl implements Sandbox {
     const workdir = replacePath(this.spec.workdir ?? "/workspace", mappings);
     const logRoot = resolve(this.spec.mounts.find((mount) => mount.target === "/factory/ctl")?.source ?? this.home);
     mkdirSync(logRoot, { recursive: true });
-    const child = spawnLoggedProcess(command, { stdout: join(logRoot, "main.stdout"), stderr: join(logRoot, "main.stderr") }, { cwd: existsSync(workdir) ? workdir : logRoot, env: this.egress?.env(environment) ?? environment });
+    const child = startOwnedLocal({command,generation:this.name,directory:join(this.home,"main"),
+      stdout:join(logRoot,"main.stdout"),stderr:join(logRoot,"main.stderr"),
+      cwd:existsSync(workdir) ? workdir : logRoot,env:this.egress?.env(environment) ?? environment});
     this.children.add(child);
-    void child.exited.then(() => { this.mainExited = true; this.children.delete(child); });
+    try { await child.ready(); }
+    catch (error) { child.stop(); await child.wait(); throw error; }
+    void child.wait().then(receipt=>{this.lastExit=receipt;this.mainExited=true;},()=>{this.mainExited=true;});
   }
 
   close(): Promise<void> {
@@ -220,9 +241,10 @@ class LocalSandboxImpl implements Sandbox {
 
   private async closeResources(): Promise<void> {
     const children = [...this.children];
-    for (const child of children) child.kill(9);
-    const results = await Promise.allSettled([this.supervisor?.close(), this.egress?.close(), ...children.map((child) => child.exited)]);
+    for (const child of children) child.stop();
+    const results = await Promise.allSettled([this.supervisor?.close(), this.egress?.close(), ...children.map((child) => child.wait())]);
     for (const result of results) if (result.status === "rejected") throw result.reason;
+    this.children.clear();
     rmSync(this.home, { recursive: true, force: true, maxRetries: 3 });
     this.onClosed?.();
   }

@@ -107,6 +107,7 @@ export async function startLocalWebMachine(candidate: MachinePublishCandidate, d
     await child.wait();
   };
   try {
+    await child.ready();
     for (let attempt = 0; attempt < 100 && alive(); attempt++) {
       const port = Number(await Bun.file(portFile).text().catch(() => ""));
       if (Number.isInteger(port) && port > 0 && port <= 65535) return { imageDigest, upstreamPort: port, alive, close, authorizeUpstream };

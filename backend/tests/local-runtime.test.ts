@@ -92,6 +92,35 @@ test("local CLI login does not inject a separate deployment key", () => {
 
 // The outer limit covers Windows process creation, the five-second exec
 // deadline below, the independent cancellation probe and scratch cleanup.
+test("a completed local command releases its process group before the sandbox can be reused", {timeout:15_000},async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-local-tree-"));
+  const sandbox=await selectedContainerProvider("local").open({name:"one-shot",image:"bun",mounts:[]});
+  const logs={stdout:join(root,"out"),stderr:join(root,"err"),timeoutMs:5000};
+  try {
+    const code=process.platform==="win32" ? `
+      const child=Bun.spawn([process.execPath,"--no-env-file","-e","await Bun.sleep(8000)"],
+        {windowsHide:true,stdin:"ignore",stdout:"ignore",stderr:"ignore"});
+      console.log(child.pid);
+      process.exit(0);
+    ` : "process.exit(0)";
+    const first=await sandbox.exec(["bun","-e",code],logs);
+    expect(first.exitCode).toBe(0);
+    const proof=sandbox.stopReceipt!()!;
+    expect(proof).toMatchObject({exitCode:0,failed:false});
+    if (process.platform==="win32") {
+      expect(proof).toMatchObject({group:"windows-job",remaining:0});
+      const pid=Number(await Bun.file(logs.stdout).text());
+      expect(pid).toBeGreaterThan(0);
+      expect(()=>process.kill(pid,0)).toThrow();
+    }
+    expect(await sandbox.exec(["bun","-e","process.exit(7)"],logs)).toMatchObject({exitCode:7,timedOut:false});
+    expect(sandbox.stopReceipt!()!.generation).not.toBe(proof.generation);
+  } finally {
+    await sandbox.close();
+    rmSync(root,{recursive:true,force:true,maxRetries:3});
+  }
+});
+
 test("local execution isolates scratch paths, maps stdin and rejects traversal or use after close", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao sandbox "));
   const host = selectedContainerProvider("local");

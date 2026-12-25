@@ -16,6 +16,7 @@ import { ExecutionLedger } from "../src/execution-ledger";
 import { ExecutionPlane } from "../src/execution-plane";
 import { ExecutionNode } from "../src/execution-node";
 import { darwinAvailableMiB, darwinMemorySnapshot, ExecutionWorker } from "../src/execution-worker";
+import { startOwnedLocal } from "../runtime/local-supervision";
 import { offlineCapability, offlineLimit, OfflineWindow, offlineProof } from "../src/execution-offline";
 import { ExecutionUploads, readSeal, sealResponse, sealStream, snapshotSpec, uploadSnapshot } from "../src/execution-upload";
 import { ExecutionCache, ExecutionObjects, executionChunkSize } from "../src/execution-transfer";
@@ -901,6 +902,47 @@ test("cancellation reserves exclusive slots until the assigned worker acknowledg
     expect(other.fencingToken).toBeGreaterThan(first.fencingToken);
     await expect(ledger.stopped({...other,allocationId:first.allocationId})).rejects.toHaveProperty("code","EXECUTION_FENCED");
   } finally {await db.close();}
+});
+
+test("a restarted worker cannot acknowledge cancellation until the allocated process has stopped",{timeout:15_000},async()=>{
+  const root=await mkdtemp(join(tmpdir(),"mao-worker-stop-"));
+  const db=openDb();
+  let child:ReturnType<typeof startOwnedLocal>|undefined;
+  try {
+    const cap={...localCapacity(),cpu:1};
+    const ledger=new ExecutionLedger({db,localCapacity:cap});
+    await ledger.start();
+    await ledger.submit({...task("old",{cpu:1}),operation:{kind:"machine",entrypoint:"job.ts"},recoveryClass:"host_bound"});
+    const owner=await enter(ledger,"old");
+    const work=join(root,"machine-"+hash(owner.allocationId).slice(7));
+    await mkdir(work);
+    child=startOwnedLocal({directory:join(work,"supervisor"),generation:hash(owner),cwd:root,env:{},
+      command:[process.execPath,"--no-env-file","-e","await Bun.sleep(10000)"]});
+    await child.ready();
+    await ledger.transition(owner,"failed","stop_unconfirmed");
+    const worker=new ExecutionWorker(root,{
+      update:(event,authority)=>{expect(event).toBe("stopped");return ledger.stopped(authority);},
+      input:async()=>{throw Error("unexpected input");},output:async()=>{throw Error("unexpected output");},
+      checkpoint:async()=>{throw Error("unexpected checkpoint");},
+    },()=>cap);
+    await expect(worker.cancel(owner)).rejects.toHaveProperty("code","INSTANCE_UNCONFIRMED");
+    await ledger.submit(task("new",{cpu:1}));
+    await ledger.dispatch();
+    expect(await ledger.task("old")).toMatchObject({state:"result_unknown",reason:"stop_unconfirmed",hold:true});
+    expect((await ledger.task("new"))?.state).toBe("queued");
+    child.stop();
+    await child.wait();
+    await expect(worker.cancel({...owner,fencingToken:owner.fencingToken+1})).rejects.toHaveProperty("code","INSTANCE_UNCONFIRMED");
+    await worker.cancel(owner);
+    await ledger.dispatch();
+    expect((await ledger.task("old"))?.state).toBe("result_unknown");
+    expect((await ledger.task("new"))?.state).toBe("allocated");
+  } finally {
+    child?.stop();
+    await child?.wait();
+    await db.close();
+    await rm(root,{recursive:true,force:true,maxRetries:4});
+  }
 });
 
 test("a witnessed Machine exit fails once while loss of the running worker requires reconciliation",{timeout:60_000},async()=>{

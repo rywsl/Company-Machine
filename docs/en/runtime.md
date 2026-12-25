@@ -90,6 +90,8 @@ Choose **Edit Foreman settings** to edit the Foreman profile in place. Closing t
 
 Local jobs run with the OS account's permissions. Separate work directories, temporary files, mailbox authorization and scoped credentials help prevent accidental sharing. Use trusted code. Use a suitable container when you require enforced filesystem, network or resource isolation. Web Machines bind to loopback. Image-only workloads require a native entry point. Platform-specific executables and external services remain workload prerequisites.
 
+Temporary commands and Web services stop when their controller exits. Resident Registry programs can reconnect. Windows verifies that the managed job is empty. Other platforms currently confirm only the direct child's exit. If a worker reports `stop_unconfirmed`, retain its working directory and supervision records. Confirm process shutdown and the outcome of the business operation separately.
+
 MAO reuses local Codex and Claude executables and installed ACP adapters. It fetches missing adapters or a managed Harness as needed. Managed JavaScript entry points use Bun without installing Node.js. Custom launchers and business programs may require other runtimes. Supply a login or API key. Machine revision history works without Git. A native Foreman can fetch a registered public GitHub archive without Git. Private repositories, other Git hosts and Registry operations may need Git.
 
 Use `paths` on `machine.dev.checkout` to select files or folders. Commits preserve omitted files. List each deletion in `deletedPaths` and pass the previous draft commit as `expectedHead`. Keep the candidate commit ID for Foreman review if another writer advanced the branch. Back up the `machine-git` directory before migrating a legacy factory.

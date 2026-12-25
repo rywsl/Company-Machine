@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { copyFile, lstat, mkdir, readdir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isAllocatedMachineDatabasePort, type MachineDatabasePort } from "../runtime/machine-service-ports";
+import { ownedLocalExit, runOwnedLocal } from "../runtime/local-supervision";
 import { FactoryError } from "./legacy/errors";
 
 /** Only the per-grant relay is reachable through the issued connection string.
@@ -47,9 +48,16 @@ function checkLocalPackage(source:string, value:unknown) {
   }
 }
 
+const installer = (root:string) => ({directory:join(root,"install-supervisor"),generation:resolve(root)});
+
+export function confirmInstallerExit(root:string) {
+  const launch = installer(root);
+  if (existsSync(launch.directory)) ownedLocalExit(launch);
+}
+
 /** Never install into the control plane or run package lifecycle scripts
  * with the user's credentials. */
-export async function prepareLocalMachine(directory: string, source: string) {
+export async function prepareLocalMachine(directory: string, source: string, signal?:AbortSignal) {
   const home = join(directory, "home");
   await mkdir(home, { mode: 0o700 });
   const env: Record<string, string> = {
@@ -66,9 +74,10 @@ export async function prepareLocalMachine(directory: string, source: string) {
     for (const value of dependencies) checkLocalPackage(source,value);
     if (dependencies.length) {
       const frozen = ["bun.lock", "bun.lockb"].some(file => existsSync(join(source, file)));
-      const child = Bun.spawn([process.execPath, "--no-env-file", "install", "--production", "--ignore-scripts",
-        ...(frozen ? ["--frozen-lockfile"] : [])], { cwd: source, env, stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 120_000 });
-      if (await child.exited !== 0) throw new FactoryError("MACHINE_DEPENDENCIES_FAILED", "Machine 依赖安装失败，请检查清单、锁文件和网络连接");
+      const {exitCode} = await runOwnedLocal({...installer(directory),cwd:source,env,
+        command:[process.execPath,"--no-env-file","install","--production","--ignore-scripts",
+          ...(frozen ? ["--frozen-lockfile"] : [])]},120_000,signal);
+      if (exitCode !== 0) throw new FactoryError("MACHINE_DEPENDENCIES_FAILED", "Machine 依赖安装失败，请检查清单、锁文件和网络连接");
     }
   }
   return env;

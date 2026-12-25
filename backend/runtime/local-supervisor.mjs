@@ -30,7 +30,8 @@ const publish = (name, value) => {
   renameSync(file(name + ".next"), file(name));
 };
 const identity = { generation, fingerprint, supervisor: process.pid, started: new Date().toISOString() };
-const stopped = () => ownerGone || existsSync(file("stop"));
+const expired = () => request.deadlineMs !== undefined && Date.now() >= request.deadlineMs;
+const stopped = () => ownerGone || expired() || existsSync(file("stop"));
 const sleep = () => new Promise(resolve => setTimeout(resolve, 25));
 
 // The launcher joins before starting any application code. Opening a job
@@ -43,12 +44,13 @@ async function windowsLauncher() {
     AssignProcessToJobObject: { args: ["ptr", "ptr"], returns: "i32" },
     CloseHandle: { args: ["ptr"], returns: "i32" },
   }).symbols;
-  const { command, env, cwd, name, receipt, input } = JSON.parse(await Bun.stdin.text());
+  const { command, env, cwd, name, receipt, input, deadlineMs } = JSON.parse(await Bun.stdin.text());
   const target = Buffer.from(name + "\0", "utf16le");
   const handle = api.OpenJobObjectW(1, 0, ptr(target));
   if (!handle) throw Error("Missing job");
   const joined = api.AssignProcessToJobObject(handle, api.GetCurrentProcess());
   if (!api.CloseHandle(handle) || !joined) throw Error("Cannot join job");
+  if (deadlineMs !== undefined && Date.now() >= deadlineMs) process.exit(124);
   const child = Bun.spawn(command, { cwd, env, windowsHide: true,
     stdin: input ? Buffer.from(input,"base64") : "ignore", stdout: "inherit", stderr: "inherit" });
   const { writeFileSync, renameSync } = await import("node:fs");
@@ -106,7 +108,7 @@ try {
       const err = stderr ? openSync(stderr, request.truncate ? "w" : "a") : "ignore";
       try {
         child = job ? Bun.spawn([process.execPath, "--no-env-file", "--no-install", "-e", "(" + windowsLauncher.toString() + ")()"], {
-          stdin: Buffer.from(JSON.stringify({ command, env, cwd, input, name: job.name, receipt: file("main") })),
+          stdin: Buffer.from(JSON.stringify({ command, env, cwd, input, deadlineMs:request.deadlineMs, name: job.name, receipt: file("main") })),
           stdout: out, stderr: err, windowsHide: true,
         }) : Bun.spawn(command, { cwd, env, windowsHide: true, stdin: input ? Buffer.from(input,"base64") : "ignore", stdout: out, stderr: err });
       } finally { if (typeof err === "number") closeSync(err); }
@@ -136,7 +138,7 @@ try {
     if (child.signalCode) exitCode = null;
   }
   if (job) await job.dispose();
-  publish("exit", { ...identity, main, exitCode, failed, stopped: stopped(), ended: new Date().toISOString(),
+  publish("exit", { ...identity, main, exitCode, failed, stopped: stopped(), timedOut: expired(), ended: new Date().toISOString(),
     group: job ? "windows-job" : "direct", remaining: job ? 0 : null });
 } catch {
   // A failed cleanup must never be reported as a confirmed stop.

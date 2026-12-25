@@ -1029,9 +1029,15 @@ export class ExecutionLedger {
         authorize(task.spec.operation.kind==="verify"&&state==="pausing"&&task.checkpoint?.status==="sealed");
         task.state="paused";
       } else if (event==="failed") {
-        task.state=(task.spec.operation.kind==="machine"||task.spec.operation.kind==="host")&&state!=="preparing"?"result_unknown":
-          task.spec.operation.kind==="snapshot"?"host_bound":"failed";
-        if(task.spec.placement&&task.state==="result_unknown")task.hold=true;
+        if (result==="stop_unconfirmed" && task.spec.operation.kind==="machine") {
+          task.state="result_unknown";
+          task.reason="stop_unconfirmed";
+          task.hold=true;
+        } else {
+          task.state=(task.spec.operation.kind==="machine"||task.spec.operation.kind==="host")&&state!=="preparing"?"result_unknown":
+            task.spec.operation.kind==="snapshot"?"host_bound":"failed";
+          if(task.spec.placement&&task.state==="result_unknown")task.hold=true;
+        }
       }
       task.expiresAt=tx.now+leaseMs;
       await saveTask(tx,task,event!=="renew");

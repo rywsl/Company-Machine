@@ -185,7 +185,8 @@ export class ExecutionPlane {
       }
       return returned;
     }
-    return this.ledger.transition(authority,event,event==="complete"?digest(detail):undefined);
+    return this.ledger.transition(authority,event,event==="complete"?digest(detail):
+      event==="failed"&&detail==="stop_unconfirmed"?"stop_unconfirmed":undefined);
   }
   private async checkpoint(authority:ExecutionAuthority,bytes:Uint8Array) {
     const task=await this.ledger.inspect(authority);
