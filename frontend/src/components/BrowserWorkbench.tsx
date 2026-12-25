@@ -29,7 +29,34 @@ export function useBrowserPreferences() { return useWorkbench(false); }
 export const BrowserPreferences = createContext<ReturnType<typeof useBrowserPreferences> | null>(null);
 export function BrowserSettings() {
   const connection=useContext(BrowserPreferences);
-  return connection && <BrowserSettingControl connection={connection}/>;
+  return connection && <><BrowserSettingControl connection={connection}/><DesktopSetting connection={connection}/></>;
+}
+function DesktopSetting({connection}:{connection:ReturnType<typeof useWorkbench>}) {
+  const locale = useLocale();
+  const [busy,setBusy] = useState(false);
+  const [failed,setFailed] = useState(false);
+  const state = connection.status?.desktop;
+  const enabled = state === "watch" || state === "paused" || state === "connecting";
+  const toggle = async () => {
+    setBusy(true);
+    setFailed(false);
+    try {
+      await api("/api/v1/browser/desktop",{method:"POST", headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({enabled:!enabled})});
+    } catch { setFailed(true); }
+    finally { setBusy(false); }
+  };
+  if (!state) return null;
+  return <div className="browser-setting desktop-setting">
+    <span className="browser-setting-icon"><MonitorIcon/></span>
+    <div><strong>{tr(locale,"本机桌面控制")}</strong><small role="status">
+      {failed || state === "failed" ? tr(locale,"桌面连接未完成，请检查本机授权和组件来源")
+        : state === "connecting" ? tr(locale,"正在连接，请在本机确认共享窗口")
+        : enabled ? tr(locale,"正在共享本机窗口") : tr(locale,"开启后选择要共享的本机窗口")}
+    </small></div>
+    <button className="browser-switch" type="button" role="switch" disabled={busy} aria-checked={enabled}
+      aria-label={tr(locale,"开启桌面控制")} onClick={()=>void toggle()}><span/></button>
+  </div>;
 }
 function BrowserSettingControl({connection}:{connection:ReturnType<typeof useWorkbench>}) {
   const locale = useLocale();
@@ -221,10 +248,10 @@ function BrowserViewport({path,act,onError,link,tab,controlled}:{path:string;act
     send({type:"key",action,key:e.key,code:e.code,keyCode:e.keyCode,modifiers:(e.altKey?1:0)|(e.ctrlKey?2:0)|(e.metaKey?4:0)|(e.shiftKey?8:0)});
   };
   return <div ref={viewport} className="browser-viewport">
-    <canvas data-controlled={controlled} ref={image} role="img" aria-label={tr(locale, "Chrome 页面投影")} hidden={!connected} onContextMenu={e=>e.preventDefault()}
+    <canvas data-controlled={controlled} ref={image} role="img" aria-label={tab.desktop ? tr(locale,"本机 · Windows") : tr(locale, "Chrome 页面投影")} hidden={!connected} onContextMenu={e=>e.preventDefault()}
       onPointerDown={e=>pointer(e,"down")} onPointerMove={e=>pointer(e,"move")} onPointerUp={e=>pointer(e,"up")} onPointerCancel={e=>pointer(e,"up")}/>
     {!connected && <span>{tr(locale, "正在连接页面…")}</span>}
-    <textarea disabled={!controlled} ref={keyboard} className="browser-keyboard" aria-label={tr(locale, "向浏览器页面输入")} autoComplete="off" spellCheck={false}
+    <textarea disabled={!controlled} ref={keyboard} className="browser-keyboard" aria-label={tab.desktop ? tr(locale,"本机桌面控制") : tr(locale, "向浏览器页面输入")} autoComplete="off" spellCheck={false}
       onKeyDown={e=>key(e,"down")} onKeyUp={e=>key(e,"up")} onInput={e=>{
         if ((e.nativeEvent as InputEvent).isComposing) return;
         if (e.currentTarget.value) send({type:"text",text:e.currentTarget.value});
@@ -275,6 +302,7 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
   const finish=useCallback(()=>closeRef.current(),[]);
   const connection=useWorkbench(true,authorizationId,finish);
   const {status,error,setError,network,snapshot,link}=connection;
+  const desktopReady = !authorizationId && (status?.desktop==="watch" || status?.desktop==="paused");
   const [fullWorkspace,setWorkspace]=useState<Workspace>({tabs:[],defaultAccountId:"workspace-default"});
   const workspace=authorizationId ? snapshot?.workspace ?? {tabs:[],defaultAccountId:""} : fullWorkspace;
   const [selected,setSelected]=useState("");
@@ -346,7 +374,7 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
   };
   return <section className="page browser-page" aria-label={tr(locale, "浏览器工作台")}>
     <header className="browser-titlebar"><button className="browser-back" aria-label={tr(locale, "返回上一工作区")} title={tr(locale, "返回上一工作区")} onClick={onClose}>‹</button><MonitorIcon/><h1>{authorizationId ? tr(locale, "MAO 浏览器 · 授权页面") : tr(locale, "浏览器工作台")}</h1></header>
-    {!authorizationId && status && status.state!=="ready" && <section className="panel"><BrowserSettingControl connection={connection}/></section>}
+    {!authorizationId && status && !desktopReady && status.state!=="ready" && <section className="panel"><BrowserSettingControl connection={connection}/></section>}
     {authorizationId && !status && !network && <div className="browser-empty" role="status">{tr(locale, "正在连接 MAO 浏览器…")}</div>}
     {authorizationId && <div className="browser-auth-strip">
       <div className="browser-auth-summary">
@@ -369,7 +397,7 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
       </div>
     </div>}
     {(error || network) && <p role="status" className={status?.state==="ready" ? "browser-connection-notice" : "browser-error"}>{network || error}</p>}
-    {status?.state==="ready" && <div className="browser-control">
+    {(status?.state==="ready" || desktopReady) && <div className="browser-control">
       <span role="status">{phase==="taking" ? tr(locale,"正在接管…") : phase==="returning" ? tr(locale,"正在交还…")
         : controlled ? tr(locale,"你正在操作") : offer?.owner==="paused" ? tr(locale,"已暂停")
         : offer?.owner==="human" ? tr(locale,"他人正在操作") : offer?.owner==="agent" || offer?.owner==="script"
@@ -379,19 +407,19 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
         {controlled ? returnToAgent ? tr(locale,"交还 Agent") : tr(locale,"结束控制") : activePath ? tr(locale,"接管") : tr(locale,"接管浏览器")}
       </button>
     </div>}
-    {status?.state==="ready" && <section className="browser-window">
+    {(status?.state==="ready" || desktopReady) && <section className="browser-window">
       <div className="browser-tabs" role="tablist" aria-label={tr(locale, "浏览器标签页")}>
         {workspace.tabs.map(t=>{
-          const path=tabPath(t), title=browserTabTitle(t, Boolean(authorizationId), locale);
-          return <div className="browser-tab" data-active={activePath===path} key={path} onAuxClick={e=>{if(controlled && activePath===path && !authorizationId && e.button===1){e.preventDefault();guarded(()=>close(t));}}}>
+          const path=tabPath(t), title=t.desktop ? tr(locale,"本机 · Windows") : browserTabTitle(t, Boolean(authorizationId), locale);
+          return <div className="browser-tab" data-active={activePath===path} key={path} onAuxClick={e=>{if(!t.desktop && controlled && activePath===path && !authorizationId && e.button===1){e.preventDefault();guarded(()=>close(t));}}}>
             <button role="tab" className="browser-tab-select" aria-selected={activePath===path} title={title} onClick={()=>setSelected(path)}
-              onKeyDown={e=>{if(controlled && activePath===path && !authorizationId && e.key==="Delete"){e.preventDefault();guarded(()=>close(t));}}}><span className="browser-globe" aria-hidden="true"/><span>{title}</span></button>
-            {!authorizationId && <button className="browser-tab-close" disabled={!controlled || activePath!==path} aria-label={tr(locale, "关闭标签页") + " "+title} title={tr(locale, "关闭标签页")} onClick={()=>guarded(()=>close(t))}>×</button>}
+              onKeyDown={e=>{if(!t.desktop && controlled && activePath===path && !authorizationId && e.key==="Delete"){e.preventDefault();guarded(()=>close(t));}}}><span className="browser-globe" aria-hidden="true"/><span>{title}</span></button>
+            {!t.desktop && !authorizationId && <button className="browser-tab-close" disabled={!controlled || activePath!==path} aria-label={tr(locale, "关闭标签页") + " "+title} title={tr(locale, "关闭标签页")} onClick={()=>guarded(()=>close(t))}>×</button>}
           </div>;
         })}
-        {!authorizationId && <button className="browser-tab-add" disabled={!controlled} aria-label={tr(locale, "新建标签页")} title={tr(locale, "新建标签页")} onClick={()=>guarded(()=>create())}>＋</button>}
+        {!active?.desktop && !authorizationId && <button className="browser-tab-add" disabled={!controlled} aria-label={tr(locale, "新建标签页")} title={tr(locale, "新建标签页")} onClick={()=>guarded(()=>create())}>＋</button>}
       </div>
-      {authorizationId ? <div className="browser-toolbar"><div className="browser-omnibox auth-origin"><span aria-hidden="true" className="browser-globe"/><bdi>{url}</bdi></div></div> :
+      {active?.desktop ? null : authorizationId ? <div className="browser-toolbar"><div className="browser-omnibox auth-origin"><span aria-hidden="true" className="browser-globe"/><bdi>{url}</bdi></div></div> :
       <form className="browser-toolbar" onSubmit={e=>{e.preventDefault();if (!controlled) return;guarded(async()=>{
         const raw=address.trim(); if (!raw) return;
         const next=/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || raw==="about:blank" ? raw : "https://"+raw;

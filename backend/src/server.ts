@@ -1,3 +1,5 @@
+import { LocalDesktop } from "./crossdesk-local";
+import { hostRelease } from "./crossdesk-release";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
 import { recoverLocalRepairs } from "./machine-supervision";
@@ -468,6 +470,7 @@ interface BackendAppOptions {
   browserPerception?: import("./browser-perception").BrowserPerceptionHost;
   desktopPerception?: import("./desktop-perception").DesktopPerceptionHost;
   perceptionRuntime?: import("./perception-runtime").PerceptionRuntime;
+  desktopRuntime?: import("./crossdesk-local").DesktopRuntimeFactory;
   dbPath?: string;
   legacyPath?: string;
   runtime?: RuntimeProbe | ContainerProvider;
@@ -529,9 +532,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const management = new ManagementPlane({releaseStore:async()=>store,root:storageRoot,blob:storage.blob,secret:storage.secret,env:process.env,
     ownsDatabase:true,database:async()=>managementDatabase(unfencedStore),notify:id=>dispatchForemanIfConfigured(id)
   });
+  const desktop = new LocalDesktop(hostRelease(storageRoot,process.env));
+  const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
   const managedBrowser = new ManagedBrowser({ root: join(storageRoot, "browser"), ...options.browser });
   const researchBrowser = new ResearchBrowserRuntime({ root: join(storageRoot, "research-browser"), executable: options.browser?.executable, browser: managedBrowser });
-  const browserWorkbench = new BrowserWorkbench(managedBrowser, store, storage.secret, id => dispatchOperatorRun(id), { publicOrigin: process.env.MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback });
+  const browserWorkbench = new BrowserWorkbench(managedBrowser, store, storage.secret, id => dispatchOperatorRun(id), { desktop, publicOrigin: process.env.MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback });
   const events = new EventBus(store);
   const unsubscribeAuthorization = events.subscribe(event => browserWorkbench.onBusinessEvent(event));
   const deliveries = new DeliveryWebhookManager(store, events, storage?.secret ?? new LocalSecretProvider(vault), globalThis.fetch, store.clock, async () => (await management.start()).ledger);
@@ -814,7 +819,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     skills: operatorSkills,
     scriptProvider: () => runtime as ContainerProvider,
     machineDevelopment:machineWeb.development,
-    authoredMachines: new AuthoredMachineRuntime({ desktopPerception: options.desktopPerception, perceptionRuntime: options.perceptionRuntime, execution: () => management.execution(), provider: () => {
+    authoredMachines: new AuthoredMachineRuntime({ desktopPerception: options.desktopPerception, perceptionRuntime, execution: () => management.execution(), provider: () => {
       const provider = runtime as Partial<ContainerProvider>;
       if (typeof provider.open !== "function") throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "当前运行时无法启动 Machine 容器");
       return runtime as ContainerProvider;
@@ -4144,7 +4149,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (stopStarted) return;
     stopStarted = true;
     stopped = true;
-    options.perceptionRuntime?.close();
+    perceptionRuntime?.close();
     unsubscribeAuthorization();
     unsubscribeForemanQueue();
     void browserWorkbench.close().catch(() => undefined);

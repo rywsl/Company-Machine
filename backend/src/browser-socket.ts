@@ -1,3 +1,4 @@
+import { desktopBitmap, type LocalDesktop } from "./crossdesk-local";
 import { BrowserControl, controlPath } from "./browser-control";
 import { randomUuid, type Clock } from "./legacy/foundation";
 import type { ManagedBrowser } from "./managed-browser";
@@ -47,7 +48,7 @@ export class WorkbenchSockets {
   private stopped=false;
   private readonly viewers = new Set<BrowserViewer>();
   private readonly unsubscribe: () => void;
-  constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private clock: Clock, private showWorkbench: () => boolean, private publicOrigin?:string) {
+  constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private clock: Clock, private showWorkbench: () => boolean, private publicOrigin?:string, private desktop?: LocalDesktop) {
     this.unsubscribe = chrome.subscribe(kind => {
       if (kind === "document") for (const viewer of this.viewers) viewer.refreshAuthorization?.();
       else this.changed();
@@ -81,7 +82,7 @@ export class WorkbenchSockets {
     const remove = () => this.viewers.delete(viewer);
     const viewer: BrowserViewer = "readAuthorization" in ticket.access
       ? new AuthorizationStatusViewer(ticket.access.readAuthorization, remove)
-      : new WorkbenchViewer(this.chrome, this.auth, ticket.access.command, remove, this.clock, this.showWorkbench, ticket.access.scope);
+      : new WorkbenchViewer(this.chrome, this.auth, ticket.access.command, remove, this.clock, this.showWorkbench, ticket.access.scope, ticket.access.scope ? undefined : this.desktop);
     if (!server.upgrade(request,{data:{viewer}, headers:{"sec-websocket-protocol":version}})) return new Response(null,{status:400});
     this.viewers.add(viewer);
   }
@@ -181,9 +182,9 @@ export class WorkbenchViewer {
   private startingFrames = false;
   private frameChecking = false;
   constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private command: Command, private remove: () => void,
-    private clock: Clock, private showWorkbench: () => boolean, private scope?: AuthorizationWorkbench) {
+    private clock: Clock, private showWorkbench: () => boolean, private scope?: AuthorizationWorkbench, private desktop?: LocalDesktop) {
     this.control = new BrowserControl(chrome, clock, value => this.send(value), scope ? this.projectionOwner : undefined,
-      scope ? () => { this.auth.returnNative(scope.id); } : undefined);
+      scope ? () => { this.auth.returnNative(scope.id); } : undefined, desktop);
   }
   open(socket: ViewerSocket) {
     this.socket = socket;
@@ -201,7 +202,7 @@ export class WorkbenchViewer {
   }
   refreshAuthorization() { if (this.scope) this.refresh(); }
   private send(data: unknown) { this.socket?.send(JSON.stringify(data)); }
-  private visible() { return this.scope ? this.scope.expiresAt > this.clock.now().getTime() : this.showWorkbench(); }
+  private visible() { return this.scope ? this.scope.expiresAt > this.clock.now().getTime() : this.showWorkbench() || !!this.desktop?.tab(); }
   refresh() {
     if (!this.visible()) {
       if (this.scope) return this.close(true);
@@ -215,7 +216,8 @@ export class WorkbenchViewer {
       while (this.dirty && this.socket && this.watch) {
         this.dirty = false;
         const watch = this.watch;
-        const status = { ...this.chrome.status(), showWorkbench: this.visible() };
+        const status = { ...this.chrome.status(), showWorkbench: this.scope ? this.visible() : this.showWorkbench(),
+          ...(!this.scope && this.desktop && { desktop:this.desktop.status() }) };
         let workspace;
         let location;
         let dialog;
@@ -251,10 +253,14 @@ export class WorkbenchViewer {
           this.viewDialog = dialog;
         } else {
           workspace = status.showWorkbench && status.state === "ready" && watch.workspace ? await this.chrome.workspaceTabs() : undefined;
+          const desktop = this.desktop?.tab();
+          if (desktop && watch.workspace) {
+            workspace = {tabs:[...(workspace?.tabs ?? []),desktop],defaultAccountId:workspace?.defaultAccountId ?? ""};
+          }
           this.emptyAccount = workspace && !workspace.tabs.length ? workspace.defaultAccountId : undefined;
           const view = this.view;
           if (view && !workspace?.tabs.some(tab => tab.accountId === view.account && tab.id === view.tab)) this.resetPreview();
-          if (view && view === this.view) dialog = await this.chrome.currentDialog?.(view.account, view.tab);
+          if (view && view === this.view && !this.desktop?.matches(view.account,view.tab)) dialog = await this.chrome.currentDialog?.(view.account, view.tab);
           if (!this.socket || view !== this.view || this.dirty) { this.dirty = true; continue; }
           if (dialog && this.viewDialog?.id !== dialog.id) {
             this.acknowledged = false;
@@ -266,7 +272,7 @@ export class WorkbenchViewer {
         }
         const snapshot = JSON.stringify({type:"state", status, workspace, location, dialog,
           capabilities: browserWorkbenchCapabilities, ...(scope && {viewRevision:this.viewRevision})});
-        if (this.watch === watch && status.showWorkbench === this.visible() && snapshot !== this.last) { this.last = snapshot; this.socket?.send(snapshot); }
+        if (this.watch === watch && (status.showWorkbench || !!this.desktop?.tab()) === this.visible() && snapshot !== this.last) { this.last = snapshot; this.socket?.send(snapshot); }
         if (this.view && (this.acknowledged || dialog)) this.control.offer(this.view, this.generation, dialog?.id);
         else if (!scope && this.emptyAccount && this.visible()) this.control.offer({ account: this.emptyAccount }, this.generation);
         if (!this.viewDialog) this.resumeFrames();
@@ -290,7 +296,7 @@ export class WorkbenchViewer {
     if (m.type === "view" && typeof m.account === "string" && safeId.test(m.account) && typeof m.tab === "string" && safeId.test(m.tab)
         && Number.isSafeInteger(m.generation) && Number.isInteger(m.width) && Number.isInteger(m.height)
         && m.width > 0 && m.height > 0 && m.width <= 8192 && m.height <= 8192 && Number.isFinite(m.scale)) {
-      if (!this.visible()) return;
+      if (!this.visible() || !this.watch?.workspace || !this.scope && !this.showWorkbench() && !this.desktop?.matches(m.account,m.tab)) return;
       if ((this.scope && m.account !== this.scope.accountId) || m.generation <= this.generation || m.generation > 0xffffffff) {
         return this.close(true);
       }
@@ -355,6 +361,11 @@ export class WorkbenchViewer {
         return await this.control.change(operation, current) ? done({ok:true}) : this.rejectCommand(m.id);
       }
       const guarded = async () => await current() && this.control.owns(path, generation, m.body?.token);
+      if (tab && this.desktop?.matches(account,tab)) {
+        if (operation !== "input") return this.rejectCommand(m.id);
+        await this.desktop.input(account,tab,m.body.token,m.body.input,guarded);
+        return done({ok:true});
+      }
       if (operation === "create") {
         if (scope) return this.rejectCommand(m.id);
         const response = await this.command(controlPath({account}), m.body, guarded);
@@ -427,6 +438,18 @@ export class WorkbenchViewer {
   }
   private async project(account: string, tab: string, viewport: Viewport, generation: number, controller: AbortController) {
     this.generation=generation;
+    if (!this.scope && this.desktop?.matches(account,tab)) {
+      while (!controller.signal.aborted && this.desktop.matches(account,tab)) {
+        if (!this.inFlight && !this.latest && (this.socket?.getBufferedAmount() ?? Infinity) < 512*1024) {
+          const image = await this.desktop.frame();
+          if (controller.signal.aborted || image.generation !== tab) return;
+          this.latest = desktopBitmap(image);
+          this.flush();
+        }
+        await new Promise(resolve=>setTimeout(resolve,150));
+      }
+      return;
+    }
     if (this.scope) {
       if (!await this.scope.current()) return this.close(true);
       const permitted = (await this.scope.tabs()).find(candidate => candidate.id === tab);

@@ -9,6 +9,14 @@ Build and start the service at the repository root using [the first-run guide](g
 - `GET /healthz` checks process and release health.
 - `GET /readyz` checks the database and the selected runtime. Look for `ok` in default mode or `ready` in asynchronous mode. Use HTTP 200 as the readiness signal. On 503, keep the service up for diagnosis. Both modes check the database on each request and cache runtime health for five seconds using a monotonic clock. Verify models, blob storage, credentials and a real workflow separately.
 
+## Window sharing on Windows
+
+Enable **Local desktop control** in the browser settings. No desktop component is requested before you enable it. On the Windows host, confirm the prompt, switch to the intended window, press Ctrl+Shift+F10 and check the title. Open **Local · Windows** in the workbench. Choose **Take control** to send input. Return or end control when finished. Ctrl+Shift+F12 stops sharing on the host. Re-enabling requires another confirmation.
+
+Administrators set `MAO_CROSSDESK_MANIFEST` to the HTTPS manifest endpoint and `MAO_CROSSDESK_PUBLIC_KEY` to a trusted local Ed25519 public key PEM path. The response contains manifest, signature and url. Sign canonical JSON bytes of manifest and encode the signature in Base64. The manifest contains component host, platform win32, arch, version, source as a full commit ID, protocol mao.crossdesk.local/1, size in bytes and a sha256: prefixed digest. The download url can be a presigned S3 or COS URL. HTTP is limited to loopback tests. Keep private keys and test hosts out of production.
+
+Only compatible windows supporting background rendering and window messages are covered. Global input, clipboard access and workspace switching are unavailable. Agent input requires both local consent and a trusted MCU runtime binding.
+
 ## Inside services
 
 An administrator registers trusted services in `capabilities/inside.json` under the factory root. Discovery and child processes stay off until an Operator is assigned a plan. Replace the example IDs, source reference, loopback endpoint and operation names with real values. Keep credentials out of this file.

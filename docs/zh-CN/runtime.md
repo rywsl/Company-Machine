@@ -29,6 +29,14 @@ Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己�
 - `GET /healthz` 检查进程及发布健康状态。
 - `GET /readyz` 检查数据库和所选运行时。默认模式看 `ok`，异步模式看 `ready`，均以 HTTP 200 判断就绪。遇到 503 时保留服务排查，两种模式每次均检查数据库，运行时健康结果按单调时钟缓存 5 秒。另行验证模型、物料存储、凭据和一次实际业务运行。
 
+## Windows 本机窗口
+
+在「设置」的浏览器区域开启「本机桌面控制」。开启前 MAO 不会请求组件或采集画面。下载和校验后，在运行 MAO 的 Windows 上确认，切换到目标窗口并按 Ctrl+Shift+F10，再核对窗口名称。打开工作台的「本机 · Windows」标签。初始只能观看。点击「接管」后可向兼容窗口输入。结束时交还或结束控制。按 Ctrl+Shift+F12 可在本机直接停止共享。关闭后重新开启需要再次确认。
+
+管理员须配置 `MAO_CROSSDESK_MANIFEST` 和 `MAO_CROSSDESK_PUBLIC_KEY`。前者是 HTTPS 清单地址，后者是本机受信任的 Ed25519 公钥 PEM 文件路径。清单外层含 manifest、signature 和 url。签名覆盖规范 JSON 编码的 manifest，使用标准 Base64。manifest 包含 component 为 host、platform 为 win32、arch、version、source 对应的完整提交号、protocol 为 mao.crossdesk.local/1、size 字节数和以 sha256: 为前缀的 digest。url 可以是临时的 S3 或 COS 地址。仅回环测试允许 HTTP。请勿部署测试宿主或将私钥放到工作台。
+
+本版只支持能在后台绘制并接受窗口消息的应用。需要全局鼠标、粘贴板、系统热键或切换工作区的操作不在此范围。宿主默认不接受 Agent 写入。部署方接入受信 MCU 运行时并获得本机确认后才能启用。
+
 ## Inside 接口
 
 管理员在工厂目录的 `capabilities/inside.json` 中登记可信服务。没有登记或工位没有分配时，不会查找服务或启动子进程。下面的示例只授予某个已发布主 Machine 的两项读取操作。把业务、工位、Machine、源码引用、回环地址和操作名替换为实际值。不要在清单中存放密钥。

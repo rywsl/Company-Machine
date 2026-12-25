@@ -182,3 +182,4 @@ button.browser-switch:hover:enabled { box-shadow: var(--control-ring); }
 .browser-viewport canvas[data-controlled=false] { touch-action:auto; cursor:default; pointer-events:none; }
 .browser-window button:disabled { opacity:.42; cursor:default; }
 .browser-dialog-readonly { position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); padding:18px; border-radius:12px; background:var(--bg-surface-strong); box-shadow:var(--shadow-sm); overflow-wrap:anywhere; max-height:50%; overflow:auto; width:min(85%,420px); }
+.desktop-setting { margin-top:10px; padding-top:12px; border-top:1px solid var(--border-subtle); }

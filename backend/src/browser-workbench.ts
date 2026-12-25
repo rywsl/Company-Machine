@@ -1,3 +1,4 @@
+import { LocalDesktop } from "./crossdesk-local";
 import type { SqliteStore } from "./db";
 import type { AsyncBusinessStore } from "./async-db";
 import type { SecretProvider } from "./providers";
@@ -36,7 +37,7 @@ export class BrowserWorkbench {
   private workbenchProjection = new AbortController();
   private settingsWrites = Promise.resolve();
   constructor(private chrome: ManagedBrowser, private store: Store, private secret: SecretProvider, dispatch: (id:string)=>void,
-    private options: {localTest?:boolean; publicOrigin?:string} = {}) {
+    private options: {localTest?:boolean; publicOrigin?:string; desktop?:LocalDesktop} = {}) {
     this.auth = new BrowserAuthorizations(store,chrome,secret, async (spec,secretRequestId) => {
       const runs = await completeBrowserResource(store,{signalId:spec.signalId,name:spec.name,accountId:spec.accountId,secretRequestId});
       for (const id of runs) dispatch(id);
@@ -48,7 +49,8 @@ export class BrowserWorkbench {
       return decision.status === "resolved" ? "resumed" : "waiting";
     },{...options,changed:() => this.sockets.changed(),beforeResume:id => this.sockets.finishAuthorization(id)});
     this.sockets = new WorkbenchSockets(chrome,this.auth,store.clock,() => this.showWorkbench,
-      options.publicOrigin && new URL(options.publicOrigin).origin);
+      options.publicOrigin && new URL(options.publicOrigin).origin, options.desktop);
+    options.desktop?.onChange(() => this.sockets.changed());
     this.restored = Promise.resolve(store.getPlatformRecord("browser.workbench")).then(saved => {
       if (this.stopped) return;
       this.showWorkbench = saved?.value.showWorkbench === true;
@@ -60,6 +62,7 @@ export class BrowserWorkbench {
     this.stopped = true;
     this.workbenchProjection.abort();
     this.sockets.close();
+    await this.options.desktop?.disable();
     await this.restored;
     await this.settingsWrites;
     await this.auth.close();
@@ -366,6 +369,14 @@ export class BrowserWorkbench {
         return Response.json(issued ?? {error:"工作台正在重新连接"},{status:issued ? 200 : 503,
           headers:{"cache-control":"no-store","connection":"close"}});
 
+      }
+      if (op === "desktop" && method === "POST" && !id) {
+        if (!this.options.desktop || !browserOrigin || this.stopped) return denied();
+        const payload = await body();
+        if (typeof payload.enabled !== "boolean" || Object.keys(payload).length !== 1) return denied();
+        if (!payload.enabled) await this.options.desktop.disable();
+        else void this.options.desktop.enable().catch(() => undefined);
+        return json({ desktop:this.options.desktop.status() });
       }
       if (op === "status" && method === "GET") return json(this.status());
       if (op === "settings" && method === "POST") {

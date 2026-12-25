@@ -1,4 +1,5 @@
 import { randomUuid, type Clock } from "./legacy/foundation";
+import type { LocalDesktop } from "./crossdesk-local";
 import type { ManagedBrowser } from "./managed-browser";
 
 export type BrowserTarget = { account: string; tab?: string };
@@ -17,7 +18,11 @@ export class BrowserControl {
   private last = "";
 
   constructor(private chrome: ManagedBrowser, private clock: Clock, private send: (value: unknown) => void,
-    private projectionOwner?: string, private beforeTake?: () => void) {}
+    private projectionOwner?: string, private beforeTake?: () => void, private desktop?: LocalDesktop) {}
+
+  private source(target: BrowserTarget) {
+    return target.tab && this.desktop?.matches(target.account, target.tab) ? this.desktop : this.chrome;
+  }
 
   offer(target: BrowserTarget, generation: number, dialog?: string) {
     const current = this.challenge;
@@ -26,7 +31,7 @@ export class BrowserControl {
       this.challenge = { target, generation, dialog, nonce: randomUuid(), expires: this.clock.monotonic() + 90 };
       this.arm();
     }
-    const owner = target.tab ? this.chrome.controlStatus?.(target.account, target.tab) : "free";
+    const owner = target.tab ? this.source(target).controlStatus?.(target.account, target.tab) : "free";
     const message = { type: "control", path: controlPath(target), generation, owner, dialog, challenge: this.challenge!.nonce };
     const snapshot = JSON.stringify(message);
     if (snapshot !== this.last) { this.send(message); this.last = snapshot; }
@@ -60,9 +65,11 @@ export class BrowserControl {
         emptyWorkspaces.set(this.chrome, {client: this.client, expires: this.clock.monotonic() + 30});
       }
       this.beforeTake?.();
-      const token = tab ? (await this.chrome.claim(account, tab, { kind: "human", id: this.client }, true, this.projectionOwner, current)).token : randomUuid();
+      const source = this.source(offer.target);
+      const token = !tab ? randomUuid() : source === this.desktop ? (await source.claim(account, tab, current)).token :
+        (await this.chrome.claim(account, tab, { kind: "human", id: this.client }, true, this.projectionOwner, current)).token;
       if (!await current()) {
-        if (tab) await this.chrome.finishControl(account, tab, token, "pause");
+        if (tab) await source.finishControl(account, tab, token, "pause");
         else this.releaseWorkspace();
         return;
       }
@@ -83,7 +90,7 @@ export class BrowserControl {
     if (!writer || controlPath(writer.target) !== path || writer.generation !== generation || token !== writer.token
         || writer.expires <= this.clock.monotonic()) return false;
     const {account, tab} = writer.target;
-    if (tab) this.chrome.checkHumanControl(account, tab, writer.token);
+    if (tab) this.source(writer.target).checkHumanControl(account, tab, writer.token);
     else if (emptyWorkspaces.get(this.chrome)?.client !== this.client) return false;
     return true;
   }
@@ -93,12 +100,17 @@ export class BrowserControl {
     if (!writer) return false;
     const { account, tab } = writer.target;
     if (action === "heartbeat") {
+      if (tab && this.desktop?.matches(account,tab)) this.desktop.renew(account,tab,writer.token);
       writer.expires = this.clock.monotonic() + 30;
       if (!tab) emptyWorkspaces.set(this.chrome, {client: this.client, expires: writer.expires});
       this.arm();
       return true;
     }
-    if (tab) await this.chrome.finishControl(account, tab, writer.token, action, current);
+    if (tab && action === "clear" && this.desktop?.matches(account,tab)) {
+      this.pause();
+      return true;
+    }
+    if (tab) await this.source(writer.target).finishControl(account, tab, writer.token, action, current);
     if (action === "handback" && this.writer === writer) {
       if (!tab) this.releaseWorkspace();
       this.writer = undefined;
@@ -117,7 +129,7 @@ export class BrowserControl {
     if (!writer) return;
     const { account, tab } = writer.target;
     this.send({ type: "paused", generation: writer.generation });
-    if (tab) void this.chrome.finishControl(account, tab, writer.token, "pause").catch(() => {});
+    if (tab) void this.source(writer.target).finishControl(account, tab, writer.token, "pause").catch(() => {});
     // A timeout leaves the page visible. Offer an explicit new takeover.
     if (renew) this.offer(writer.target, writer.generation);
   }

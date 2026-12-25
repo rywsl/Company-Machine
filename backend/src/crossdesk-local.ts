@@ -1,0 +1,372 @@
+import { digestBytes, randomUuid, SystemClock, type Clock } from "./legacy/foundation";
+import { FactoryError } from "./legacy/errors";
+import { crossDeskProtocol, type CrossDeskRelease } from "./crossdesk-release";
+import type { BrowserInput } from "./managed-browser";
+
+const unavailable = () => new FactoryError("CROSSDESK_UNAVAILABLE", "此桌面连接已失效或未获授权");
+const accountId = "::mao-desktop";
+type Reply = { ok:boolean; epoch:number; writer?:string; frame?:number; format?:string; width?:number; height?:number; pixels?:string };
+export type DesktopFrame = { width:number; height:number; frame:number; pixels:Uint8Array; generation:string };
+export type DesktopCommand = (op:string, args:Record<string,unknown>) => Promise<Reply>;
+type Agent = { id: string; generation: string; epoch: number; live: () => Promise<boolean>; revoke: () => void };
+export type DesktopBinding = {
+  source: () => {surfaceId:string; sourceGeneration:string; controlDomain:string; authorityEpoch:number} | undefined;
+  open: (generation:string, authorityEpoch:number, live:()=>Promise<boolean>, revoke:()=>void) => Promise<{
+    read(): Promise<{input:{width:number;height:number;rgb:Uint8Array}; sourceSequence:number; sourceGeneration:string; independent:true}>;
+    dispatch(input:BrowserInput, beforeInput:()=>void): Promise<boolean>;
+    close():Promise<void>;
+  }>;
+};
+export type DesktopRuntimeFactory = (binding:DesktopBinding) => import("./perception-runtime").PerceptionRuntime;
+
+type Pipe = { send: DesktopCommand; close(): Promise<void>; exited: Promise<unknown> };
+
+export function startCrossDesk(executable:string): Pipe {
+  const env: Record<string,string> = {};
+  for (const key of ["SystemRoot","WINDIR","TMP","TEMP"]) if (process.env[key]) env[key] = process.env[key]!;
+  const child = Bun.spawn([executable],{stdin:"pipe",stdout:"pipe",stderr:"ignore",env});
+  const reader = child.stdout.getReader();
+  const session = randomUuid();
+  const target = randomUuid();
+  let closed = false;
+  async function receive() {
+    const chunks:Uint8Array[] = [];
+    let count = 0;
+    for (;;) {
+      const part = await reader.read();
+      if (part.done || (count += part.value.length) > 96 * 1024 * 1024) throw unavailable();
+      const end = part.value.indexOf(10);
+      chunks.push(part.value);
+      if (end < 0) continue;
+      if (end !== part.value.length-1) throw unavailable();
+      return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Reply;
+    }
+  }
+  async function close() {
+    if (!closed) {
+      closed = true;
+      try { child.stdin!.end(); } catch { /* A disconnected host may have closed its pipe. */ }
+      const timer = setTimeout(() => { if (child.exitCode === null) child.kill(9); }, 1500);
+      try { await child.exited; } finally { clearTimeout(timer); }
+    } else await child.exited;
+  }
+  return {close,exited:child.exited, async send(op, args) {
+    if (closed) throw unavailable();
+    const timer = setTimeout(() => { void close(); }, op === "bind" ? 120000 : 4000);
+    try {
+      child.stdin!.write(JSON.stringify({...args,session,target,op}) + "\n");
+      await child.stdin!.flush();
+      const result = await receive();
+      if (closed || !result.ok || !Number.isSafeInteger(result.epoch)) throw unavailable();
+      return result;
+    } finally { clearTimeout(timer); }
+  }};
+}
+
+export function desktopBitmap(image:DesktopFrame) {
+  const scale = Math.min(1, 1280 / image.width, 900 / image.height);
+  const width = Math.max(1, Math.floor(image.width*scale)), height = Math.max(1, Math.floor(image.height*scale));
+  const bytes = new Uint8Array(54+width*height*4);
+  const info = new DataView(bytes.buffer);
+  bytes.set([66,77]);
+  for (const [offset,value] of [[2,bytes.length],[10,54],[14,40],[18,width],[22,-height],[34,bytes.length-54]]) {
+    info.setInt32(offset,value,true);
+  }
+  info.setUint16(26,1,true);
+  info.setUint16(28,32,true);
+  const from = new DataView(image.pixels.buffer,image.pixels.byteOffset,image.pixels.byteLength);
+  for (let y=0;y<height;y++) {
+    const row = Math.floor(y*image.height/height)*image.width;
+    for (let x=0;x<width;x++) info.setUint32(54+4*(y*width+x),from.getUint32((row+Math.floor(x*image.width/width))*4));
+  }
+  return bytes;
+}
+
+function wire(input:BrowserInput | {type:"clipboard";action:"paste";text:string}) {
+  if (input.type === "text" || input.type === "clipboard" && input.action === "paste") {
+    if (typeof input.text !== "string" || !input.text.length || input.text.length > 256 || input.text.includes("\0")) throw unavailable();
+    return {type:13,text:input.text};
+  }
+  if (input.type === "key" && Number.isSafeInteger(input.keyCode) && input.keyCode! > 0 && input.keyCode! < 255) {
+    return {type:1,keyboard:{key_value:input.keyCode,flag:input.action === "down" ? 0 : 1}};
+  }
+  if (input.type !== "mouse" || !input.normalized || ![input.x,input.y].every(n=>Number.isFinite(n)&&n>=0&&n<=1)) throw unavailable();
+  const button = input.button === "right" ? 3 : input.button === "middle" ? 5 : 1;
+  const delta = input.deltaY || input.deltaX || 0;
+  const flag = input.action === "move" ? 0 : input.action === "down" ? button : input.action === "up" ? button+1 : input.deltaY ? 7 : 8;
+  return {type:0,mouse:{x:input.x,y:input.y,flag,s:0,...(flag>=7 && {wheel_delta:Math.trunc(Math.max(-1200,Math.min(1200,-delta)))})}};
+}
+
+export class LocalDesktop {
+  private mode: "off"|"connecting"|"watch"|"paused"|"failed" = "off";
+  private generation = "";
+  private pipe?: Pipe;
+  private connecting?: Promise<void>;
+  private tail:Promise<unknown> = Promise.resolve();
+  private epoch = 1;
+  private seq = 0;
+  private token?:string;
+  private agent?:Agent;
+  private agentAllowed = false;
+  private handoff = false;
+  private authority = 0;
+  private sourceSequence = 0;
+  private last?:DesktopFrame;
+  private pulse?:ReturnType<typeof setInterval>;
+  private capture?:Promise<DesktopFrame>;
+  private until = 0;
+  private changed = () => {};
+  constructor(private release: Pick<CrossDeskRelease,"enable"|"disable">,
+    private launch = startCrossDesk, private clock: Clock = new SystemClock()) {}
+
+  bindRuntime(factory:DesktopRuntimeFactory) {
+    this.agentAllowed = true;
+    return factory({
+      source: () => this.mode === "watch" && !this.handoff && this.tab() ? {
+        surfaceId:"desktop.local", sourceGeneration:this.generation, controlDomain:"desktop.local", authorityEpoch:this.authority,
+      } : undefined,
+      open: (generation,epoch,live,revoke)=>this.agentSession(generation,epoch,live,revoke),
+    });
+  }
+
+  private detachAgent() {
+    const agent = this.agent;
+    this.agent = undefined;
+    this.authority++;
+    if (agent) {
+      clearInterval(this.pulse);
+      try { agent.revoke(); } catch { /* Local fencing is independent of the listener. */ }
+    }
+    return !!agent;
+  }
+
+  private async agentSession(generation:string, epoch:number, live:()=>Promise<boolean>, revoke:()=>void) {
+    const agent = {id:randomUuid(),generation,epoch,live,revoke};
+    let observation: {digest:string; width:number; height:number; until:number}|undefined;
+    const valid = () => this.agent === agent && generation === this.generation && epoch === this.authority
+      && this.mode === "watch" && !this.handoff && !this.token;
+    const verify = async () => {
+      if (!valid() || !await live() || !valid()) throw unavailable();
+    };
+    const close = () => this.serial(async () => {
+      if (this.agent === agent) {
+        this.detachAgent();
+        await this.send("pause");
+        this.changed();
+      }
+    });
+    await this.serial(async () => {
+      if (!this.agentAllowed || this.agent || this.token || this.mode !== "watch" || this.handoff
+          || this.generation !== generation || epoch !== this.authority || !await live()) throw unavailable();
+      const frame = await this.read();
+      if (this.handoff || !await live()) throw unavailable();
+      await this.send("grant",{actor:"agent",frame:frame.frame});
+      this.seq = 0;
+      this.agent = agent;
+      this.pulse = setInterval(() => {
+        if (!valid()) return;
+        void this.serial(async () => {
+          await verify();
+          await this.send("heartbeat",{actor:"agent",seq:++this.seq});
+        }).catch(()=>close().catch(()=>undefined));
+      },1500);
+      this.changed();
+    });
+    return {
+      read: () => this.serial(async () => {
+        await verify();
+        const {width,height,pixels} = await this.read();
+        await verify();
+        const rgb = new Uint8Array(width*height*3);
+        for (let i=0,j=0;i<pixels.length;i+=4) {
+          rgb[j++]=pixels[i+2]; rgb[j++]=pixels[i+1]; rgb[j++]=pixels[i];
+        }
+        observation = {digest:digestBytes(pixels),width,height,until:this.clock.monotonic()+3};
+        return { input:{width,height,rgb},sourceSequence:++this.sourceSequence, sourceGeneration:generation, independent:true as const };
+      }),
+      dispatch: (input:BrowserInput,beforeInput:()=>void) => this.serial(async () => {
+        await verify();
+        const packet = wire(input);
+        const proof = observation;
+        observation = undefined;
+        if (!proof || proof.until <= this.clock.monotonic()) throw unavailable();
+        const fresh = await this.read();
+        if (fresh.width!==proof.width || fresh.height!==proof.height || digestBytes(fresh.pixels)!==proof.digest) throw unavailable();
+        await verify();
+        if (proof.until <= this.clock.monotonic()) throw unavailable();
+        beforeInput();
+        if (!valid()) throw unavailable();
+        await this.send("input",{actor:"agent",seq:++this.seq,frame:fresh.frame,packet});
+        await verify();
+        return true;
+      }),
+      close,
+    };
+  }
+
+  onChange(callback:()=>void) { this.changed = callback; }
+  status() { return this.mode; }
+  tab() {
+    return this.generation && (this.mode === "watch" || this.mode === "paused")
+      ? {accountId,id:this.generation,title:"Windows",url:"",desktop:true} : undefined;
+  }
+  matches(account:string,tab:string) { return account === accountId && this.tab()?.id === tab; }
+  controlStatus() { return this.token ? "human" : this.agent ? "agent" : this.mode === "paused" ? "paused" : "free"; }
+
+  enable() {
+    if (this.connecting) return this.connecting;
+    if (this.tab()) return Promise.resolve();
+    const generation = this.generation = randomUuid();
+    this.mode = "connecting";
+    this.authority++;
+    this.changed();
+    const work = this.start(generation).catch(async () => {
+      if (this.generation === generation) await this.disable(true);
+      throw unavailable();
+    }).finally(() => { if (this.connecting === work) this.connecting = undefined; });
+    return this.connecting = work;
+  }
+
+  private async start(generation:string) {
+    const path = await this.release.enable();
+    if (this.generation !== generation) throw unavailable();
+    const pipe = this.pipe = this.launch(path);
+    void pipe.exited.finally(() => { if (this.pipe === pipe) void this.disable(true); });
+    const bound = await pipe.send("bind",{protocol:crossDeskProtocol,human:true,agent:this.agentAllowed});
+    if (this.pipe !== pipe || bound.epoch !== 1) throw unavailable();
+    this.epoch = 1;
+    this.seq = 0;
+    this.mode = "watch";
+    await this.frame();
+    if (this.pipe !== pipe) throw unavailable();
+    this.changed();
+  }
+
+  async disable(failed = false) {
+    const pipe = this.pipe;
+    this.pipe = undefined;
+    this.generation = "";
+    this.mode = failed ? "failed" : "off";
+    this.detachAgent();
+    this.token = undefined;
+    this.last = undefined;
+    this.connecting = undefined;
+    this.capture = undefined;
+    clearInterval(this.pulse);
+    this.release.disable();
+    this.changed();
+    await pipe?.close();
+  }
+
+  private serial<T>(work:()=>Promise<T>):Promise<T> {
+    const generation = this.generation;
+    const next = this.tail.catch(() => undefined).then(() => {
+      if (!this.pipe || generation !== this.generation) throw unavailable();
+      return work();
+    });
+    this.tail = next;
+    return next;
+  }
+
+  private async send(op:string, args:Record<string,unknown> = {}) {
+    const pipe = this.pipe;
+    if (!pipe) throw unavailable();
+    try {
+      const reply = await pipe.send(op,{...args,epoch:this.epoch});
+      if (this.pipe !== pipe || !reply.ok || reply.epoch !== this.epoch + (op === "grant" || op === "pause" ? 1 : 0)) throw unavailable();
+      this.epoch = reply.epoch;
+      return reply;
+    } catch {
+      if (pipe === this.pipe) void this.disable(true);
+      throw unavailable();
+    }
+  }
+
+  private async read() {
+    const {width,height,pixels,frame,format} = await this.send("capture");
+    if (format!=="bgrx32" || !frame || !width || !height || !pixels || ![width,height,frame].every(Number.isSafeInteger)
+        || width<1 || height<1 || width*height>16777216) throw unavailable();
+    const bytes = Buffer.from(pixels,"base64");
+    if (bytes.length !== width*height*4) throw unavailable();
+    return this.last = { width,height,frame,pixels:bytes,generation:this.generation };
+  }
+
+  frame() {
+    if (!this.capture) {
+      const next = this.serial(() => this.read()).finally(() => { if (this.capture === next) this.capture = undefined; });
+      this.capture = next;
+    }
+    return this.capture;
+  }
+
+  checkHumanControl(account:string,tab:string,token:string) {
+    if (!this.matches(account,tab) || !token || this.token !== token || this.clock.monotonic() >= this.until) throw unavailable();
+  }
+
+  claim(account:string,tab:string,current:()=>Promise<boolean>) {
+    if (this.handoff || this.token || !this.matches(account,tab)) return Promise.reject(unavailable());
+    this.handoff = true;
+    return this.serial(async () => {
+      if (!this.matches(account,tab) || this.token || !await current()) throw unavailable();
+      if (this.detachAgent()) {
+        this.mode = "paused";
+        await this.send("pause");
+      }
+      const frame = await this.read();
+      if (!await current()) throw unavailable();
+      await this.send("grant",{actor:"human",frame:frame.frame});
+      this.seq = 0;
+      this.last = undefined;
+      await this.read();
+      if (!await current()) {
+        await this.send("pause");
+        throw unavailable();
+      }
+      const token = this.token = randomUuid();
+      this.until = this.clock.monotonic()+30;
+      this.mode = "paused";
+      clearInterval(this.pulse);
+      this.pulse = setInterval(() => {
+        if (this.token !== token) return;
+        if (this.clock.monotonic() >= this.until) {
+          void this.finishControl(account,tab,token,"pause").catch(()=>undefined);
+          return;
+        }
+        void this.serial(async () => {
+          if (this.token === token) await this.send("heartbeat",{actor:"human",seq:++this.seq});
+        }).catch(()=>undefined);
+      },1500);
+      this.changed();
+      return {token};
+    }).finally(()=>{this.handoff=false;});
+  }
+
+  renew(account:string,tab:string,token:string) {
+    this.checkHumanControl(account,tab,token);
+    this.until = this.clock.monotonic()+30;
+  }
+
+  finishControl(account:string,tab:string,token:string,mode:"pause"|"clear"|"handback",current?:()=>Promise<boolean>) {
+    return this.serial(async () => {
+      if (!this.matches(account,tab) || this.token!==token) throw unavailable();
+      clearInterval(this.pulse);
+      this.token = undefined;
+      await this.send("pause");
+      this.mode = "paused";
+      if (mode === "handback" && current && await current()) {
+        await this.read();
+        if (await current()) { this.authority++; this.mode = "watch"; }
+      }
+      this.changed();
+    });
+  }
+
+  input(account:string,tab:string,token:string,value:BrowserInput,current:()=>Promise<boolean>) {
+    const packet = wire(value);
+    return this.serial(async () => {
+      this.checkHumanControl(account,tab,token);
+      if (!this.last || !await current()) throw unavailable();
+      return this.send("input",{actor:"human",seq:++this.seq,frame:this.last.frame,packet});
+    });
+  }
+}

@@ -92,6 +92,10 @@
 - 实现：`backend/src/browser-session-health.ts#sessionMarker`
 - 实现：`backend/src/browser-workbench.ts#BrowserWorkbench`
 - 实现：`backend/src/browser-control.ts#BrowserControl`
+- 实现：`backend/src/crossdesk-release.ts#CrossDeskRelease`
+- 实现：`backend/src/crossdesk-local.ts#LocalDesktop`
+- 实现：`backend/src/crossdesk-local.ts#startCrossDesk`
+- 实现：`backend/src/crossdesk-local.ts#desktopBitmap`
 - 实现：`backend/src/business-resource-grants.ts#getPendingBusinessResourceSignal`
 - 实现：`backend/src/business-resource-grants.ts#completeBrowserResource`
 - 实现：`backend/src/business-resource-grants.ts#recoverBusinessResourceWaits`
@@ -195,6 +199,10 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 工作台的普通与私人投影均默认只读。只有已验证来源、权限和一次性连接票据的工作台，才能在当前画面已确认或弹窗编号匹配后提交 takeover。挑战绑定当前连接、目标与代次，有效期 90 秒，用后失效。空工作区需单独申请创建权。服务端拒绝旧 claim、直接 HTTP 写标签、重复命令序号、其他连接的令牌和过时代次。普通观看按原尺寸取帧，浏览器端本地缩放，不能因观看清空已有控制权。
 
 人工接管先等待标签串行队列，确认后才签发租约。心跳每 8 秒续期，30 秒无续期即停写。导航、关闭、键鼠、中文输入、上传分块和弹窗答复都要持有效授权。失焦清理已按下的键鼠，隐藏、换页或断线撤回本连接的控制权并保留持久暂停。手势结束没有自动交还。重新接管后须明确交还，旧的 Agent 令牌始终失效。交还后重新取得标签控制权与业务效果核对是独立步骤，不能据此重放未知效果。
+
+本机 Windows 窗口的开关使用独立的管理员入口 `POST /api/v1/browser/desktop`，只接受布尔 enabled。要求有效来源并禁止邮箱请求。未开启时不访问制品源、缓存或宿主进程。宿主校验可信公钥对规范 JSON 清单的签名及系统、架构、协议、长度和摘要。并发开启合并，撤销使所有未完成的启动回调失效。启用后父子进程使用匿名管道，受控端在本机选择和确认单个窗口并能独立停止共享。断开、退出和进程重启不自动重新授权。
+
+工作台不要求同时开启 Chrome。管理员连接按当前代次订阅已授权窗口，私人浏览器连接不发布桌面。画面使用 BGRX32 到 BMP 的局部适配，当前仅用于本机兼容窗口。手动输入沿用显式接管。可选的受信 `desktopRuntime` 为已授权 MCU 会话提供 RGB 观察、输入前复核和授权失效通知。未配置时仅开放人工操作。接管先冻结旧代，新输入需等待原生进程确认释放。Agent 每次发送前要有未消费、未过期且与当前内容一致的观察。输入已分发不代表业务成功。
 
 ### 5.3 本机浏览器
 
@@ -318,6 +326,10 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 浏览器会话已撤销、Machine 授权已结束或检查点已变化时，原有会话和 Machine 错误继续生效。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/crossdesk-local.test.ts#desktop installation is opt-in, coalesced, pinned to the platform and cancelled by revocation`
+- 验收：`backend/tests/crossdesk-local.test.ts#a desktop-only workbench streams a real frame format, gates input on source confirmation and pauses on viewer loss`
+- 验收：`backend/tests/crossdesk-local.test.ts#desktop takeover invalidates the old MCU source and requires a new observation before agent input`
 
 - 验收：`backend/tests/managed-browser.test.ts#Chrome keeps a disconnected workbench paused until explicit handback and fences two viewers`
 - 验收：`backend/tests/managed-browser.test.ts#workbench leases require explicit current challenges even for a blocking dialog or file staging`

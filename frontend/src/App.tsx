@@ -4503,7 +4503,8 @@ export function App(): ReactElement {
   const [browserAuthorization,setBrowserAuthorization] = useState<string>();
   const priorPage = useRef<Page>("dashboard");
   const browserPreferences = useBrowserPreferences();
-  const showBrowserWorkbench = !!(browserPreferences.status?.enabled && browserPreferences.status.showWorkbench);
+  const showBrowserWorkbench = !!(browserPreferences.status?.enabled && browserPreferences.status.showWorkbench)
+    || browserPreferences.status?.desktop === "watch" || browserPreferences.status?.desktop === "paused";
   useEffect(() => {
     if (page === "browser" && browserPreferences.status && !(browserAuthorization ? browserPreferences.status.enabled : showBrowserWorkbench)) setPage(priorPage.current);
   }, [page, browserPreferences.status, showBrowserWorkbench, browserAuthorization]);

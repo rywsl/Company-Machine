@@ -1,3 +1,5 @@
+import { LocalDesktop } from "./crossdesk-local";
+import { hostRelease } from "./crossdesk-release";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
 import { readOperatorPrograms } from "./operator-program";
@@ -322,6 +324,7 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveR
   browserPerception?: import("./browser-perception").BrowserPerceptionHost;
   desktopPerception?: import("./desktop-perception").DesktopPerceptionHost;
   perceptionRuntime?: import("./perception-runtime").PerceptionRuntime;
+  desktopRuntime?: import("./crossdesk-local").DesktopRuntimeFactory;
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
   stopArchiveRun?: (runId: string) => Promise<void>;
   dispatchers?: AsyncDispatchers;
@@ -416,6 +419,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   });
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
+  const desktop = new LocalDesktop(hostRelease(asyncRoot,env));
+  const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
   const managedBrowser = options.browserOwner?.managedBrowser ?? new ManagedBrowser({ root: join(asyncRoot, "browser"), ...options.browser });
   const researchBrowser = options.browserOwner?.researchBrowser ?? new ResearchBrowserRuntime({ root: join(asyncRoot, "research-browser"), executable: options.browser?.executable, browser: managedBrowser });
   const graphShadowProvider = readGraphShadowProviderApproval((options.env ?? process.env).MAO_GRAPH_SHADOW_PROVIDER);
@@ -458,7 +463,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   // application before any legacy repository can be exposed.
   const browserWorkbench = options.browserOwner ? Promise.resolve(options.browserOwner.workbench) : storePromise.then(store => new BrowserWorkbench(managedBrowser, store, storage.secret,
     id => { void dispatchersPromise.then(d => d.operator?.(id, store)).catch(() => undefined); },
-    { publicOrigin: (options.env ?? process.env).MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback }));
+    { desktop, publicOrigin: (options.env ?? process.env).MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback }));
   void browserWorkbench.catch(() => undefined);
   const registryWaiters = new Map<string, Set<() => void>>();
   const resumeAppliedRegistryWaiter = async (store: AsyncBusinessStore, id: string) => {
@@ -577,7 +582,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     skills: new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString()),
     machineDevelopment:web.development,
     machineGateway: web,
-    authoredMachines: new AuthoredMachineRuntime({ desktopPerception: options.desktopPerception, perceptionRuntime: options.perceptionRuntime, execution: () => management.execution(), provider: () => runtime, prepareSources, reviewBlob: storage.blob, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser, undefined,
+    authoredMachines: new AuthoredMachineRuntime({ desktopPerception: options.desktopPerception, perceptionRuntime, execution: () => management.execution(), provider: () => runtime, prepareSources, reviewBlob: storage.blob, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser, undefined,
       options.uiExperience ? options.uiExperience.matcher ?? matchVerifiedStructure : undefined, options.uiExperience, options.browserPerception), postgres:web.callablePostgres }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),
@@ -4098,7 +4103,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let closing: Promise<void> | undefined;
   return { management, machineWeb, browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, recoverArchiveStops, recoverPackageAcceptances, shutdown: () => closing ??= (async () => {
     stopped = true;
-    options.perceptionRuntime?.close();
+    perceptionRuntime?.close();
     eventStreams.abort();
     for (const controller of verificationJobs.values()) controller.abort();
     verificationJobs.clear();
