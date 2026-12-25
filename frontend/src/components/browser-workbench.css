@@ -175,3 +175,10 @@ button.browser-switch:hover:enabled { box-shadow: var(--control-ring); }
   .browser-auth-actions { flex: 1 1 auto; gap: 8px; }
   .browser-auth-actions button { flex: 1 1 auto; }
 }
+
+.browser-control { display:flex; align-items:center; justify-content:space-between; gap:8px; flex:none; margin:0 0 10px; font-size:13px; color:var(--text-secondary); }
+.browser-page .browser-control button { flex:none; width:auto; height:38px; min-width:86px; max-width:65%; padding:0 16px; line-height:1.1; }
+.browser-control span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.browser-viewport canvas[data-controlled=false] { touch-action:auto; cursor:default; pointer-events:none; }
+.browser-window button:disabled { opacity:.42; cursor:default; }
+.browser-dialog-readonly { position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); padding:18px; border-radius:12px; background:var(--bg-surface-strong); box-shadow:var(--shadow-sm); overflow-wrap:anywhere; max-height:50%; overflow:auto; width:min(85%,420px); }

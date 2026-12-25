@@ -25,6 +25,7 @@ export type Location = {id:string; status:string; detail:string; accountId:strin
   verification?:WebVerificationProgress; canOpenVerification?:boolean; canConfirmLogin?:boolean};
 export type BrowserDialog = {id:string;type:"alert"|"confirm"|"prompt"|"beforeunload";message:string;origin:string};
 export type BrowserCapabilities = {protocol:string;cdp:boolean;script:boolean;targets:boolean;fileUpload:boolean;fileDownload:boolean;clipboard:boolean;permissions:boolean;input:string[]};
+export type ControlOffer = { path:string; generation:number; owner?:string; challenge:string; dialog?:string };
 export type Snapshot = {status:Status; workspace?:{tabs:Tab[]; defaultAccountId:string}; location?:Location;dialog?:BrowserDialog;capabilities?:BrowserCapabilities;events?:Array<Record<string,unknown>>;viewRevision?:number};
 type View = {account:string;tab:string;width:number;height:number;scale:number};
 type FrameSink = (image:ArrayBuffer,ack:()=>void) => void;
@@ -40,6 +41,7 @@ export class WorkbenchConnection {
   private id = 0;
   private pending = new Map<number,{resolve:(data:any)=>void;reject:(error:Error)=>void}>();
   epoch = 0;
+  onControl?: (offer?: ControlOffer) => void;
   get displayGeneration() { return this.generation; }
   connect(workspace:boolean, authorization:string|undefined, state:(value:Snapshot|undefined)=>void, connectionStatus:(value:string)=>void, onFinished?:()=>void) {
     this.scoped=!!authorization;
@@ -79,7 +81,11 @@ export class WorkbenchConnection {
             return;
           }
           const m = JSON.parse(e.data);
-          if (m.type === "state") {
+          if (m.type === "control" || m.type === "paused") {
+            if (m.generation === this.generation || !this.view && m.type === "control" && m.path.endsWith("/tabs")) {
+              this.onControl?.(m.type === "control" ? m : undefined);
+            }
+          } else if (m.type === "state") {
             const first=!this.synchronized;
             this.synchronized=true;
             if (!authorization || !workspace || m.dialog) { clearTimeout(warning); warning=0; delay=400; connectionStatus(""); }
@@ -118,6 +124,7 @@ export class WorkbenchConnection {
   }
   private disconnect() {
     this.epoch++;
+    this.onControl?.();
     this.synchronized=false;
     this.painted=-1;
     const ws=this.socket;
@@ -129,18 +136,19 @@ export class WorkbenchConnection {
   command = <T,>(path:string,body:unknown = {},generation=this.generation):Promise<T> => {
     const ws = this.socket;
     if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(disconnected());
-    if (this.scoped && (path.endsWith("/input") || path.endsWith("/claim")) && (!this.synchronized || this.painted!==generation || this.generation!==generation)) {
+    if (path.endsWith("/input") && (!this.synchronized || this.painted!==generation || this.generation!==generation)) {
       return Promise.reject(Error(tr(documentLocale(), "等待当前页面连接后再操作")));
     }
     const id=++this.id;
     return new Promise((resolve,reject) => {
       this.pending.set(id,{resolve,reject});
-      try { ws.send(JSON.stringify({type:"command",id,path,body,...(this.scoped && {generation})})); }
+      try { ws.send(JSON.stringify({type:"command",id,path,body,generation})); }
       catch { this.pending.delete(id); reject(disconnected()); }
     });
   };
   private subscribe() {
     this.generation++;
+    this.onControl?.();
     this.painted=-1;
     if (this.synchronized && this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(this.view
       ? {type:"view",generation:this.generation,...this.view.params} : {type:"hide"}));

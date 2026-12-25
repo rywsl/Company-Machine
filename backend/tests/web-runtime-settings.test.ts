@@ -301,6 +301,67 @@ if (chrome) {
     }
   };
 
+  test("the workbench watches by default and only explicit control can create, type or hand back", { timeout: 60_000 }, () =>
+    withPage(async (page, url, app) => {
+      const requests: string[] = [];
+      const site = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: req => {
+        const path = new URL(req.url).pathname;
+        if (path.startsWith("/proof/")) requests.push(decodeURIComponent(path.slice(7)));
+        return new Response(`<title>Demo</title><input autofocus style="position:fixed;inset:0;width:100%;height:100%" oninput="fetch('/proof/'+encodeURIComponent(this.value))" onclick="fetch('/proof/click')">`, {headers:{"content-type":"text/html;charset=utf-8"}});
+      }});
+      try {
+        const post = (path:string, body:object) => app.fetch(new Request(url+"api/v1/browser/"+path, {
+          method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body),
+        }));
+        expect((await post("settings", { enabled:true, showWorkbench:true })).status).toBe(200);
+        expect((await post("accounts/workspace-default/tabs", {url:site.url.origin})).status).toBe(403);
+        expect((await post("accounts/workspace-default/tabs/fake/claim", {clientId:"browser-test",takeover:true})).status).toBe(403);
+        const enter = async () => {
+          await page.goto(url, { waitUntil:"domcontentloaded" });
+          await page.waitForSelector('button[aria-label="打开浏览器工作台"]');
+          await page.click('button[aria-label="打开浏览器工作台"]');
+          await page.waitForSelector(".browser-control button:enabled");
+        };
+        const take = async () => {
+          await page.focus(".browser-control button");
+          await page.keyboard.press("Enter");
+          await page.waitForSelector(".browser-control .secondary-button:enabled");
+        };
+        await enter();
+        expect(await page.$(".browser-tab-add:disabled")).not.toBeNull();
+        await take();
+        await page.focus(".browser-omnibox input");
+        await page.keyboard.sendCharacter(site.url.origin);
+        await page.keyboard.press("Enter");
+        const canvas = ".browser-viewport canvas:not([hidden])";
+        await page.waitForSelector(canvas);
+        await page.waitForSelector(".browser-control .primary-button:enabled");
+        expect(await page.$(".browser-upload-button:disabled")).not.toBeNull();
+        await page.click(canvas);
+        await page.mouse.wheel({deltaY:400});
+        await page.keyboard.sendCharacter("watch");
+        await new Promise(resolve => setTimeout(resolve, 200));
+        expect(requests).toEqual([]);
+        await take();
+        await page.click(canvas);
+        await page.keyboard.sendCharacter("中文");
+        await new Promise(resolve => setTimeout(resolve, 1300));
+        expect(requests).toContain("click");
+        expect(requests).toContain("中文");
+        expect(await page.$(".browser-control .secondary-button:enabled")).not.toBeNull();
+        await enter();
+        await page.waitForFunction(() => document.querySelector(".browser-control [role=status]")?.textContent === "已暂停");
+        await take();
+        await page.click(".browser-control button");
+        await page.waitForFunction(() => document.querySelector(".browser-control [role=status]")?.textContent === "仅观看");
+        expect(await page.$(".browser-keyboard:disabled")).not.toBeNull();
+        const before = requests.length;
+        await page.click(canvas);
+        await new Promise(resolve => setTimeout(resolve, 200));
+        expect(requests).toHaveLength(before);
+      } finally { await site.stop(true); }
+    }, { executable:chrome, allowLoopback:true }));
+
   const openSidebar = async (page: Page) => {
     await page.waitForSelector(".mao-float");
     await page.click(".mao-float");

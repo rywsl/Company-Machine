@@ -91,6 +91,7 @@
 - 实现：`backend/src/browser-session-health.ts#listBrowserHealthTargets`
 - 实现：`backend/src/browser-session-health.ts#sessionMarker`
 - 实现：`backend/src/browser-workbench.ts#BrowserWorkbench`
+- 实现：`backend/src/browser-control.ts#BrowserControl`
 - 实现：`backend/src/business-resource-grants.ts#getPendingBusinessResourceSignal`
 - 实现：`backend/src/business-resource-grants.ts#completeBrowserResource`
 - 实现：`backend/src/business-resource-grants.ts#recoverBusinessResourceWaits`
@@ -190,6 +191,10 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 - 授权卡只接收唯一可见的真实控件。点击前重新核验事项、标签、文档和控件，同一修订仅消费一次。授权卡可用一次性同源票据打开原标签及关联窗口。工作台入口的显示与 Chrome 启用状态独立。
 - Operator 可从 `machine.mjs` 使用 `mountVisualWatcher(target, handler)`。`screenshot()` 按需获取画面，`notify` 与 `watch.notices()` 传递通知，`watch.close()` 释放监听。邮箱支持 `browser.session.watch`、`machine.browser.watch` 和 `browser.watch.*`。按序号等待变化，授权撤销或最后一名订阅者离开时停止对应采集。
 - 研究会话优先复用工作台浏览器。显式选择 `accountId` 时使用该档案，未选择时用匿名档案。创建独立浏览器的回退路径使用临时档案。公开页面入口和显式导航检查目标地址。同一所有者新开会话前关闭原会话，关闭共享标签时保留共享浏览器。
+
+工作台的普通与私人投影均默认只读。只有已验证来源、权限和一次性连接票据的工作台，才能在当前画面已确认或弹窗编号匹配后提交 takeover。挑战绑定当前连接、目标与代次，有效期 90 秒，用后失效。空工作区需单独申请创建权。服务端拒绝旧 claim、直接 HTTP 写标签、重复命令序号、其他连接的令牌和过时代次。普通观看按原尺寸取帧，浏览器端本地缩放，不能因观看清空已有控制权。
+
+人工接管先等待标签串行队列，确认后才签发租约。心跳每 8 秒续期，30 秒无续期即停写。导航、关闭、键鼠、中文输入、上传分块和弹窗答复都要持有效授权。失焦清理已按下的键鼠，隐藏、换页或断线撤回本连接的控制权并保留持久暂停。手势结束没有自动交还。重新接管后须明确交还，旧的 Agent 令牌始终失效。交还后重新取得标签控制权与业务效果核对是独立步骤，不能据此重放未知效果。
 
 ### 5.3 本机浏览器
 
@@ -313,6 +318,10 @@ MAO 持有标签页、租约和长期经验。同步和异步仓储共用 `ui_ex
 浏览器会话已撤销、Machine 授权已结束或检查点已变化时，原有会话和 Machine 错误继续生效。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/managed-browser.test.ts#Chrome keeps a disconnected workbench paused until explicit handback and fences two viewers`
+- 验收：`backend/tests/managed-browser.test.ts#workbench leases require explicit current challenges even for a blocking dialog or file staging`
+- 验收：`backend/tests/web-runtime-settings.test.ts#the workbench watches by default and only explicit control can create, type or hand back`
 
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU corrections require desktop annotation rights and a current observation in the same mailbox`
 - 验收：`backend/tests/operator-perception.test.ts#Operator MCU mailbox binds issued plans to a live attempt and rotates on handoff on SQLite`

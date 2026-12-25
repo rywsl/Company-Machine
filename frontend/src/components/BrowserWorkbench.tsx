@@ -2,9 +2,9 @@ import { tr } from "../translations";
 import { t } from "../i18n";
 import { documentLocale, useLocale } from "../locale";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { WorkbenchConnection, browserTabTitle, verificationLabel, type BrowserDialog, type Snapshot, type Tab, type Status } from "./workbench-connection";
+import { WorkbenchConnection, browserTabTitle, verificationLabel, type ControlOffer, type BrowserDialog, type Snapshot, type Tab, type Status } from "./workbench-connection";
 import { api } from "../api";
-import { chromeFramePoint, displayChromeFrame } from "./chrome-projection";
+import { chromeFramePoint, displayChromeFrame, fitChromeFrame } from "./chrome-projection";
 import "./browser-workbench.css";
 
 const message = (reason: unknown) => reason instanceof Error ? reason.message : tr(documentLocale(), "操作未完成");
@@ -73,55 +73,79 @@ type Workspace = { tabs: Tab[]; defaultAccountId: string };
 const tabsPath = (account: string) => "/accounts/" + encodeURIComponent(account) + "/tabs";
 const tabPath = (tab: Pick<Tab, "id" | "accountId">) => tabsPath(tab.accountId) + "/" + encodeURIComponent(tab.id);
 
-function useTabInput(onError: (message: string) => void, link:WorkbenchConnection) {
+function useTabInput(path: string, onError: (message: string) => void, link:WorkbenchConnection) {
   const locale = useLocale();
-  const write=link.command;
-  const client = useRef(Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2,"0")).join(""));
-  const queue = useRef(Promise.resolve());
-  const lease = useRef<{ path: string; token: string; epoch:number } | null>(null);
-  const releaseTimer = useRef(0);
-  const mounted = useRef(true);
-  const release = useCallback(async () => {
-    clearTimeout(releaseTimer.current);
-    const previous = lease.current;
-    lease.current = null;
-    if (previous && previous.epoch === link.epoch) await write(previous.path + "/release", {token: previous.token}).catch(() => {});
-  }, [write, link]);
+  const [offer, setOffer] = useState<ControlOffer>();
+  const [phase, setPhase] = useState<"watch"|"taking"|"control"|"returning">("watch");
+  const lease = useRef<{path:string; token:string; generation:number; epoch:number} | undefined>(undefined);
+  const changing = useRef(false);
+  const [returnToAgent, setReturnToAgent] = useState(false);
+  const invalidate = useCallback(() => {
+    lease.current = undefined;
+    changing.current = false;
+    setPhase("watch");
+    setOffer(undefined);
+  }, []);
   useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; void queue.current.then(release); };
-  }, [release]);
-  const act = useCallback((path: string, action: string, payload: Record<string, unknown>, hold = false) => {
-    clearTimeout(releaseTimer.current);
-    const epoch=link.epoch;
-    const generation=link.displayGeneration;
-    const run = queue.current.then(async () => {
-      if (!mounted.current || epoch !== link.epoch) throw Error(tr(locale, "连接已改变，请检查页面后重试"));
-      clearTimeout(releaseTimer.current);
-      if (lease.current?.path !== path || lease.current.epoch !== epoch) {
-        await release();
-        if (epoch !== link.epoch) throw Error(tr(locale, "连接已改变，请检查页面后重试"));
-        const result = await write<{token: string}>(path + "/claim", {clientId: client.current, takeover: true},generation);
-        if (epoch !== link.epoch) throw Error(tr(locale, "连接已改变，请检查页面后重试"));
-        lease.current = {path, token: result.token,epoch};
+    link.onControl = value => {
+      if (!value) invalidate();
+      else setOffer(value);
+    };
+    return () => { link.onControl = undefined; lease.current = undefined; };
+  }, [link, invalidate]);
+  const act = useCallback(async (target:string, action:string, payload:Record<string, unknown>) => {
+    const held = lease.current;
+    if (changing.current || !held || held.path !== target || held.epoch !== link.epoch) {
+      throw Error(tr(locale, "等待当前页面连接后再操作"));
+    }
+    return link.command(target + "/" + action, { ...payload, token: held.token }, held.generation);
+  }, [link, locale]);
+
+  const change = async () => {
+    if (changing.current || !offer || offer.path !== path || document.hidden) return;
+    const held = lease.current;
+    const epoch = link.epoch;
+    changing.current = true;
+    setPhase(held ? "returning" : "taking");
+    onError("");
+    try {
+      if (held) {
+        await link.command(path + "/handback", {token: held.token}, held.generation);
+        if (lease.current === held) lease.current = undefined;
+      } else {
+        const response = await link.command<{token:string}>(path + "/takeover",
+          { challenge: offer.challenge, dialogId: offer.dialog }, offer.generation);
+        if (epoch === link.epoch && changing.current && !document.hidden && response.token) {
+          setReturnToAgent(["agent","script","captcha","paused"].includes(offer.owner ?? ""));
+          lease.current = {path, token: response.token, generation: offer.generation, epoch};
+        }
       }
-      try {
-        return await write(path + "/" + action, {...payload, token: lease.current.token},generation);
-      } catch (e) {
-        await release();
-        throw e;
-      } finally {
-        // Only an active gesture holds the page. Watching frames never claims it.
-        if (!hold) releaseTimer.current = window.setTimeout(() => { void queue.current.then(release); }, 700);
+    } catch (error) { if (epoch === link.epoch) onError(message(error)); }
+    finally {
+      if (epoch === link.epoch) {
+        changing.current = false;
+        setPhase(lease.current ? "control" : "watch");
       }
-    });
-    queue.current = run.then(() => undefined, e => { if (mounted.current) onError(message(e)); });
-    return run;
-  }, [onError, release, link, write]);
-  return {act, release};
+    }
+  };
+  const controlled = phase === "control" && lease.current?.path === path && lease.current?.epoch === link.epoch;
+  useEffect(() => {
+    if (!controlled) return;
+    const clear = () => { void act(path,"clear",{}).catch(() => {}); };
+    const timer = window.setInterval(() => {
+      if (document.hidden || changing.current) return;
+      const held = lease.current;
+      void act(path,"heartbeat",{}).catch(error => {
+        if (held && held === lease.current) { invalidate(); onError(message(error)); }
+      });
+    }, 8000);
+    window.addEventListener("blur", clear);
+    return () => { clearInterval(timer); window.removeEventListener("blur", clear); };
+  }, [controlled, path, act, invalidate, onError]);
+  return { act, change, phase, controlled, returnToAgent, offer: offer?.path === path ? offer : undefined };
 }
 
-function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType<typeof useTabInput>["act"];onError:(err:string)=>void;link:WorkbenchConnection;tab:Tab}) {
+function BrowserViewport({path,act,onError,link,tab,controlled}:{path:string;act:ReturnType<typeof useTabInput>["act"];onError:(err:string)=>void;link:WorkbenchConnection;tab:Tab;controlled:boolean}) {
   const locale = useLocale();
   const viewport = useRef<HTMLDivElement>(null);
   const keyboard = useRef<HTMLTextAreaElement>(null);
@@ -135,9 +159,14 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
       const width=box.clientWidth,height=box.clientHeight,scale=window.devicePixelRatio || 1;
       const next=width && height && !document.hidden ? [width,height,scale].join("/") : "";
       if (key===next) return;
+      if (key && next && image.current) {
+        key=next;
+        fitChromeFrame(image.current,width,height);
+        return;
+      }
       key=next;
       painter?.close();
-      if (!next) { link.hide(); return; }
+      if (!next) { setConnected(false); link.hide(); return; }
       painter=displayChromeFrame(image.current!,width,height,()=>setConnected(true),onError);
       link.display({account:tab.accountId,tab:tab.id,width,height,scale},painter.receive);
     };
@@ -155,11 +184,12 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
   },[link,tab.id,tab.accountId,onError]);
 
 
-  const send = useCallback((input:unknown, hold = false) => {
-    void act(path,"input",{input},hold).catch(()=>{});
-  },[path,act]);
+  const send = useCallback((input:unknown) => {
+    if (controlled) void act(path,"input",{input}).catch(error => onError(message(error)));
+  },[path,act,controlled,onError]);
   const lastMove = useRef(0);
   const pointer = (event:PointerEvent<HTMLCanvasElement>,action:"down"|"move"|"up") => {
+    if (!controlled) return;
     if (action!=="down" && !event.currentTarget.hasPointerCapture(event.pointerId)) return;
     if (action==="move" && (!event.buttons || performance.now()-lastMove.current<45)) return;
     const point=chromeFramePoint(event.currentTarget,event.clientX,event.clientY);
@@ -168,11 +198,12 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
     if (action==="down") { event.currentTarget.setPointerCapture(event.pointerId); keyboard.current?.focus({preventScroll:true}); }
     if (action==="move") lastMove.current=performance.now();
     send({type:"mouse",action,...point,button:["left","middle","right"][event.button] ?? "left",
-      buttons:event.buttons,clickCount:event.detail||1}, Boolean(event.buttons));
+      buttons:event.buttons,clickCount:event.detail||1});
   };
   useEffect(() => {
     const canvas=image.current!;
     const wheel = (event:WheelEvent) => {
+      if (!controlled) return;
       const point=chromeFramePoint(canvas,event.clientX,event.clientY);
       if (!point) return;
       event.preventDefault();
@@ -181,7 +212,7 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
     };
     canvas.addEventListener("wheel",wheel,{passive:false});
     return () => canvas.removeEventListener("wheel",wheel);
-  },[send]);
+  },[send,controlled]);
   const key = (e:KeyboardEvent<HTMLTextAreaElement>,action:"down"|"up") => {
     if (e.nativeEvent.isComposing || e.keyCode===229 || e.key==="Process") return;
     if (e.key.length===1 && !e.ctrlKey && !e.metaKey && !e.altKey) return;
@@ -190,10 +221,10 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
     send({type:"key",action,key:e.key,code:e.code,keyCode:e.keyCode,modifiers:(e.altKey?1:0)|(e.ctrlKey?2:0)|(e.metaKey?4:0)|(e.shiftKey?8:0)});
   };
   return <div ref={viewport} className="browser-viewport">
-    <canvas ref={image} role="img" aria-label={tr(locale, "Chrome 页面投影")} hidden={!connected} onContextMenu={e=>e.preventDefault()}
+    <canvas data-controlled={controlled} ref={image} role="img" aria-label={tr(locale, "Chrome 页面投影")} hidden={!connected} onContextMenu={e=>e.preventDefault()}
       onPointerDown={e=>pointer(e,"down")} onPointerMove={e=>pointer(e,"move")} onPointerUp={e=>pointer(e,"up")} onPointerCancel={e=>pointer(e,"up")}/>
     {!connected && <span>{tr(locale, "正在连接页面…")}</span>}
-    <textarea ref={keyboard} className="browser-keyboard" aria-label={tr(locale, "向浏览器页面输入")} autoComplete="off" spellCheck={false}
+    <textarea disabled={!controlled} ref={keyboard} className="browser-keyboard" aria-label={tr(locale, "向浏览器页面输入")} autoComplete="off" spellCheck={false}
       onKeyDown={e=>key(e,"down")} onKeyUp={e=>key(e,"up")} onInput={e=>{
         if ((e.nativeEvent as InputEvent).isComposing) return;
         if (e.currentTarget.value) send({type:"text",text:e.currentTarget.value});
@@ -244,7 +275,6 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
   const finish=useCallback(()=>closeRef.current(),[]);
   const connection=useWorkbench(true,authorizationId,finish);
   const {status,error,setError,network,snapshot,link}=connection;
-  const write=link.command;
   const [fullWorkspace,setWorkspace]=useState<Workspace>({tabs:[],defaultAccountId:"workspace-default"});
   const workspace=authorizationId ? snapshot?.workspace ?? {tabs:[],defaultAccountId:""} : fullWorkspace;
   const [selected,setSelected]=useState("");
@@ -253,17 +283,19 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
   const [address,setAddress]=useState("");
   const input=useRef<HTMLInputElement>(null);
   const fileInput=useRef<HTMLInputElement>(null);
-  const {act}=useTabInput(setError,link);
   const active=workspace.tabs.find(t=>tabPath(t)===selected) || workspace.tabs[0];
   const activePath=active ? tabPath(active) : "";
   const account=active?.accountId || location?.accountId || workspace.defaultAccountId;
+  const controlPath = activePath || tabsPath(account);
+  const {act, change, phase, controlled, returnToAgent, offer} = useTabInput(controlPath, setError, link);
+  const busy = phase === "taking" || phase === "returning";
   const url=active?.url==="about:blank" ? "" : active?.url || "";
   useEffect(()=>setAddress(url),[url,activePath]);
 
   useEffect(()=>{ if (snapshot?.workspace) setWorkspace(snapshot.workspace); },[snapshot]);
   useEffect(()=>{ if (location?.tabId) setSelected(tabPath({id:location.tabId,accountId:location.accountId})); },[location?.tabId,location?.accountId]);
   const create=async (url="about:blank")=>{
-    const tab={...await write<Tab>(tabsPath(account),{url}),accountId:account};
+    const tab={...await act(controlPath, "create", {url}) as Tab,accountId:account};
     setWorkspace(w=>({...w,tabs:[...w.tabs.filter(t=>tabPath(t)!==tabPath(tab)),tab]}));
     setSelected(tabPath(tab));
     if (url==="about:blank") input.current?.focus();
@@ -294,7 +326,7 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
     finally { setRequesting(undefined); }
   };
   const upload=async(file:File)=>{
-    if (!activePath) return;
+    if (!controlled || !activePath) return;
     if (file.size > 128 * 1024 * 1024) throw Error(tr(locale, "上传文件不能超过 128 MB"));
     const bytes=new Uint8Array(await file.arrayBuffer());
     const chunk=0x6000;
@@ -337,35 +369,46 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
       </div>
     </div>}
     {(error || network) && <p role="status" className={status?.state==="ready" ? "browser-connection-notice" : "browser-error"}>{network || error}</p>}
+    {status?.state==="ready" && <div className="browser-control">
+      <span role="status">{phase==="taking" ? tr(locale,"正在接管…") : phase==="returning" ? tr(locale,"正在交还…")
+        : controlled ? tr(locale,"你正在操作") : offer?.owner==="paused" ? tr(locale,"已暂停")
+        : offer?.owner==="human" ? tr(locale,"他人正在操作") : offer?.owner==="agent" || offer?.owner==="script"
+        ? tr(locale,"仅观看 · Agent 正在操作") : tr(locale,"仅观看")}</span>
+      <button type="button" className={controlled ? "secondary-button" : "primary-button"}
+        disabled={busy || !offer || (!controlled && offer.owner==="human")} onClick={()=>void change()}>
+        {controlled ? returnToAgent ? tr(locale,"交还 Agent") : tr(locale,"结束控制") : activePath ? tr(locale,"接管") : tr(locale,"接管浏览器")}
+      </button>
+    </div>}
     {status?.state==="ready" && <section className="browser-window">
       <div className="browser-tabs" role="tablist" aria-label={tr(locale, "浏览器标签页")}>
         {workspace.tabs.map(t=>{
           const path=tabPath(t), title=browserTabTitle(t, Boolean(authorizationId), locale);
-          return <div className="browser-tab" data-active={activePath===path} key={path} onAuxClick={e=>{if(!authorizationId && e.button===1){e.preventDefault();guarded(()=>close(t));}}}>
+          return <div className="browser-tab" data-active={activePath===path} key={path} onAuxClick={e=>{if(controlled && activePath===path && !authorizationId && e.button===1){e.preventDefault();guarded(()=>close(t));}}}>
             <button role="tab" className="browser-tab-select" aria-selected={activePath===path} title={title} onClick={()=>setSelected(path)}
-              onKeyDown={e=>{if(!authorizationId && e.key==="Delete"){e.preventDefault();guarded(()=>close(t));}}}><span className="browser-globe" aria-hidden="true"/><span>{title}</span></button>
-            {!authorizationId && <button className="browser-tab-close" aria-label={tr(locale, "关闭标签页") + " "+title} title={tr(locale, "关闭标签页")} onClick={()=>guarded(()=>close(t))}>×</button>}
+              onKeyDown={e=>{if(controlled && activePath===path && !authorizationId && e.key==="Delete"){e.preventDefault();guarded(()=>close(t));}}}><span className="browser-globe" aria-hidden="true"/><span>{title}</span></button>
+            {!authorizationId && <button className="browser-tab-close" disabled={!controlled || activePath!==path} aria-label={tr(locale, "关闭标签页") + " "+title} title={tr(locale, "关闭标签页")} onClick={()=>guarded(()=>close(t))}>×</button>}
           </div>;
         })}
-        {!authorizationId && <button className="browser-tab-add" aria-label={tr(locale, "新建标签页")} title={tr(locale, "新建标签页")} onClick={()=>guarded(()=>create())}>＋</button>}
+        {!authorizationId && <button className="browser-tab-add" disabled={!controlled} aria-label={tr(locale, "新建标签页")} title={tr(locale, "新建标签页")} onClick={()=>guarded(()=>create())}>＋</button>}
       </div>
       {authorizationId ? <div className="browser-toolbar"><div className="browser-omnibox auth-origin"><span aria-hidden="true" className="browser-globe"/><bdi>{url}</bdi></div></div> :
-      <form className="browser-toolbar" onSubmit={e=>{e.preventDefault();guarded(async()=>{
+      <form className="browser-toolbar" onSubmit={e=>{e.preventDefault();if (!controlled) return;guarded(async()=>{
         const raw=address.trim(); if (!raw) return;
         const next=/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || raw==="about:blank" ? raw : "https://"+raw;
         if (activePath) await act(activePath,"navigate",{url:next}); else await create(next);
       });}}>
-        <div className="browser-omnibox"><span aria-hidden="true" className="browser-globe"/><input ref={input} aria-label={tr(locale, "网页地址")} placeholder={tr(locale, "输入网址")} autoCapitalize="off" autoComplete="off" spellCheck={false} value={address}
+        <div className="browser-omnibox"><span aria-hidden="true" className="browser-globe"/><input readOnly={!controlled} ref={input} aria-label={tr(locale, "网页地址")} placeholder={tr(locale, "输入网址")} autoCapitalize="off" autoComplete="off" spellCheck={false} value={address}
           onChange={e=>setAddress(e.target.value)} onFocus={e=>e.target.select()}/>
-          <button type="submit" aria-label={tr(locale, "前往")} title={tr(locale, "前往")} disabled={!address.trim()}>→</button>
-          <button type="button" className="browser-upload-button" aria-label={tr(locale, "上传文件")} title={tr(locale, "上传文件")} disabled={!activePath}
+          <button type="submit" aria-label={tr(locale, "前往")} title={tr(locale, "前往")} disabled={!controlled || !address.trim()}>→</button>
+          <button type="button" className="browser-upload-button" aria-label={tr(locale, "上传文件")} title={tr(locale, "上传文件")} disabled={!controlled || !activePath}
             onClick={()=>fileInput.current?.click()}>⇧</button>
-          <input ref={fileInput} type="file" className="browser-file-input" onChange={e=>{const file=e.target.files?.[0];e.currentTarget.value="";if(file) guarded(()=>upload(file));}} />
+          <input disabled={!controlled} ref={fileInput} type="file" className="browser-file-input" onChange={e=>{const file=e.target.files?.[0];e.currentTarget.value="";if(file) guarded(()=>upload(file));}} />
         </div>
       </form>}
-      {active && activePath ? <BrowserViewport key={activePath + "/" + (snapshot?.viewRevision ?? 0)} path={activePath} tab={active} act={act} onError={setError} link={link}/> : <div className="browser-empty"/>}
-      {authorizationId && activePath && snapshot?.dialog && <RemoteDialog key={snapshot.dialog.id} dialog={snapshot.dialog} respond={async(accept,promptText)=>{
-        await write(activePath+"/dialog",{dialogId:snapshot.dialog!.id,accept,promptText});
+      {active && activePath ? <BrowserViewport controlled={controlled} key={activePath + "/" + (snapshot?.viewRevision ?? 0)} path={activePath} tab={active} act={act} onError={setError} link={link}/> : <div className="browser-empty"/>}
+      {activePath && snapshot?.dialog && !controlled && <div className="browser-dialog-readonly" role="status"><strong>{snapshot.dialog.origin}</strong><p>{snapshot.dialog.message}</p></div>}
+      {controlled && activePath && snapshot?.dialog && <RemoteDialog key={snapshot.dialog.id} dialog={snapshot.dialog} respond={async(accept,promptText)=>{
+        await act(activePath,"dialog",{dialogId:snapshot.dialog!.id,accept,promptText});
       }}/>}
     </section>}
   </section>;

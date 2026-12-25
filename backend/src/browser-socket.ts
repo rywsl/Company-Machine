@@ -1,3 +1,4 @@
+import { BrowserControl, controlPath } from "./browser-control";
 import { randomUuid, type Clock } from "./legacy/foundation";
 import type { ManagedBrowser } from "./managed-browser";
 import type { BrowserAuthorizations, BrowserAuthorizationStatus } from "./browser-authorization";
@@ -18,9 +19,8 @@ export const browserWorkbenchCapabilities = {
   input: ["mouse", "touch", "pointer", "pen", "keyboard", "composition", "clipboard"],
 } as const;
 const safeId = /^[\w.:%-]{1,192}$/;
-const extendedActions = "claim|release|input|navigate|close|file-upload|file-download|clipboard|permission|target|cdp|script";
-const safeCommand = new RegExp("^\\/(?:settings|retry|accounts\\/[\\w.:%-]+\\/tabs(?:\\/[\\w.:%-]+\\/(?:" + extendedActions + "))?|authorizations\\/[\\w.:%-]+\\/code)$");
-const scopedCommand = new RegExp("^\\/accounts\\/([\\w.:%-]+)\\/tabs\\/([\\w.:%-]+)\\/(claim|input|release|dialog|file-upload|file-download|clipboard|permission|target|cdp|script)$");
+const controlCommand = /^\/accounts\/([\w.:%-]+)\/tabs(?:\/([\w.:%-]+))?\/(takeover|heartbeat|handback|clear|create|input|navigate|close|dialog|file-upload|file-download|clipboard|permission|target|cdp|script)$/;
+const settingsCommand = /^\/(settings|retry|authorizations\/[\w.:%-]+\/code)$/;
 type Command = (path: string, data: unknown, current?: () => Promise<boolean>, owner?: string) => Promise<Response>;
 type ReadAuthorization = () => Promise<BrowserAuthorizationStatus | undefined>;
 type Viewport = {width:number;height:number;scale:number};
@@ -162,7 +162,9 @@ export class WorkbenchViewer {
   private frameTimer?:ReturnType<typeof setTimeout>;
   private latest?:Uint8Array;
   private pressure?: (slow:boolean)=>void;
-  private readonly leases = new Map<string,string>();
+  private readonly control: BrowserControl;
+  private commandId = 0;
+  private emptyAccount?: string;
   private sequence = Promise.resolve();
   get authorizationId() { return this.scope?.id; }
   private scopeDeadline?: ReturnType<typeof setTimeout>;
@@ -179,7 +181,10 @@ export class WorkbenchViewer {
   private startingFrames = false;
   private frameChecking = false;
   constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private command: Command, private remove: () => void,
-    private clock: Clock, private showWorkbench: () => boolean, private scope?: AuthorizationWorkbench) {}
+    private clock: Clock, private showWorkbench: () => boolean, private scope?: AuthorizationWorkbench) {
+    this.control = new BrowserControl(chrome, clock, value => this.send(value), scope ? this.projectionOwner : undefined,
+      scope ? () => { this.auth.returnNative(scope.id); } : undefined);
+  }
   open(socket: ViewerSocket) {
     this.socket = socket;
     if (this.scope) {
@@ -246,12 +251,25 @@ export class WorkbenchViewer {
           this.viewDialog = dialog;
         } else {
           workspace = status.showWorkbench && status.state === "ready" && watch.workspace ? await this.chrome.workspaceTabs() : undefined;
+          this.emptyAccount = workspace && !workspace.tabs.length ? workspace.defaultAccountId : undefined;
+          const view = this.view;
+          if (view && !workspace?.tabs.some(tab => tab.accountId === view.account && tab.id === view.tab)) this.resetPreview();
+          if (view && view === this.view) dialog = await this.chrome.currentDialog?.(view.account, view.tab);
+          if (!this.socket || view !== this.view || this.dirty) { this.dirty = true; continue; }
+          if (dialog && this.viewDialog?.id !== dialog.id) {
+            this.acknowledged = false;
+            this.inFlight = 0;
+            this.latest = undefined;
+          }
+          this.viewDialog = dialog;
           location = watch.authorization ? await this.auth.location(watch.authorization) : undefined;
         }
         const snapshot = JSON.stringify({type:"state", status, workspace, location, dialog,
           capabilities: browserWorkbenchCapabilities, ...(scope && {viewRevision:this.viewRevision})});
         if (this.watch === watch && status.showWorkbench === this.visible() && snapshot !== this.last) { this.last = snapshot; this.socket?.send(snapshot); }
-        if (scope && !this.viewDialog) this.resumeFrames();
+        if (this.view && (this.acknowledged || dialog)) this.control.offer(this.view, this.generation, dialog?.id);
+        else if (!scope && this.emptyAccount && this.visible()) this.control.offer({ account: this.emptyAccount }, this.generation);
+        if (!this.viewDialog) this.resumeFrames();
         this.flush();
       }
     }).catch(() => {
@@ -268,12 +286,12 @@ export class WorkbenchViewer {
       if (this.scope && m.authorization && m.authorization !== this.scope.id) return this.close(true);
       this.watch = {workspace:m.workspace === true, authorization:m.authorization}; this.last = ""; this.refresh(); return;
     }
-    if (m.type === "hide") { this.resetPreview(); return; }
+    if (m.type === "hide") { this.resetPreview(); this.refresh(); return; }
     if (m.type === "view" && typeof m.account === "string" && safeId.test(m.account) && typeof m.tab === "string" && safeId.test(m.tab)
         && Number.isSafeInteger(m.generation) && Number.isInteger(m.width) && Number.isInteger(m.height)
         && m.width > 0 && m.height > 0 && m.width <= 8192 && m.height <= 8192 && Number.isFinite(m.scale)) {
       if (!this.visible()) return;
-      if (this.scope && (m.account !== this.scope.accountId || m.generation <= this.generation)) {
+      if ((this.scope && m.account !== this.scope.accountId) || m.generation <= this.generation || m.generation > 0xffffffff) {
         return this.close(true);
       }
       this.resetPreview(this.privateView?.account === m.account && this.privateView?.tab === m.tab);
@@ -290,47 +308,70 @@ export class WorkbenchViewer {
         const elapsed=this.clock.monotonic()-this.inFlight;
         this.pressure?.(elapsed>0.22 || (this.socket?.getBufferedAmount() ?? 0)>512*1024);
         this.acknowledged = true;
+        if (this.view) this.control.offer(this.view, this.generation, this.viewDialog?.id);
         this.inFlight=0; this.flush();
       }
       return;
     }
-    if (m.type !== "command" || !Number.isSafeInteger(m.id) || typeof m.path !== "string" ||
-      !(this.scope ? scopedCommand : safeCommand).test(m.path)) return this.close(true);
+    if (m.type !== "command" || !Number.isSafeInteger(m.id) || m.id <= this.commandId || typeof m.path !== "string") {
+      return this.rejectCommand(m?.id);
+    }
+    this.commandId = m.id;
     const projection = this.projection;
     const generation = this.generation;
     const scope = this.scope;
-    const isDialog = m.path.endsWith("/dialog");
     this.sequence = this.sequence.then(async () => {
       if (!this.socket) return;
-      const scopeCurrent = async () => {
-        if (!scope || !projection || (!isDialog && (!this.acknowledged || this.viewDialog)) || m.generation !== generation || generation !== this.generation ||
-          projection.signal.aborted || !this.visible() || !this.view || !this.tabs.has(this.view.tab)) return false;
-        return await scope.current() && !projection.signal.aborted && this.visible();
-      };
-      if (scope) {
-        const scoped = scopedCommand.exec(m.path);
-        if (!scoped || decodeURIComponent(scoped[1]) !== scope.accountId) return this.close(true);
-        const tab = decodeURIComponent(scoped[2]);
-        const operation = scoped[3];
-        const path = m.path.slice(0,-operation.length-1);
-        if (operation !== "claim" && operation !== "dialog" && (!this.leases.has(path) || this.leases.get(path) !== m.body?.token)) {
-          if (operation === "release") { this.send({type:"result",id:m.id,ok:true,result:{ok:true}}); return; }
-          return this.rejectCommand(m.id);
+      if (!scope && settingsCommand.test(m.path)) {
+        const response = await this.command(m.path, m.body);
+        return this.send({type:"result", id:m.id, ok:response.ok, result:await response.json()});
+      }
+      const match = controlCommand.exec(m.path);
+      if (!match || !this.watch?.workspace || !this.visible()) return this.rejectCommand(m.id);
+      const [, rawAccount, rawTab, operation] = match;
+      const account = decodeURIComponent(rawAccount);
+      const tab = rawTab ? decodeURIComponent(rawTab) : undefined;
+      const path = controlPath({account, tab});
+      if (m.path !== path + "/" + operation || (scope && (account !== scope.accountId || !tab ||
+          ["navigate","close","create","target","file-download"].includes(operation)))) return this.rejectCommand(m.id);
+      const current = async () => {
+        if (!this.socket || !this.visible() || !this.watch?.workspace || m.generation !== generation || this.generation !== generation) return false;
+        if (!tab) return !scope && !this.view && this.emptyAccount === account;
+        if (!projection || projection.signal.aborted || this.view?.account !== account || this.view.tab !== tab) return false;
+        if (!["clear","heartbeat","handback"].includes(operation)) {
+          if (this.viewDialog ? !["takeover","dialog"].includes(operation) || this.viewDialog.id !== m.body?.dialogId
+            : !this.acknowledged || operation === "dialog") return false;
         }
-        if (operation !== "release" && (this.view?.tab !== tab || !await scopeCurrent())) return this.rejectCommand(m.id);
-        if (operation === "dialog" && this.viewDialog?.id !== m.body?.dialogId) return this.rejectCommand(m.id);
+        return (!scope || (this.tabs.has(tab) && await scope.current())) && !projection.signal.aborted && this.visible();
+      };
+      if (!await current()) return this.rejectCommand(m.id);
+      const done = (result: unknown) => this.send({type:"result", id:m.id, ok:true, result});
+      if (operation === "takeover") {
+        const lease = await this.control.take(path, generation, m.body?.challenge, current);
+        return lease ? done(lease) : this.rejectCommand(m.id);
       }
-      if (m.path.endsWith("/input")) this.interactingUntil=this.clock.monotonic()+1.5;
-      const response = await this.command(m.path,m.body, scope && !m.path.endsWith("/release") ? scopeCurrent : undefined,
-        scope ? this.projectionOwner : undefined);
-      const result = await response.json() as Record<string,unknown>;
-      if (m.path.endsWith("/claim") && typeof result.token === "string") {
-        const path = m.path.slice(0,-6);
-        if (this.socket && (!scope || !projection?.signal.aborted)) this.leases.set(path,result.token);
-        else await this.command(path + "/release",{token:result.token});
+      if (!this.control.owns(path, generation, m.body?.token)) return this.rejectCommand(m.id);
+      if (operation === "heartbeat" || operation === "clear" || operation === "handback") {
+        return await this.control.change(operation, current) ? done({ok:true}) : this.rejectCommand(m.id);
       }
-      if (m.path.endsWith("/release")) this.leases.delete(m.path.slice(0,-8));
-      this.send({type:"result",id:m.id,ok:response.ok,result});
+      const guarded = async () => await current() && this.control.owns(path, generation, m.body?.token);
+      if (operation === "create") {
+        if (scope) return this.rejectCommand(m.id);
+        const response = await this.command(controlPath({account}), m.body, guarded);
+        if (response.ok) this.control.reset();
+        return this.send({type:"result", id:m.id, ok:response.ok, result:await response.json()});
+      }
+      if (!tab) return this.rejectCommand(m.id);
+      if (operation === "input") this.interactingUntil = this.clock.monotonic() + 1.5;
+      if (operation === "dialog") {
+        const { dialogId, accept, promptText } = m.body;
+        if (typeof accept !== "boolean" || (promptText !== undefined && typeof promptText !== "string")) return this.rejectCommand(m.id);
+        await this.chrome.respondToDialog(account, tab, dialogId, accept, promptText, guarded);
+        return done({ok:true});
+      }
+      const response = await this.command(m.path, m.body, guarded, scope ? this.projectionOwner : undefined);
+      if (operation === "close" && response.ok) this.control.reset();
+      this.send({type:"result",id:m.id,ok:response.ok,result:await response.json()});
     }).catch(() => this.send({type:"result",id:m.id,ok:false,result:{error:"浏览器操作未完成"}}));
   }
   private rejectCommand(id: number) {
@@ -350,7 +391,7 @@ export class WorkbenchViewer {
     this.acknowledged=false;
     clearTimeout(this.frameTimer);
     this.frameTimer=undefined; this.latest=undefined; this.inFlight=0; this.pressure=undefined;
-    if (this.scope) this.releaseLeases();
+    this.control.reset();
   }
   private flush() {
     const ws=this.socket;
@@ -393,7 +434,6 @@ export class WorkbenchViewer {
       controller.signal.throwIfAborted();
       this.viewOrigin = permitted.url === "about:blank" ? permitted.url : new URL(permitted.url).origin;
       if (!this.privateView) {
-        this.auth.returnNative(this.scope.id);
         await this.chrome.beginAuthorizationProjection(account,tab,this.projectionOwner,controller.signal,this.scope.id);
         if (controller.signal.aborted) {
           this.chrome.endAuthorizationProjection(account,tab,this.projectionOwner);
@@ -406,7 +446,9 @@ export class WorkbenchViewer {
       return;
     }
     await this.chrome.openTab(account,undefined,tab,true);
-    await this.attachFrames(account,tab,viewport,controller);
+    controller.signal.throwIfAborted();
+    this.pendingProjection = {account,tab,viewport,controller};
+    this.refresh();
   }
   private resumeFrames() {
     const pending = this.pendingProjection;
@@ -423,7 +465,7 @@ export class WorkbenchViewer {
   }
   private async attachFrames(account: string, tab: string, viewport: Viewport, controller: AbortController) {
     controller.signal.throwIfAborted();
-    const handle=await this.chrome.subscribeFrames(account,tab,viewport,{
+    const handle=await this.chrome.subscribeFrames(account,tab,undefined,{
       detail:true,
       frame:image=>{
         if (controller.signal.aborted) return;
@@ -433,7 +475,7 @@ export class WorkbenchViewer {
       },
       ended:()=>{
         if (controller.signal.aborted) return;
-        if (!this.scope) { this.socket?.close(1011,"projection ended"); return; }
+        if (!this.scope && !this.viewDialog) { this.socket?.close(1011,"projection ended"); return; }
         this.latest = undefined;
         this.pendingProjection = {account,tab,viewport,controller};
         this.refresh();
@@ -447,11 +489,6 @@ export class WorkbenchViewer {
     this.resetPreview();
     clearTimeout(this.scopeDeadline);
     this.remove();
-    this.releaseLeases();
     if (notify) ws?.close(this.scope ? 1008 : 1001,this.scope ? "authorization ended" : undefined);
-  }
-  private releaseLeases() {
-    for (const [path,token] of this.leases) void this.command(path + "/release",{token}).catch(() => undefined);
-    this.leases.clear();
   }
 }

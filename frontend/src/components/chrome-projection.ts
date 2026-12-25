@@ -38,7 +38,7 @@ export function displayChromeFrame(canvas: HTMLCanvasElement, width: number, hei
           if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
             if (canvas.width !== bitmap.width) canvas.width=bitmap.width;
             if (canvas.height !== bitmap.height) canvas.height=bitmap.height;
-            fitChromeFrame(canvas, width, height);
+            fitChromeFrame(canvas, canvas.parentElement?.clientWidth || width, canvas.parentElement?.clientHeight || height);
           }
           context.drawImage(bitmap,0,0);
           ready();

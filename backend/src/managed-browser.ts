@@ -34,7 +34,7 @@ export type BrowserSessionHealth = {
 export type BrowserOwner = { kind: "human" | "agent" | "script" | "captcha"; id: string; origins?: string[] };
 export type BrowserLease = { token: string; owner: BrowserOwner; expiresAt: number };
 type Scope = { origins: readonly string[] };
-type TabSlot = Omit<BrowserTab, "title">;
+type TabSlot = Omit<BrowserTab, "title"> & { humanHold?: boolean };
 type Account = BrowserAccount & { tabs: TabSlot[] };
 type LiveTab = { targetId: string; sessionId?: string; viewport?: Viewport; inputScale?: number; loginWatch?: BrowserLoginObserver; dialogWatch?: boolean; unopenedAuthorization?: string };
 type RunningAccount = { chrome: ChromeSession; tabs: Map<string, LiveTab>; sync?: Promise<BrowserTab[]> };
@@ -79,7 +79,7 @@ function readAccounts(path: string): Account[] {
       const tabs = record.tabs.map((tab: TabSlot) => {
         if (typeof tab.id !== "string" || !objectId.test(tab.id) || typeof tab.url !== "string"
           || (tab.openerId !== undefined && !objectId.test(tab.openerId))) throw new Error("invalid browser tab");
-        return { id: tab.id, url: publicAddress(tab.url), openerId: tab.openerId };
+        return { id: tab.id, url: publicAddress(tab.url), openerId: tab.openerId, ...(tab.humanHold === true && { humanHold: true }) };
       });
       return { id: record.id, name: record.name, tabs };
     });
@@ -96,6 +96,7 @@ export class ManagedBrowser {
   private installing?: Promise<void>;
   private readonly profiles = new Map<string, Promise<RunningAccount>>();
   private readonly leases = new Map<string, BrowserLease & { projectionOwner?: string }>();
+  private readonly heldInputs = new Map<string, Map<string, BrowserInput>>();
   private readonly privateProjections = new Map<string, { authorizationId: string; owners: Set<string>; viewport?: Viewport }>();
   private readonly nativeHandoffs = new Map<string, string>();
   private readonly lastProbes = new Map<string, { revision:string | null; health:BrowserSessionHealth }>();
@@ -221,6 +222,7 @@ export class ManagedBrowser {
     this.profiles.clear();
     for (const projection of this.projections.values()) projection.close();
     this.leases.clear();
+    this.heldInputs.clear();
     this.privateProjections.clear();
     this.nativeHandoffs.clear();
     this.lastProbes.clear();
@@ -575,10 +577,12 @@ export class ManagedBrowser {
     return next;
   }
 
-  async claim(accountId: string, tabId: string, owner: BrowserOwner, takeover = false, projectionOwner?: string): Promise<BrowserLease> {
+  async claim(accountId: string, tabId: string, owner: BrowserOwner, takeover = false, projectionOwner?: string, workbench?: () => Promise<boolean>): Promise<BrowserLease> {
     return this.serial(accountId, tabId, async () => {
       const account = this.account(accountId);
-      if (!account.tabs.some(tab => tab.id === tabId)) throw tabMissing();
+      const slot = account.tabs.find(tab => tab.id === tabId);
+      if (!slot) throw tabMissing();
+      if (slot.humanHold && !workbench) throw tabBusy();
       if (!owner.id || owner.id.length > 192 || !["human", "agent", "script", "captcha"].includes(owner.kind)) throw tabBusy();
       const origins = owner.origins?.map(origin => origin === "*" ? "*" : new URL(browserAddress(origin, this.options.allowLoopback)).origin);
       if (owner.kind !== "human" && !origins?.length) throw new FactoryError("BROWSER_ORIGIN_REQUIRED", "网页任务缺少已授权站点");
@@ -593,9 +597,60 @@ export class ManagedBrowser {
       if (current && !sameOwner && current.expiresAt > now && (!takeover || owner.kind !== "human" || current.owner.kind === "human")) {
         throw tabBusy();
       }
-      const lease = { token: sameOwner && current ? current.token : randomUuid(), owner: { ...owner, origins }, expiresAt: now + leaseDuration };
+      if (workbench) {
+        if (owner.kind !== "human" || !takeover || !await workbench()) throw tabBusy();
+        await this.clearPressed(key, accountId, tabId);
+        this.checkProjectionAccess(accountId, tabId, projectionOwner);
+        if (!await workbench()) throw tabBusy();
+        slot.humanHold = true;
+        this.save();
+      }
+      const lease = { token: !workbench && sameOwner && current && current.expiresAt > now ? current.token : randomUuid(),
+        owner: { ...owner, origins }, expiresAt: now + leaseDuration };
       this.leases.set(key, { ...lease, projectionOwner });
+      if (!sameOwner) this.changed("access");
       return structuredClone(lease);
+    });
+  }
+
+  controlStatus(accountId: string, tabId: string) {
+    const current = this.leases.get(this.key(accountId, tabId));
+    if (current && current.expiresAt > this.clock.now().getTime()) return current.owner.kind;
+    return this.records.find(account => account.id === accountId)?.tabs.find(tab => tab.id === tabId)?.humanHold ? "paused" : "free";
+  }
+
+  checkHumanControl(accountId: string, tabId: string, token: string) {
+    if (this.lease(accountId, tabId, token).owner.kind !== "human") throw tabBusy();
+  }
+
+  private async clearPressed(key: string, accountId: string, tabId: string) {
+    const held = this.heldInputs.get(key);
+    if (!held?.size) return;
+    const { chrome, sessionId, live } = await this.resolveTarget(accountId, tabId);
+    for (const [id, release] of held) {
+      await browserInput(chrome, sessionId, release, live.inputScale);
+      held.delete(id);
+    }
+    this.heldInputs.delete(key);
+  }
+
+  async finishControl(accountId: string, tabId: string, token: string, mode: "clear" | "pause" | "handback",
+    current?: () => Promise<boolean>) {
+    return this.serial(accountId, tabId, async () => {
+      const key = this.key(accountId, tabId);
+      const lease = this.leases.get(key);
+      if (lease?.token !== token || lease.owner.kind !== "human") throw tabBusy();
+      await this.clearPressed(key, accountId, tabId);
+      if (mode === "clear") return;
+      if (mode === "handback") {
+        const { slot } = await this.resolveTarget(accountId, tabId);
+        if (!current || !await current()) throw tabBusy();
+        this.checkHumanControl(accountId, tabId, token);
+        delete slot.humanHold;
+        try { this.save(); }
+        catch (error) { slot.humanHold = true; throw error; }
+      }
+      this.release(accountId, tabId, token);
     });
   }
 
@@ -603,6 +658,7 @@ export class ManagedBrowser {
     const key = this.key(accountId, tabId);
     if (this.leases.get(key)?.token !== token) return false;
     this.leases.delete(key);
+    this.changed("access");
     return true;
   }
 
@@ -610,6 +666,7 @@ export class ManagedBrowser {
     const lease = this.leases.get(this.key(accountId, tabId));
     const now = this.clock.now().getTime();
     if (!lease || lease.token !== token || lease.expiresAt <= now) throw tabBusy();
+    this.checkProjectionAccess(accountId,tabId,lease.projectionOwner);
     lease.expiresAt = now + leaseDuration;
     return lease;
   }
@@ -817,7 +874,6 @@ export class ManagedBrowser {
         return;
       }
       this.privateProjections.set(key,{ authorizationId, owners:new Set([owner]) });
-      this.leases.delete(key);
       this.projections.get(key)?.close();
       this.changed("access");
     });
@@ -827,10 +883,10 @@ export class ManagedBrowser {
     const key = this.key(accountId,tabId);
     const projection = this.privateProjections.get(key);
     if (!projection?.owners.delete(owner)) return;
-    if (this.leases.get(key)?.projectionOwner === owner) this.leases.delete(key);
+    const lease = this.leases.get(key);
+    if (lease?.projectionOwner === owner && !this.account(accountId).tabs.find(tab => tab.id === tabId)?.humanHold) this.leases.delete(key);
     if (projection.owners.size) return;
     this.privateProjections.delete(key);
-    this.leases.delete(key);
     this.projections.get(key)?.close();
     this.changed("access");
   }
@@ -989,7 +1045,7 @@ export class ManagedBrowser {
     });
   }
 
-  async screencast(accountId: string, tabId: string, viewport: Viewport, signal: AbortSignal) {
+  async screencast(accountId: string, tabId: string, viewport: Viewport | undefined, signal: AbortSignal) {
     return this.serial(accountId, tabId, async () => {
       this.checkProjectionAccess(accountId,tabId);
       const { chrome, info } = await this.viewportTarget(accountId, tabId, viewport, true);
@@ -999,7 +1055,7 @@ export class ManagedBrowser {
         if (this.privateProjections.has(key)) stop.abort();
       });
       try {
-        const stream = await chrome.screencast(info.targetId,AbortSignal.any([signal,stop.signal]));
+        const stream = await chrome.screencast(info.targetId,AbortSignal.any([signal,stop.signal]),undefined,tabId,!!viewport);
         const reader = stream.getReader();
         return new ReadableStream<Uint8Array>({
           async pull(controller) {
@@ -1062,14 +1118,29 @@ export class ManagedBrowser {
       if (guard && !await guard()) throw tabBusy();
       if (this.lease(accountId, tabId, token).owner.kind !== "human") throw tabBusy();
       const { chrome, sessionId, live } = await this.resolveTarget(accountId, tabId);
-      if (input.type === "mouse" && input.normalized && live.viewport) {
-        input={...input,x:input.x*live.viewport.width,y:input.y*live.viewport.height};
+      if (input.type === "mouse" && input.normalized) {
+        const viewport = live.viewport ?? (await chrome.send<{ cssLayoutViewport: { clientWidth: number; clientHeight: number } }>(
+          "Page.getLayoutMetrics", {}, sessionId)).cssLayoutViewport;
+        const width = "width" in viewport ? viewport.width : viewport.clientWidth;
+        const height = "height" in viewport ? viewport.height : viewport.clientHeight;
+        input = { ...input, normalized: false, x: input.x * width, y: input.y * height };
       }
       if (guard && !await guard()) throw tabBusy();
       this.checkProjectionAccess(accountId,tabId,owner);
       if (this.lease(accountId, tabId, token).owner.kind !== "human") throw tabBusy();
       if (input.type !== "mouse" || input.action !== "move") live.unopenedAuthorization = undefined;
+      const key = this.key(accountId, tabId);
+      const held = this.heldInputs.get(key) ?? new Map<string, BrowserInput>();
+      this.heldInputs.set(key, held);
       await browserInput(chrome, sessionId, input, live.inputScale);
+      if (input.type === "key" || input.type === "mouse" || input.type === "pointer") {
+        const id = input.type === "key" ? "key/" + (input.code || input.key) : input.type + "/" + (input.button ?? "left");
+        if (input.action === "down") held.set(id, { ...input, action: "up", modifiers: 0, ...(input.type !== "key" && { buttons: 0 }) });
+        if (input.action === "up" || input.action === "cancel") held.delete(id);
+      } else if (input.type === "touch") {
+        if (input.action === "start") held.set("touch", { type: "touch", action: "cancel", points: [] });
+        if (input.action === "end" || input.action === "cancel") held.delete("touch");
+      }
     });
   }
 
@@ -1248,6 +1319,7 @@ export class ManagedBrowser {
       || !("selector" in action) || !action.selector)) throw new FactoryError("BROWSER_INPUT_INVALID", "需要可复验的浏览器目标");
     const execute = () => this.serial(accountId, tabId, async () => {
       const lease = this.lease(accountId, tabId, token);
+      if (lease.owner.kind !== "human") this.checkProjectionAccess(accountId, tabId);
       const origins = lease.owner.kind === "human" ? undefined : lease.owner.origins;
       const address = action.type === "navigate" ? browserAddress(action.url, this.options.allowLoopback) : undefined;
       if (address && origins) checkOrigin(address, origins);

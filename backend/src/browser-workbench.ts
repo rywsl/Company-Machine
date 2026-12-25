@@ -109,7 +109,7 @@ export class BrowserWorkbench {
         headers:{"content-type":"text/plain; charset=utf-8","cache-control":"no-store","referrer-policy":"no-referrer","content-security-policy":"default-src 'none'" }});
     } catch { return json({error:"授权服务暂不可用"},503); }
   }
-  async handle(request: Request, access: Access): Promise<Response> {
+  async handle(request: Request, access: Access, socketGuard?: () => Promise<boolean>): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/api\/(?:v1|async)\/browser\/?/, "").split("/").filter(Boolean);
     const [op,id,sub,tabId,action] = path;
@@ -262,31 +262,13 @@ export class BrowserWorkbench {
               },
             };
             const ticket = this.sockets.authorizationWorkbenchTicket(ticketOrigin, scope, async (path,payload,guard,owner) => {
-              const target = /^\/accounts\/([^/]+)\/tabs\/([^/]+)\/(claim|release|input|dialog|file-upload|clipboard|permission|cdp|script)$/.exec(path);
+              const target = /^\/accounts\/([^/]+)\/tabs\/([^/]+)\/(input|file-upload|clipboard|permission|cdp|script)$/.exec(path);
               if (!target || !payload || typeof payload !== "object" || Array.isArray(payload)) return denied();
               const account = decodeURIComponent(target[1]);
               const tab = decodeURIComponent(target[2]);
               if (account !== scope.accountId) return denied();
-              const {clientId,token,input,dialogId,accept,promptText} = payload as Record<string,unknown>;
-              if (target[3] === "release") {
-                if (typeof token !== "string") return denied();
-                this.chrome.release(account,tab,token);
-                return json({ok:true});
-              }
               if (!guard || !await guard()) return denied();
-              if (target[3] === "claim") {
-                if (typeof clientId !== "string" || !/^[\w-]{8,80}$/.test(clientId)) return denied();
-                const lease = await this.chrome.claim(account,tab,{kind:"human",id:clientId},true,owner);
-                if (await guard()) return json(lease);
-                this.chrome.release(account,tab,lease.token);
-                return denied();
-              }
-              if (target[3] === "dialog") {
-                if (typeof dialogId !== "string" || dialogId.length > 128 || typeof accept !== "boolean" ||
-                  (promptText !== undefined && (typeof promptText !== "string" || promptText.length > 10000))) return denied();
-                await this.chrome.respondToDialog(account,tab,dialogId,accept,promptText,guard);
-                return json({ok:true});
-              }
+              const {token,input} = payload as Record<string,unknown>;
               if (typeof token !== "string") return denied();
               if (target[3] === "input") {
                 await this.chrome.input(account,tab,token,input as BrowserInput,guard,owner);
@@ -307,11 +289,11 @@ export class BrowserWorkbench {
                 clipboard?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
                 permission?: (accountId:string, tabId:string, token:string, value:Record<string,unknown>) => Promise<unknown>;
               };
-              if (target[3] === "file-upload" && typeof capabilityInput.phase === "string" && extended.fileStage) return json(await extended.fileStage(capabilityInput));
+              if (target[3] === "file-upload" && typeof capabilityInput.phase === "string" && extended.fileStage) return json(await this.chrome.fileStage(capabilityInput));
               const operation = target[3] === "cdp" ? extended.cdp : target[3] === "script" ? extended.scriptEvaluate
                 : target[3] === "file-upload" ? extended.fileUpload : target[3] === "clipboard" ? extended.clipboard : extended.permission;
               if (!operation) return json({code:"BROWSER_CAPABILITY_UNAVAILABLE",error:"当前浏览器运行时尚未提供此能力"},501);
-              return json(await operation(account,tab,token,capabilityInput));
+              return json(await operation.call(this.chrome,account,tab,token,capabilityInput));
             });
             return ticket ? json(ticket) : json({error:"工作台正在重新连接"},503);
           }
@@ -377,9 +359,9 @@ export class BrowserWorkbench {
       if (!access.admin || access.mailbox) return denied();
       if (op === "socket-ticket" && method === "POST") {
         await body();
-        const issued=this.sockets.ticket(ticketOrigin,(path,payload) => this.handle(new Request(url.origin + "/api/v1/browser" + path, {
+        const issued=this.sockets.ticket(ticketOrigin,(path,payload,guard) => this.handle(new Request(url.origin + "/api/v1/browser" + path, {
           method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload ?? {})
-        }),access));
+        }),access,guard));
         // A draining keep-alive connection can outlive the listener which issued its tickets.
         return Response.json(issued ?? {error:"工作台正在重新连接"},{status:issued ? 200 : 503,
           headers:{"cache-control":"no-store","connection":"close"}});
@@ -411,6 +393,7 @@ export class BrowserWorkbench {
       if (op === "accounts" && id && sub === "tabs") {
         if (method === "GET" && !tabId) return json(await this.chrome.tabs(id));
         if (method === "POST" && !tabId) {
+          if (!socketGuard || !await socketGuard()) return denied();
           const payload = await body();
           if (id === "workspace-default" && !this.chrome.hasAccount(id)) this.chrome.createAccount({id, name:"默认浏览器"});
           return json(await this.chrome.openTab(id,String(payload.url ?? "about:blank")),201);
@@ -426,7 +409,7 @@ export class BrowserWorkbench {
             ? { width, height, scale: Math.min(3, Math.max(1,requestedScale), Math.sqrt(16777216/(width*height))) } : undefined;
           if (action === "stream") {
             if (!viewport) return json({error:"需要有效的页面尺寸"},400);
-            const stream = await this.chrome.screencast(id,tabId,viewport,AbortSignal.any([request.signal,projection])).catch(error => {
+            const stream = await this.chrome.screencast(id,tabId,undefined,AbortSignal.any([request.signal,projection])).catch(error => {
               if (!projection.aborted) throw error;
               return undefined;
             });
@@ -434,25 +417,21 @@ export class BrowserWorkbench {
             return new Response(stream, {headers:{"content-type":"application/octet-stream","cache-control":"no-store, no-transform",
               "x-accel-buffering":"no","x-content-type-options":"nosniff","cross-origin-resource-policy":"same-origin"}});
           }
-          const frame = await this.chrome.capture(id,tabId,viewport);
+          const frame = await this.chrome.capture(id,tabId);
           if (projection.aborted) return workbenchHidden();
           return new Response(new Uint8Array(frame.bytes),{headers:{"content-type":"image/png","cache-control":"no-store",
             "x-viewport-width":String(frame.width),"x-viewport-height":String(frame.height),"cross-origin-resource-policy":"same-origin"}});
         }
         if (tabId && method === "POST") {
+          if (!socketGuard || !await socketGuard()) return denied();
           const b = await body();
           if (action === "close") {
             if (typeof b.token !== "string") return denied();
             await this.chrome.closeTab(id,tabId,b.token);
             return json({closed:true});
           }
-          if (action === "claim") {
-            if (typeof b.clientId !== "string" || !/^[\w-]{8,80}$/.test(b.clientId)) return denied();
-            return json(await this.chrome.claim(id,tabId,{kind:"human",id:b.clientId},b.takeover === true));
-          }
           if (typeof b.token !== "string") return denied();
-          if (action === "release") await this.chrome.release(id,tabId,b.token);
-          else if (action === "input") await this.chrome.input(id,tabId,b.token,b.input as BrowserInput);
+          if (action === "input") await this.chrome.input(id,tabId,b.token,b.input as BrowserInput,socketGuard);
           else if (action === "navigate") await this.chrome.navigate(id,tabId,String(b.url ?? ""),b.token);
           else {
             const extended = this.chrome as unknown as {
@@ -486,7 +465,7 @@ export class BrowserWorkbench {
               if (!staged) return json({code:"BROWSER_CAPABILITY_UNAVAILABLE",error:"当前浏览器运行时尚未提供文件暂存能力"},501);
               input.fileHandle = (staged as {id?:unknown}).id;
             }
-            return json(await operation(id,tabId,b.token,input));
+            return json(await operation.call(this.chrome,id,tabId,b.token,input));
           }
           return json({ok:true});
         }

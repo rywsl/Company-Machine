@@ -475,6 +475,13 @@ test("scoped authorization preview survives an unbounded web deadline and fences
   const chrome = {
     status: () => ({enabled:true,state:"ready"}),
     async currentDialog() {},
+    async claim() { calls.push("claim"); return {token:"lease-one"}; },
+    checkHumanControl() {},
+    async finishControl(_:string, __:string, token:string, mode:string) {
+      expect(token).toBe("lease-one");
+      expect(mode).toBe("pause");
+      calls.push("release");
+    },
     async beginAuthorizationProjection() { calls.push("private"); },
     endAuthorizationProjection() { calls.push("public"); },
     async subscribeFrames(_:string, __:string, ___:unknown, consumer:{frame(image:Uint8Array):void}, signal:AbortSignal) {
@@ -509,24 +516,30 @@ test("scoped authorization preview survives an unbounded web deadline and fences
     expect(states().at(-1)?.workspace.tabs).toEqual([{id:"tab-one",accountId:"account-one",title:"授权页面",url:origin}]);
     view(1);
     await pause(12);
-    expect(calls).toEqual(["return-native","private"]);
+    expect(calls).toEqual(["private"]);
     command(1,"claim",1,{clientId:"fixture-client"});
     await pause(4);
     expect(calls).not.toContain("claim");
     preview!.frame(new Uint8Array([9]));
     await pause(4);
     send({type:"ack",generation:1});
-    command(2,"claim",1,{clientId:"fixture-client"});
-    command(3,"input",1,{token:"lease-one",input:{type:"text",text:"fixture"}});
+    const offer = wire.filter(value=>typeof value==="string").map(value=>JSON.parse(value)).find(value=>value.type==="control");
+    expect(offer).toMatchObject({ generation: 1, path: "/accounts/account-one/tabs/tab-one" });
+    command(2,"claim",1,{clientId:"fixture-client", takeover:true});
+    command(3,"input",1,{token:"lease-one",input:{type:"text",text:"premature"}});
+    await pause(4);
+    expect(calls).toEqual(["private"]);
+    command(4,"takeover",1,{challenge:offer.challenge});
+    command(5,"input",1,{token:"lease-one",input:{type:"text",text:"fixture"}});
     await pause(12);
-    expect(calls).toEqual(["return-native","private","claim","input"]);
+    expect(calls).toEqual(["private","return-native","claim","input"]);
     origin = "https://popup.example.test";
     viewer.refreshAuthorization();
     await pause(12);
     expect(states().at(-1)).toMatchObject({viewRevision:1,workspace:{tabs:[{url:origin}]}});
     expect(preview!.signal.aborted).toBe(true);
     expect(calls).toContain("release");
-    command(4,"input",1,{token:"lease-one",input:{type:"text",text:"stale"}});
+    command(6,"input",1,{token:"lease-one",input:{type:"text",text:"stale"}});
     await pause(4);
     expect(calls.filter(call=>call==="input")).toHaveLength(1);
     active=false;
@@ -1008,3 +1021,109 @@ async function enable(browser: ManagedBrowser, expected: "ready" | "failed" = "r
 function html(body: string) {
   return new Response(body, { headers: { "content-type": "text/html; charset=utf-8" } });
 }
+
+if (cdpChrome) {
+  test("Chrome keeps a disconnected workbench paused until explicit handback and fences two viewers", { timeout: 45_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-browser-handoff-"));
+    const browser = new ManagedBrowser({ root, executable: cdpChrome, allowLoopback: true });
+    const site = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () =>
+      new Response("<title>Target</title><input autofocus>", {headers:{"content-type":"text/html"}}) });
+    try {
+      await enable(browser);
+      const account = browser.createAccount({ name: "Work" });
+      const tab = await browser.openTab(account.id, site.url.origin);
+      const owner = { kind:"agent" as const, id:"worker", origins:[site.url.origin] };
+      const agent = await browser.claim(account.id, tab.id, owner);
+      const live = async () => true;
+      const first = await browser.claim(account.id, tab.id, {kind:"human", id:"first"}, true, undefined, live);
+      await expect(browser.navigate(account.id, tab.id, site.url.origin, agent.token)).rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
+      await expect(browser.claim(account.id, tab.id, {kind:"human", id:"second"}, true, undefined, live))
+        .rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
+      await browser.input(account.id, tab.id, first.token, {type:"key", action:"down",key:"Shift",code:"ShiftLeft",keyCode:16});
+      await browser.finishControl(account.id, tab.id, first.token, "pause");
+      expect(browser.controlStatus(account.id, tab.id)).toBe("paused");
+      await expect(browser.claim(account.id, tab.id, owner)).rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
+      const restored = new ManagedBrowser({ root, executable: cdpChrome, allowLoopback: true });
+      await expect(restored.claim(account.id, tab.id, owner)).rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
+      await restored.close();
+      const second = await browser.claim(account.id, tab.id, {kind:"human", id:"second"}, true, undefined, live);
+      expect(second.token).not.toBe(first.token);
+      await expect(browser.finishControl(account.id, tab.id, first.token, "handback", live)).rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
+      await expect(browser.finishControl(account.id, tab.id, second.token, "handback", async () => false)).rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
+      await browser.finishControl(account.id, tab.id, second.token, "handback", live);
+      const resumed = await browser.claim(account.id, tab.id, owner);
+      expect(resumed.token).not.toBe(agent.token);
+      expect(browser.controlStatus(account.id, tab.id)).toBe("agent");
+    } finally {
+      await browser.close();
+      await site.stop(true);
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+}
+
+test("workbench leases require explicit current challenges even for a blocking dialog or file staging", async () => {
+  const clock = new FakeClock();
+  const calls:string[] = [];
+  const wire:any[] = [];
+  let dialog:string|undefined = "dialog-1";
+  const chrome = {
+    status: () => ({ enabled:true,state:"ready" }),
+    openTab: async () => {},
+    workspaceTabs: async () => ({tabs:[{id:"tab",accountId:"account"}],defaultAccountId:"account"}),
+    async currentDialog() { return dialog && { id:dialog, type:"alert", message:"test" }; },
+    async claim() { calls.push("claim"); return { token:"lease" }; },
+    async respondToDialog(_:string, __:string, id:string, ___:boolean, ____:unknown, guard:()=>Promise<boolean>) {
+      if (!await guard()) throw new Error("stale");
+      calls.push(id);
+      dialog = undefined;
+    },
+    checkHumanControl() {},
+    async finishControl(_:string, __:string, ___:string, mode:string) { calls.push(mode); },
+    async subscribeFrames(_:string, __:string, viewport:unknown, consumer:{frame(image:Uint8Array):void}) {
+      expect(viewport).toBeUndefined();
+      consumer.frame(new Uint8Array([1]));
+      return {pressure(){}};
+    },
+  } as unknown as ManagedBrowser;
+  const viewer = new WorkbenchViewer(chrome, {} as BrowserAuthorizations, async path => {
+    calls.push(path.split("/").at(-1)!);
+    return Response.json({ok:true});
+  }, () => {}, clock, () => true);
+  viewer.open({data:{viewer},send(value){if (typeof value==="string") wire.push(JSON.parse(value));return 1;},close(){},getBufferedAmount:()=>0});
+  const send = (value:unknown) => viewer.receive(JSON.stringify(value));
+  const command = (id:number, op:string, body:unknown, generation=1) => send({ type:"command", generation, id, path:"/accounts/account/tabs/tab/"+op, body });
+  try {
+    send({type:"watch",workspace:true});
+    send({type:"view",account:"account",tab:"tab",generation:1,width:640,height:480,scale:1});
+    await pause(12);
+    const offer = wire.find(message => message.type === "control");
+    expect(offer.dialog).toBe("dialog-1");
+    command(1,"file-upload",{phase:"start",token:"lease"});
+    command(2,"dialog",{dialogId:"dialog-1",accept:true});
+    command(3,"takeover",{challenge:"other",dialogId:"dialog-1"});
+    command(4,"takeover",{challenge:offer.challenge,dialogId:"old"});
+    await pause(5);
+    expect(calls).toEqual([]);
+    command(5,"takeover",{challenge:offer.challenge,dialogId:"dialog-1"});
+    command(6,"dialog",{dialogId:"dialog-1",accept:true,token:"lease"});
+    await pause(5);
+    expect(calls).toEqual(["claim","dialog-1"]);
+    viewer.refresh();
+    await pause(10);
+    send({type:"ack",generation:1});
+    command(7,"file-upload",{phase:"start",token:"lease"},0);
+    command(8,"file-upload",{phase:"start",token:"lease"});
+    command(8,"file-upload",{phase:"start",token:"lease"});
+    await pause(5);
+    expect(calls).toEqual(["claim","dialog-1","file-upload"]);
+    clock.advance(31);
+    command(9,"input",{token:"lease"});
+    command(10,"heartbeat",{token:"lease"});
+    await pause(5);
+    expect(calls).not.toContain("input");
+    send({type:"hide"});
+    await pause(5);
+    expect(calls.at(-1)).toBe("pause");
+  } finally { viewer.close(); }
+});
