@@ -4,6 +4,7 @@ import { FactoryError } from "./legacy/errors";
 import type { BusinessUnit, UnitRun } from "./models";
 import type { PerceptionHarnessCapabilities } from "./perception-harness";
 import type { PerceptionRuntime, PerceptionRuntimeScope, PerceptionRuntimeWake } from "./perception-runtime";
+import { systemPlan } from "./capabilities/policy";
 import { trackUnitCall } from "./unit-recovery";
 
 const intent = ["mode", "purpose", "focus", "durationMs"];
@@ -29,7 +30,19 @@ const operations = {
 } as const;
 
 export function perceptionTools(harness?: PerceptionHarnessCapabilities, supportsWake = false) {
-  return { operations: Object.keys(operations), waitForWake: supportsWake && harness?.resume === true, ...(harness && { harness }) };
+  const all = Object.keys(operations);
+  const {native,cli} = systemPlan(harness?.transport === "acp" ? "desktop" : "batch", all);
+  return { operations: all, native, cli, waitForWake: supportsWake && harness?.resume === true, ...(harness && { harness }) };
+}
+
+export function nativePerceptionTools(available: ReturnType<typeof perceptionTools> | undefined) {
+  return (available?.native ?? []).map(name => {
+    const [, ...fields] = operations[name as keyof typeof operations];
+    const properties = Object.fromEntries(["surfaceId","kind","leaseId",...fields].map(field =>
+      [field, ["surfaceId","kind","leaseId","executionId"].includes(field) ? {type:"string"} :
+        field === "waitForWake" ? { type:"boolean", ...(available?.waitForWake ? {} : {enum:[false]}) } : {}]));
+    return { name, inputSchema:{ type:"object",properties,required:["surfaceId","leaseId"],additionalProperties:false } };
+  });
 }
 
 export type OperatorWake = PerceptionRuntimeWake;

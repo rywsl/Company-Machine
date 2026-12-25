@@ -197,7 +197,7 @@ declare const Bun: {
     timeout?: number;
   }): {
     stdout: ReadableStream<Uint8Array>; stderr: ReadableStream<Uint8Array>;
-    stdin?: { write(value: string | Uint8Array): number; end(): void };
+    stdin?: { write(value: string | Uint8Array): number; flush(): number | Promise<number>; end(): void };
     pid: number; exitCode: number | null; exited: Promise<number>; kill(signal?: string | number): void;
   };
   serve(options: { port: number; hostname?: string; tls?: {key:Blob;cert:Blob}; websocket?: typeof import("./src/browser-socket").viewerWebSocket;

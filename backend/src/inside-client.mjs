@@ -1,0 +1,103 @@
+import { request } from "./machine.mjs";
+import { createInterface } from "node:readline";
+import { stdin, stdout } from "node:process";
+
+const args = process.argv.slice(2);
+const native = args[0] === "serve";
+const surface = native ? "native" : "cli";
+const call = (op, params = {}) => request("capability." + op, { ...params, surface,
+  ...(native && { channel: process.env.MAO_INSIDE_CHANNEL }) });
+const print = data => stdout.write(JSON.stringify(data) + "\n");
+const code = error => /^[A-Z0-9_]+$/.test(error?.code ?? "") ? error.code : "CAPABILITY_FAILED";
+
+async function cli() {
+  const command = args.shift();
+  if (command === "list") {
+    const search = args.shift() ?? "";
+    return (await call("list")).filter(item => item.id.includes(search));
+  }
+  if (command === "describe") return call("describe", { id: args.shift() });
+  const id = command === "call" ? args.shift() : command;
+  if (!id || !id.includes(".")) throw Error("Missing operation");
+  if (id.startsWith("mcu.")) {
+    const task = await request("operator.task.get");
+    if (!task.mcu?.cli.includes(id) || args.length !== 2 || args[0] !== "--input") throw Error("Unavailable MCU command");
+    return request(id, JSON.parse(args[1]));
+  }
+  const dry = args.includes("--dry-run");
+  if (dry) args.splice(args.indexOf("--dry-run"), 1);
+  let input = Object.create(null);
+  if (args.length === 1 && args[0] === "--stdin") {
+    let text = "";
+    stdin.setEncoding("utf8");
+    for await (const part of stdin) {
+      text += part;
+      if (Buffer.byteLength(text) > 900000) throw Error("Input too large");
+    }
+    input = JSON.parse(text);
+  } else if (args.length === 2 && args[0] === "--input") input = JSON.parse(args[1]);
+  else if (args.length) {
+    const { inputSchema } = await call("describe", { id });
+    for (let i = 0; i < args.length; i += 2) {
+      const key = args[i].slice(2), value = args[i + 1];
+      if (!args[i].startsWith("--") || !Object.hasOwn(inputSchema.properties, key) || value === undefined || Object.hasOwn(input, key)) {
+        throw Error("Invalid option");
+      }
+      input[key] = inputSchema.properties[key].type === "string" ? value : JSON.parse(value);
+    }
+  }
+  return call("call", { id, input, dry });
+}
+
+async function serve() {
+  const internal = JSON.parse(process.env.MAO_PERCEPTION_TOOLS ?? "[]");
+  let initialized = false, ready = false;
+  const info = { name: "mao-inside", version: "1" };
+  const legacy = "2025-11-25", modern = "2026-07-28";
+  for await (const line of createInterface({ input: stdin, crlfDelay: Infinity })) {
+    let message;
+    try { message = JSON.parse(line); }
+    catch { print({ jsonrpc:"2.0", id:null, error:{ code:-32700, message:"Parse error" } }); continue; }
+    if (!message || message.jsonrpc !== "2.0") continue;
+    const { id, method, params } = message;
+    const version = params?._meta?.["io.modelcontextprotocol/protocolVersion"];
+    const stateless = version === modern;
+    if (id === undefined) {
+      if (method === "notifications/initialized" && initialized) ready = true;
+      continue;
+    }
+    const error = (code, message) => print({ jsonrpc:"2.0", id, error:{ code, message } });
+    const reply = result => print({ jsonrpc:"2.0", id, result: stateless ? { ...result, resultType:"complete",
+      _meta:{ ...result._meta, "io.modelcontextprotocol/serverInfo":info },
+      ...(["server/discover","tools/list"].includes(method) && { ttlMs:0, cacheScope:"private" }) } : result });
+    try {
+      if (version !== undefined && !stateless) error(-32022, "Unsupported protocol version");
+      else if (method === "ping") reply({});
+      else if (method === "server/discover" && stateless) reply({ supportedVersions:[modern], capabilities:{tools:{} } });
+      else if (method === "initialize" && !stateless && !initialized) {
+        initialized = true;
+        reply({ protocolVersion:legacy, capabilities:{ tools:{ listChanged:false } }, serverInfo:info });
+      } else if (!ready && !stateless) error(-32002, "Not initialized");
+      else if (method === "tools/list") {
+        const external = process.env.MAO_INSIDE_CHANNEL ? await call("list") : [];
+        reply({tools:[...internal,...external]});
+      } else if (method === "tools/call" && internal.some(tool => tool.name === params?.name)) {
+        const data = await request(params.name, params.arguments ?? {});
+        reply({ content:[{type:"text",text:JSON.stringify(data)}], structuredContent:data });
+      }
+      else if (method === "tools/call") {
+        const receipt = await call("call",{id:params.name, input:params.arguments ?? {}});
+        const data = receipt.data;
+        const value = receipt.protocol === "mcp" ? { content:data.content, structuredContent:data.structuredContent }
+          : { content:[{type:"text",text:JSON.stringify(data)}], structuredContent:{ data } };
+        reply({ ...value, _meta:{"mao/receipt":{id:receipt.id,revision:receipt.revision,status:receipt.status}} });
+      } else error(-32601, "Method not found");
+    } catch (cause) {
+      if (method === "tools/call") reply({isError:true,content:[{type:"text",text:code(cause)}]});
+      else error(-32000,code(cause));
+    }
+  }
+}
+
+try { if (native) await serve(); else print(await cli()); }
+catch (error) { print({error:code(error)}); process.exitCode = 1; }

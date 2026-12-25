@@ -10,6 +10,7 @@ import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessP
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { AcpTransport, acpSpawnForRoot } from "./acp";
 import { HarnessTurn } from "./harness-turn";
+import { operatorCapabilityServers, prepareInside, type InsideSession } from "./capabilities/inside";
 import { operatorMachines, operatorDispatchTask, type OperatorTaskContext } from "./operator-machines";
 import { drivePerceptionTurns, perceptionSession, perceptionTools, withPerceptionTurn, type OperatorWake } from "./operator-perception";
 import type { AuthoredMachineRuntime } from "./authored-machine";
@@ -1059,6 +1060,7 @@ export class AsyncOperatorCoordinator {
       } else if (unit.kind === "operator" && unit.metadata.operator_mode === "script") {
         await this.executeScript(claimed, unit, claimId, controller.signal, verifyOwnership, execution.revision);
       } else if (profile && remote) {
+        if (unit.metadata.capabilityPlan !== undefined) throw new Error("CAPABILITY_REMOTE_UNAVAILABLE");
         if (execution.resumeId || execution.checkpointEngine) throw new Error("operator-native-session-host-bound");
         const {model}=operatorModelSelection(unit,profile);
         if (!model) throw new Error("operator-model-invalid");
@@ -1142,6 +1144,7 @@ export class AsyncOperatorCoordinator {
     const stage = this.options.materialStage?.();
     let prepared: PreparedProjectSources | undefined;
     let mailbox: OperatorMailbox | undefined;
+    let inside: InsideSession | undefined;
     let machineWorkspace: string | undefined;
     const tools = createOperatorTools({
       clock: store.clock, ...this.options.chrome, container: !local, managedImage: !local,
@@ -1169,6 +1172,11 @@ export class AsyncOperatorCoordinator {
         if (!local) chmodSync(machineWorkspace, 0o777);
       }
       const machineOutputs = new Set(claimed.outputs);
+      const taskContext: OperatorTaskContext = { files: mounted?.files, script:true };
+      const assignment = await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, taskContext);
+      inside = taskContext.inside = await prepareInside({ synchronous:false, root:this.options.factoryRoot,store,operator:unit,
+        attempt:claimed,primaryMachineId:assignment.primaryMachineId,native:false,script:true,
+        active: async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id,claimId)});
       const calls = operatorMachines(this.options.authoredMachines, store, unit, claimed, claimId,
         async () => !signal.aborted && await store.ownsUnitRunClaim(unitRunId, claimId),
         (event, data) => store.appendEvent(event, data), this.options.machineDevelopment && machineWorkspace ? {
@@ -1178,7 +1186,7 @@ export class AsyncOperatorCoordinator {
           const refs = await store.recordMachineOutputs({ machineId: machine.id, operatorId: caller.unitId, runId: caller.runId,
             unitRunId: caller.unitRunId, attempt: claimed.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest, products });
           refs.forEach((ref) => machineOutputs.add(ref));
-        }, this.options.researchBrowser, { files: mounted?.files, script: true }, this.options.a2a);
+        }, this.options.researchBrowser, taskContext, this.options.a2a);
       mailbox = openOperatorMailbox(async (args) => {
         await verifyOwnership();
         await this.reportSignal(unit, claimed, args, "script", claimId, machineOutputs);
@@ -1198,7 +1206,7 @@ export class AsyncOperatorCoordinator {
         version: 1, runId, unit: { id: unitId, name: unit.name, projectId, businessSystemId },
         ...(project ? { project: { id: project.id, name: project.name, requirements: effectiveOperatorRequirements(project.metadata.requirements, revision),
           sources: prepared?.facts ?? projectSourceFacts({ ...project, sources }, false) } } : { requirements: unit.metadata.requirements }),
-        productionTask: await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, { files: mounted?.files, script: true }),
+        productionTask: { ...assignment, ...(inside && {capabilities:inside.summary()}) },
         inputs: claimed.inputs, machines, ...(permissionFeedback.length ? { permissionFeedback } : {}),
           ...(questionAnswers.length ? { questionAnswers, previousOutputs: claimed.outputs } : {}),
         materials: materials.map(({ ref, record }) => ({ ref, record: record && {
@@ -1247,6 +1255,7 @@ export class AsyncOperatorCoordinator {
       signal.removeEventListener("abort", stop);
       tools.close();
       try { await mailbox?.stop(); } finally {
+        await inside?.close();
         mailbox?.remove();
         if (machineWorkspace) rmSync(machineWorkspace, { recursive: true, force: true, maxRetries: 3 });
         try { stage?.close(); } finally { prepared?.close(); }
@@ -1269,6 +1278,7 @@ export class AsyncOperatorCoordinator {
     };
     const turn = turnFor(profile);
     const stop = () => { tools.close(); void turn.close(); };
+    let inside: InsideSession | undefined;
     let mailbox: OperatorMailbox | undefined;
     let machineWorkspace: string | undefined;
     let stage: ReturnType<typeof createMaterialFileStage> | undefined;
@@ -1458,7 +1468,11 @@ export class AsyncOperatorCoordinator {
       if (skills && selectedSkills.length && platformContractRoot) {
         await skills.stage(platformContractRoot, selectedSkills, Boolean(profile.image));
       }
-      const assignment = await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, taskContext);
+      const assigned = await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, taskContext);
+      inside = taskContext.inside = await prepareInside({ synchronous: false, root: this.options.factoryRoot, store, operator: unit, attempt: claimed,
+        primaryMachineId: assigned.primaryMachineId, native: transport instanceof AcpTransport && !!platformContractRoot,
+        active: async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId) });
+      const assignment = { ...assigned, ...(inside && { capabilities: inside.summary() }) };
       const productionTask = program?.agentTask(assignment) ?? { ...assignment, program: undefined, execution: undefined };
       for (const receipt of productionTask.receipts) machineOutputs.add(receipt.ref);
       let wakeRound = 0;
@@ -1510,6 +1524,9 @@ export class AsyncOperatorCoordinator {
           operatorWritableWorkspace: profile.harness_access === "full_container" || Boolean(profile.image && stage),
           operatorHarnessAccess: profile.harness_access === "full_container" ? "full_container" : "standard",
           operatorMailbox: mailbox?.root,
+          ...((inside || assignment.mcu?.native.length) && platformContractRoot && mailbox && {
+            mcpServers: operatorCapabilityServers(platformContractRoot, mailbox.root, !!profile.image, inside, assignment.mcu),
+          }),
           machineWorkspace,
           platformContractRoot,
           env: { ...credentials, ...harnessEndpointEnv(definition, providerBase),
@@ -1693,6 +1710,7 @@ export class AsyncOperatorCoordinator {
       delegation?.close();
       if (signalWaiting) await turn.closeForRestart();
       try { await mailbox?.stop(); } finally {
+        await inside?.close();
         mailbox?.remove();
         if (machineWorkspace) rmSync(machineWorkspace, { recursive: true, force: true, maxRetries: 3 });
       }

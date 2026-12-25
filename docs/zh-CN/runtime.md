@@ -29,6 +29,25 @@ Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己�
 - `GET /healthz` 检查进程及发布健康状态。
 - `GET /readyz` 检查数据库和所选运行时。默认模式看 `ok`，异步模式看 `ready`，均以 HTTP 200 判断就绪。遇到 503 时保留服务排查，两种模式每次均检查数据库，运行时健康结果按单调时钟缓存 5 秒。另行验证模型、物料存储、凭据和一次实际业务运行。
 
+## Inside 接口
+
+管理员在工厂目录的 `capabilities/inside.json` 中登记可信服务。没有登记或工位没有分配时，不会查找服务或启动子进程。下面的示例只授予某个已发布主 Machine 的两项读取操作。把业务、工位、Machine、源码引用、回环地址和操作名替换为实际值。不要在清单中存放密钥。
+
+```json
+{"version":1,"bindings":[{
+  "businessSystemId":"example","operatorId":"review","machineId":"project",
+  "machineRef":"cas://sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "sources":[{"id":"editor","machine":"project","protocol":"mcp","url":"http://127.0.0.1:8943/mcp",
+    "allow":{"inspect":{"effect":"read"},"history":{"effect":"read"}}}]
+}]}
+```
+
+Foreman 在该 Operator 的 `metadata.capabilityPlan` 中配置 `{"editor.inspect":"native","editor.history":"cli"}`。也可提供 `{"mrl":"…"}`，以工位 ID 作为 unit 输入，输出 proposal 三元组。一个操作只能选一个入口。原生入口要求支持 MCP 的本地 ACP 会话，普通 CLI 或独立脚本请选择 cli。切换配置后重新启动尝试，旧会话无法沿用变更后的目录。
+
+在平台契约目录内运行 `bun --no-env-file mcp2cli.mjs list`、`describe editor.history` 或 `editor.history --id doc1`。也可以传 `--input` 加 JSON 对象或 `--stdin`。只使用随工位下发的邮箱。MCP stdio 使用绝对路径的 argv 替代 url。OpenAPI 使用 protocol 为 openapi、url 和内嵌 spec，支持 JSON 请求体和简单路径、查询参数。GraphQL 使用 graphql 和 url，支持内省、标量参数及白名单 fields。
+
+写入前用 `--dry-run` 核对 inputDigest 和 revision。由管理员在相应绑定的 approvals 数组中单独登记唯一 id、operation、unitRunId、attempt、inputDigest、revision。超时或 EFFECT_UNKNOWN 时先核对实际业务结果，不能通过更换操作号补发。当前只支持管理员提供的受信任服务，stdio 程序以本机用户权限运行。
+
 ## Registry 常驻进程
 
 `instance list` 查看最近一次观测。使用 `instance stop INSTANCE_OR_STATION` 停用后，常驻工位在服务重启后仍保持停用。`instance restart INSTANCE_OR_STATION` 请求下一轮调度重新启动。工位的 `/factory/state` 在换代时保留。停用前请先确认作业状态。

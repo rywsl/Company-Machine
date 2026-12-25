@@ -20,6 +20,7 @@ import { SourceToolUnavailableError } from "./source-fetcher";
 import { join } from "node:path";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { operatorCapabilityServers, prepareInside, type InsideSession } from "./capabilities/inside";
 import { operatorMachines, operatorDispatchTask, type OperatorTaskContext } from "./operator-machines";
 import { drivePerceptionTurns, perceptionScope, perceptionSession, perceptionTools, withPerceptionTurn, type OperatorWake } from "./operator-perception";
 import { hasWaitingPerception } from "./perception-wake";
@@ -361,6 +362,7 @@ export class OperatorCoordinator {
     const inputPath = join(root, "input.json");
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let mailbox: OperatorMailbox | undefined;
+    let inside: InsideSession | undefined;
     let inputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     try {
       if (resolvedMaterials.some(({ ref, record }) => !record && /^(?:artifact|record|material):\/\//.test(ref))) throw new Error("business-run-input-ref-unavailable");
@@ -371,7 +373,11 @@ export class OperatorCoordinator {
       inputStage = grants.length ? this.options.materialStage?.("native") : undefined;
       if (grants.length && !inputStage) throw new Error("operator-material-stage-unavailable");
       const staged = await inputStage?.prepareInputs(grants, { native: true });
-      const taskContext = { files: staged?.files, script: true };
+      const taskContext: OperatorTaskContext = { files: staged?.files, script: true };
+      const assignment = await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext);
+      inside = taskContext.inside = await prepareInside({ synchronous:true, root:this.options.factoryRoot,store:this.options.store,operator:unit,
+        attempt:claimed,primaryMachineId:assignment.primaryMachineId,native:false,script:true,
+        active:()=>!this.closed && !this.cancelledRuns.has(runId) && this.options.store.ownsRunningUnitRun(unitRun.id,owner.token)});
       if (this.closed || this.cancelledRuns.has(runId)) return;
       const paths = new Map(staged?.files.map(({ artifactId, position, localPath }) => [`${artifactId}:${position}`, localPath]));
       const materials = resolvedMaterials.map(({ ref, record }) => ({
@@ -399,7 +405,7 @@ export class OperatorCoordinator {
           requirements: effectiveOperatorRequirements(project.metadata.requirements, this.operatorRevision(unit)), sources: project.sources } : undefined,
         ...(projectId ? {} : { requirements: unit.metadata.requirements }),
         inputs: claimed.inputs,
-        productionTask: await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext),
+        productionTask: { ...assignment, ...(inside && {capabilities:inside.summary()}) },
         materials,
         machines,
         ...(permissionFeedback.length ? { permissionFeedback } : {}),
@@ -482,7 +488,7 @@ export class OperatorCoordinator {
     } finally {
       this.scriptProcesses.delete(unitRun.id);
       try { child?.kill(); } catch { /* process already exited */ }
-      try { await mailbox?.stop(); } finally { mailbox?.remove(); }
+      try { await mailbox?.stop(); } finally { await inside?.close(); mailbox?.remove(); }
       try { inputStage?.close(); } finally { rmSync(root, { recursive: true, force: true }); }
     }
   }
@@ -567,6 +573,7 @@ export class OperatorCoordinator {
     let materialStage: ReturnType<typeof createMaterialFileStage> | undefined;
     let nativeInputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     let operatorMailbox: OperatorMailbox | undefined;
+    let inside: InsideSession | undefined;
     let machineWorkspace: string | undefined;
     let platformContractRoot: string | undefined;
     const skillScope = { runId, unitRunId, attempt: unitRun.attempt, unitId: unit.id, businessSystemId: unit.businessSystemId };
@@ -623,6 +630,7 @@ export class OperatorCoordinator {
       }, 1_000);
       this.options.events.publish("operator.run.claimed", { runId, unitRunId, unitId: unit.id, sessionId, harness: definition.id, transport: remote ? "remote" : useAcp ? "acp" : "official-cli", model });
       if (remote) {
+        if (unit.metadata.capabilityPlan !== undefined) throw new Error("CAPABILITY_REMOTE_UNAVAILABLE");
         const outputs = await runRemoteOperator({store:this.options.store,unit,claimed,route:remote,model,a2a:this.options.a2a,
           runtime:definition.id,claim:owner.token,maxTurns:configuredProfile.maxTurns,signal:turn.signal,machines:this.options.authoredMachines,
           log:(name,data)=>this.options.events.publish(name,data),
@@ -707,7 +715,11 @@ export class OperatorCoordinator {
       const inputStage = materialStage ?? nativeInputStage;
       const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: !profile.image })) : undefined;
       taskContext.files = materialInputs?.files;
-      const assignment = await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext);
+      const assigned = await operatorDispatchTask(this.options.authoredMachines, this.options.store, unit, claimed, taskContext);
+      inside = taskContext.inside = await prepareInside({ synchronous: true, root: this.options.factoryRoot, store: this.options.store, operator: unit,
+        attempt: claimed, primaryMachineId: assigned.primaryMachineId, native: !!(useAcp && !remote && operatorMailbox && platformContractRoot),
+        active: () => !this.closed && !this.cancelledRuns.has(runId) && this.options.store.ownsRunningUnitRun(unitRun.id, owner.token) });
+      const assignment = { ...assigned, ...(inside && { capabilities: inside.summary() }) };
       const productionTask = program?.agentTask(assignment) ?? { ...assignment, program: undefined, execution: undefined };
       for (const receipt of productionTask.receipts) outputIds.add(receipt.ref);
       const resourceBindings = await listBusinessResourceGrants(this.options.store.db, unit.id);
@@ -826,6 +838,9 @@ export class OperatorCoordinator {
           operatorSandboxMounts: sandboxMounts,
           platformContractRoot: this.options.platformContractRoot ?? platformContractRoot,
           operatorMailbox: this.options.operatorMailbox ?? operatorMailbox?.root,
+          ...((inside || assignment.mcu?.native.length) && platformContractRoot && operatorMailbox && {
+            mcpServers: operatorCapabilityServers(platformContractRoot, operatorMailbox.root, !!profile.image, inside, assignment.mcu),
+          }),
           machineWorkspace,
           materialFiles: profile.image && materialStage ? { inputs: materialInputs?.mounts ?? [] } : undefined,
         });
@@ -1040,6 +1055,7 @@ export class OperatorCoordinator {
         this.turns.delete(unitRun.id);
         try { await operatorMailbox?.stop(); }
         finally {
+          await inside?.close();
           operatorMailbox?.remove();
           if (machineWorkspace) rmSync(machineWorkspace, { recursive: true, force: true, maxRetries: 3 });
           try { sourceMounts?.close(); }

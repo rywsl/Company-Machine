@@ -129,7 +129,8 @@
 | `backend/tests/ui-experience.test.ts` | UI 经验的宿主审核、权限隔离、并发改标、撤销与同步及异步业务清理。通过真实授权表与模拟页面验证感知融合、标注回填、高分屏裁图、历史隔离、滚动和撤权。设置 `MAO_TEST_UI_CHROME` 后使用隔离 Chrome 实测同页截图、控件框与重开后的读取。再将 `MAO_TEST_UI_NATIVE_HOST` 设为独立仓库 `integration/mao-experience-native.ts` 的绝对路径，并将 `MAO_TEST_UI_LIBRARY` 指向受信任的 MCU 库，在独立测试进程用临时副本验证 Rust 图标移位匹配、上下文隔离、空白拒绝与冲突处理 |
 | `backend/tests/machine-proof.test.ts` | 对照默认脚本边界的生产求值、调度表和 Lean 证明。设置 `LEAN_EXE` 后另验内核证明及未知效果重试反例 |
 | `backend/tests/operator-program.test.ts` | 托管脚本接管、自动化声明、断点、限流、失联恢复、连续故障升级与领取权 |
-| `backend/tests/operator-program-delivery.test.ts` | 双控制面下技能独立试用、漏交后修复、拒绝重复执行、Machine 交付、暂停恢复及幂等 |
+| `backend/tests/inside-capabilities.test.ts` | Inside 三协议发现、原生 MCP 单次调用、分配、动态撤权、审批和未决效果 |
+| `backend/tests/operator-program-delivery.test.ts` | 不依赖 MCU 的实际 CLI 派发、 双控制面下技能独立试用、漏交后修复、拒绝重复执行、Machine 交付、暂停恢复及幂等 |
 | `backend/tests/operator-skills.test.ts` | 工位自存技能、独立运行验证、并发试用与授权分享 |
 | `backend/tests/bun-runtime.test.ts` | 验证启动与前端构建不安装浏览器驱动、驱动按需安装与重试、外置固定版 CloakBrowser 可由 Bun 加载，核对 Web 构建内的许可证和第三方声明。核对根包、前端和全部受管 Harness 的清单、锁定依赖及候选发布文件，防止重新附带 Node 运行程序 |
 | `backend/tests/management-writer.test.ts` | HA 配置缺失、权威记录丢失、写端未知时冻结与外部动作核对 |

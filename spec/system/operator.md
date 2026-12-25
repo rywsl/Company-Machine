@@ -64,11 +64,27 @@
 - 实现：`backend/src/legacy/operator.ts#buildInvocation`
 - 实现：`backend/src/legacy/operator.ts#parseTranscript`
 
+- 实现：`backend/src/capabilities/inside.ts#prepareInside`
+- 实现：`backend/src/capabilities/inside.ts#foremanProjection`
+- 实现：`backend/src/capabilities/inside.ts#InsideSession`
+- 实现：`backend/src/capabilities/inside.ts#operatorCapabilityServers`
+- 实现：`backend/src/capabilities/catalog.ts#Catalog`
+- 实现：`backend/src/capabilities/mcp.ts#mcp`
+- 实现：`backend/src/capabilities/api.ts#openapi`
+- 实现：`backend/src/capabilities/api.ts#graphql`
+- 实现：`backend/src/capabilities/policy.ts#systemPlan`
+
 ## 3. 接口
 
 内置方法见 `skills/mao-operator/SKILL.md`。工位在本机或容器内通过 `operator.skill.save` 保存私有技能，使用 `operator.skill.list` 和 `operator.skill.read` 查看自己的版本和文件。可执行版本包括 Bun 程序与可选模块。独立试用同时验证程序执行和实际业务收货，失败草稿、未完成程序和仅阅读说明不能晋升为可执行版本。
 
 `operator.script.start` 指定版本、可选入口、输入和逻辑请求标识，受理后交回 Harness 控制权。运行中的程序可使用 `checkpoint` 和 `progress` 记录状态。工位通过同一接口组的 `status`、`result`、`logs`、`pause`、`resume` 和 `stop` 检查或控制程序。生产运行的整体暂停、恢复和取消继续走原有运行控制。
+
+Inside 能力独立于 MCU。宿主的 `capabilities/inside.json` 绑定业务、Operator、主 Machine 和源码修订，声明批准的工具及效果。Operator 元数据 `capabilityPlan` 可按名称分配 native 或 cli，或提供只产生 `proposal(provider,tool,route)` 的 MRL 规则。未列出的工具不可用。外部接口不能声明系统命名空间。服务启动参数和地址留在宿主。缺少已要求的原生入口时拒绝派发，受限远端 Harness 暂不装配。
+
+本机 ACP 会话使用当前工位邮箱上的 stdio MCP 桥，直接注册工具名。CLI 和独立脚本使用平台目录内的 `mcp2cli.mjs`。只配置 Inside 时不启动桌面服务。已装配感知运行时的 ACP 会话原生提供观察、执行、等待和中断，其余操作按需通过命令访问。原有感知授权和唤醒校验继续有效。
+
+发现前和调用时复核身份、配置和源码。发现 MCP 目录变更通知后拒绝旧会话。写操作要求宿主另行批准确定的尝试、操作、目录修订和输入摘要。派发前原子登记唯一操作号与恢复关联，丢失响应时保留 pending 并禁止同号重放。returned 仅代表取得协议回执。接口数据不产生正式产物，仍需满足原生产契约。
 
 独立脚本输入和官方 Harness 的动态任务包含 `productionTask`，托管程序通过 `script.readInput()` 读取 `task`。当前领取者可无参数请求 `operator.task.get` 查看本阶段目的、主 Machine、可用工具、授权文件、待交端口和本次回执。用 `machine.list` 的 `machineId` 参数可直接查询主 Machine，结果标记 `primary=true`。主 Machine 不可用时，按任务中的申请说明联系厂长。
 
@@ -163,6 +179,12 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 数值不合格返回 `quality-number-failed`。缺少、拒绝或失效的独立回执分别对应 `independent-review-required`、`independent-review-rejected`、`independent-review-invalid`。创建运行时如质检配置失效，返回 `BUSINESS_RUN_CONTRACT_INVALID`，连线记录配置故障，不要求补充运行参数。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/inside-capabilities.test.ts#native MCP exposes only the frozen projection and rejects a guest-selected channel or stale binding`
+- 验收：`backend/tests/inside-capabilities.test.ts#host-approved writes reserve before dispatch and unknown effects stay fenced across restarts on both stores`
+- 验收：`backend/tests/inside-capabilities.test.ts#MCP HTTP and SSE preserve pagination and MAO controls the internal native tool selection`
+- 验收：`backend/tests/inside-capabilities.test.ts#Foreman MRL projects only the assigned unit and rejects ambiguous, unbounded and missing routes`
+- 验收：`backend/tests/operator-program-delivery.test.ts#Operator dispatch exposes Inside services without MCU and preserves the Machine delivery gate on both stores`
 
 - 验收：`backend/tests/machine-proof.test.ts#the shipped Lean decision table is exactly the one evaluated and dispatched by MAO`
 - 验收：`backend/tests/operator-program.test.ts#an independent promoted trial discharges only the matching script repair on both stores`

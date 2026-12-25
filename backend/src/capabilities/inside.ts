@@ -1,0 +1,215 @@
+import { lstatSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { buildRuleProgram } from "../../mrl/rules";
+import { FactoryError } from "../legacy/errors";
+import { canonicalBytes, digestBytes, randomBearerToken } from "../legacy/foundation";
+import type { BusinessUnit, UnitRun } from "../models";
+import type { SqliteStore } from "../db";
+import type { AsyncBusinessStore } from "../async-db";
+import { insertIgnore } from "../sql";
+import { commitSupervisedWrites } from "../machine-supervision";
+import { nativePerceptionTools, type perceptionTools } from "../operator-perception";
+import { Catalog } from "./catalog";
+import { check, Fault, MAX, obj, own, parse, validate, type Source, type Obj } from "./common";
+
+type Store = Pick<SqliteStore | AsyncBusinessStore,"db" | "getBusinessUnit">;
+type Options = {
+  root?: string; store: Store; operator: BusinessUnit; attempt: UnitRun; primaryMachineId?: string;
+  synchronous: boolean; native: boolean; script?: boolean; active: () => Promise<boolean> | boolean;
+};
+type Permit = { id: string; operation: string; unitRunId: string; attempt: number; inputDigest: string; revision: string };
+type Binding = { machineId: string; machineRef: string; operatorId: string; businessSystemId: string; sources: Source[]; approvals?: Permit[] };
+const digest = (value: unknown) => digestBytes(canonicalBytes(value));
+const denied = (code: string) => new FactoryError(code, "工位能力未获授权、已变更或当前不可用");
+const safeError = (cause: unknown) => cause instanceof FactoryError ? cause : denied(cause instanceof Fault ? cause.code : "CAPABILITY_UNAVAILABLE");
+
+function loadBinding(options: Options) {
+  check(options.root && options.primaryMachineId, "CAPABILITY_BINDING_REQUIRED");
+  const file = join(options.root, "capabilities", "inside.json");
+  const stat = lstatSync(file, { throwIfNoEntry:false });
+  check(stat?.isFile() && stat.nlink === 1 && stat.size <= MAX, "CAPABILITY_BINDING_REQUIRED");
+  const config = parse(readFileSync(file, "utf8"));
+  check(config?.version === 1 && Array.isArray(config.bindings), "BAD_MANIFEST");
+  const bindings = config.bindings.filter((item: Binding) => item.businessSystemId === options.operator.businessSystemId
+    && item.operatorId === options.operator.id && item.machineId === options.primaryMachineId);
+  check(bindings.length === 1 && Array.isArray(bindings[0].sources), "CAPABILITY_BINDING_REQUIRED");
+  return bindings[0] as Binding;
+}
+
+export function foremanProjection(raw: Obj, unit: string): Obj {
+  if (!own(raw, "mrl")) return raw;
+  check(Object.keys(raw).length === 1 && typeof raw.mrl === "string" && Buffer.byteLength(raw.mrl) <= 32768,
+    "CAPABILITY_PLAN_INVALID");
+  const result = Object.create(null);
+  try {
+    const program = buildRuleProgram([{name:"inside/exposure.mrl",source:raw.mrl}]);
+    check(!program.warnings.length, "CAPABILITY_PLAN_INVALID");
+    const rows = program.evaluate({unit:[[unit]]}, 4096).rowsOf("proposal");
+    check(rows.length > 0 && rows.length <= 256, "CAPABILITY_PLAN_INVALID");
+    for (const row of rows) {
+      const [source, tool, surface] = row;
+      check(row.length === 3 && typeof source === "string" && /^[a-z][a-z0-9_-]{0,20}$/.test(source)
+        && typeof tool === "string" && (surface === "native" || surface === "cli"), "CAPABILITY_PLAN_INVALID");
+      check(!own(result, source+"."+tool), "AMBIGUOUS_PROJECTION");
+      result[source+"."+tool] = surface;
+    }
+  } catch (error) {
+    if (error instanceof Fault) throw error;
+    throw denied("CAPABILITY_PLAN_INVALID");
+  }
+  return result;
+}
+
+function projection(binding: Binding, plan: Obj, native: boolean) {
+  const selected = new Set(Object.keys(plan));
+  check(selected.size > 0 && selected.size <= 256, "CAPABILITY_PLAN_INVALID");
+  const sources: Source[] = [];
+  for (const item of binding.sources) {
+    check(item.machine === binding.machineId && obj(item.allow) && !own(item, "bearerEnv") && !own(item, "authorization"), "BAD_SOURCE");
+    const allow: Source["allow"] = Object.create(null);
+    for (const [name, grant] of Object.entries(item.allow)) {
+      const id = item.id + "." + name;
+      if (!own(plan, id)) continue;
+      check(selected.delete(id), "DUPLICATE_ACTION");
+      const surface = plan[id];
+      check(surface === "cli" || surface === "native", "CAPABILITY_PLAN_INVALID");
+      check(surface !== "native" || native, "NATIVE_MCP_REQUIRED");
+      allow[name] = { ...grant, surface };
+    }
+    if (Object.keys(allow).length) sources.push({ ...item, allow });
+  }
+  check(selected.size === 0, "ACTION_NOT_AVAILABLE");
+  return sources;
+}
+
+function bindingDigest(binding: Binding, plan: Obj) {
+  return digest([binding.businessSystemId,binding.operatorId,binding.machineId,binding.machineRef,binding.sources,plan]);
+}
+
+async function verify(options: Options, revision: string) {
+  const { operator, store, attempt } = options;
+  check(await options.active(), "CAPABILITY_CLAIM_ENDED");
+  const binding = loadBinding(options);
+  const live = await store.getBusinessUnit(operator.id);
+  const machine = await store.getBusinessUnit(binding.machineId);
+  check(live?.kind === "operator" && live.businessSystemId === operator.businessSystemId && live.projectId === operator.projectId
+    && attempt.unitId === live.id && obj(live.metadata.capabilityPlan) && bindingDigest(binding, live.metadata.capabilityPlan) === revision,
+    "CAPABILITY_REVISION_CHANGED");
+  check(machine?.kind === "machine" && machine.status === "ready" && machine.businessSystemId === operator.businessSystemId
+    && machine.machineRef === binding.machineRef && /^cas:\/\/sha256:[0-9a-f]{64}$/.test(binding.machineRef), "CAPABILITY_MACHINE_CHANGED");
+  return binding;
+}
+
+export async function prepareInside(options: Options) {
+  const plan = options.operator.metadata.capabilityPlan;
+  if (plan === undefined) return;
+  try {
+    check(obj(plan), "CAPABILITY_PLAN_INVALID");
+    const binding = loadBinding(options);
+    const revision = bindingDigest(binding, plan);
+    await verify(options, revision);
+    const sources = projection(binding, foremanProjection(plan, options.operator.id), options.native && !options.script);
+    const catalog = await new Catalog(sources).open();
+    try {
+      await verify(options, revision);
+      return new InsideSession(options, revision, catalog);
+    } catch (error) { await catalog.close(); throw error; }
+  } catch (error) { throw safeError(error); }
+}
+
+export class InsideSession {
+  private readonly channel = randomBearerToken();
+  private closed = false;
+  private tail = Promise.resolve();
+  constructor(private options: Options, readonly revision: string, private catalog: Catalog) {}
+
+  summary() {
+    return { revision:this.revision, native:this.catalog.list("native").map(t => t.id), cli:this.catalog.list("cli").map(t => t.id),
+      command:"bun --no-env-file mcp2cli.mjs" };
+  }
+
+  nativeChannel() { return this.catalog.list("native").length ? this.channel : undefined; }
+
+  handle(op: string, args: Record<string, unknown>, script = false) {
+    const next = this.tail.then(() => this.run(op, args, script)).catch(error => { throw safeError(error); });
+    this.tail = next.then(() => {}, () => {});
+    return next;
+  }
+
+  private async run(op: string, args: Record<string, unknown>, script: boolean) {
+    check(!this.closed, "CAPABILITY_CLAIM_ENDED");
+    const binding = await verify(this.options, this.revision);
+    const surface = args.surface;
+    check(surface === "cli" || surface === "native" && !script && this.options.native && args.channel === this.channel, "ACTION_NOT_AVAILABLE");
+    if (op === "capability.list") return surface === "native" ? this.catalog.nativeTools() : this.catalog.list(surface);
+    check(typeof args.id === "string", "ACTION_NOT_AVAILABLE");
+    const item = this.catalog.describe(args.id, surface);
+    if (op === "capability.describe") return item;
+    check(op === "capability.call" && obj(args.input), "BAD_CALL");
+    if (args.revision !== undefined) check(item.revision === args.revision, "STALE_REVISION");
+    validate(args.input, item.inputSchema);
+    if (args.dry === true) return { revision:item.revision, effect:item.effect, dispatched:false, inputDigest:digest(args.input) };
+    const { store, attempt, operator } = this.options;
+    let permit: string | undefined;
+    if (item.effect === "write") {
+      const inputDigest = digest(args.input);
+      const approvals = binding.approvals?.filter(entry => entry.unitRunId === attempt.id && entry.attempt === attempt.attempt
+        && entry.operation === item.id && entry.inputDigest === inputDigest && entry.revision === item.revision);
+      check(approvals?.length === 1 && /^[a-zA-Z0-9_.:-]{1,96}$/.test(approvals[0].id), "WRITE_REQUIRES_APPROVAL");
+      permit = digest(["mao.inside/1", operator.businessSystemId, binding.machineId, approvals[0].id]);
+      const columns = ["call_id","unit_run_id","operation_digest","state"];
+      const current = await verify(this.options, this.revision);
+      check(current.approvals?.some(value => digest(value) === digest(approvals[0])), "WRITE_REQUIRES_APPROVAL");
+      const writes = [
+        { sql: insertIgnore(store.db.dialect ?? "sqlite", "capability_effects", columns, ["call_id"]),
+          params:[permit, attempt.id, digest([item.id,item.revision,inputDigest]), "pending"] },
+        { sql: `INSERT INTO unit_recovery_calls(unit_run_id,attempt,call_id,kind)
+            SELECT id,attempt,?,'capability' FROM unit_runs WHERE id=? AND run_id=? AND unit_id=? AND attempt=? AND status='running'`,
+          params:[permit,attempt.id,attempt.runId,operator.id,attempt.attempt] },
+      ];
+      try { await commitSupervisedWrites(store.db, this.options.synchronous, writes); }
+      catch (error) {
+        if (error instanceof Error && error.message === "SUPERVISION_REVISION_CONFLICT") throw denied("CAPABILITY_ALREADY_RESERVED");
+        throw error;
+      }
+    }
+    check(!this.closed && await this.options.active(), "CAPABILITY_CLAIM_ENDED");
+    if (permit) {
+      const current = await verify(this.options, this.revision);
+      check(current.approvals?.some(value => value.unitRunId === attempt.id && value.attempt === attempt.attempt
+        && value.operation === item.id && value.revision === item.revision && value.inputDigest === digest(args.input)
+        && digest(["mao.inside/1", operator.businessSystemId, binding.machineId, value.id]) === permit), "WRITE_REQUIRES_APPROVAL");
+    }
+    let data: unknown;
+    try {
+      data = await this.catalog.invoke(item.id, surface, args.input, item.revision, permit);
+      if (permit) {
+        const saved = await store.db.query("UPDATE capability_effects SET state='returned',result_digest=? WHERE call_id=? AND state='pending'")
+          .run(digest(data), permit);
+        check(saved.changes === 1, "EFFECT_UNKNOWN");
+      }
+    } catch (error) { if (permit) throw denied("EFFECT_UNKNOWN"); throw error; }
+    await verify(this.options, this.revision);
+    return { id:item.id, protocol:item.protocol, revision:item.revision, status:"returned", data };
+  }
+
+  async close() {
+    this.closed = true;
+    await this.tail;
+    await this.catalog.close();
+  }
+}
+
+/** Internal tools are chosen by the platform. Foreman plans are restricted
+ * to the separately authorized host providers. */
+export function operatorCapabilityServers(contract: string, mailbox: string, container: boolean,
+  inside?: InsideSession, perception?: ReturnType<typeof perceptionTools>) {
+  const channel = inside?.nativeChannel();
+  const tools = nativePerceptionTools(perception);
+  if (!channel && !tools.length) return [];
+  return [{ name: "mao-capabilities", command: container ? "bun" : process.execPath,
+    args: ["--no-env-file", "--no-install", container ? "/factory/ctl/platform/mcp2cli.mjs" : join(contract,"mcp2cli.mjs"), "serve"],
+    env: [{name:"MAO_OPERATOR_MAILBOX",value:container ? "/factory/operator" : mailbox},
+      ...(channel ? [{name:"MAO_INSIDE_CHANNEL",value:channel}] : []),
+      ...(tools.length ? [{name:"MAO_PERCEPTION_TOOLS",value:JSON.stringify(tools)}] : [])] }];
+}

@@ -8,6 +8,7 @@ import { SqliteStore } from "../src/db";
 import { captureAuthoredProjectSource } from "../src/authored-project-source";
 import type { OfficialSpawn } from "../src/harness";
 import { request } from "../src/legacy/factoryctl";
+import { demo } from "./capability-fixtures";
 import { operatorSkillManifest } from "../src/operator-skills";
 
 const machine = `
@@ -62,7 +63,7 @@ function mailbox(ctl: string) {
 }
 
 async function deliveryFixture(asynchronous: boolean, agent: (api: ReturnType<typeof mailbox>, root: string) => Promise<void>,
-  preferredMode: "agent" | "hybrid" = "hybrid") {
+  preferredMode: "agent" | "hybrid" = "hybrid", inside?: ReturnType<typeof demo>) {
   const root = await mkdtemp(join(tmpdir(), "mao-managed-delivery-"));
   const failures: string[] = [];
   const spawn: OfficialSpawn = async (_argv, options) => {
@@ -97,7 +98,16 @@ async function deliveryFixture(asynchronous: boolean, agent: (api: ReturnType<ty
     await store.createBusinessUnit({ ...base, id: "producer", name: "Producer", kind: "machine",
       machineRef: snapshot.ref, metadata: { authoredMachine: { sourceRef: snapshot.ref, entrypoint: "main.ts", access: "system",
         tools: [{ name: "build", entrypoint: "main.ts", productKinds: ["proof"] }] } } });
-    await store.createBusinessUnit({ ...base, id: "worker", name: "Worker", kind: "operator", harnessRuntime: "codex", metadata: {} });
+    const capabilityPlan = { "inside.history":"cli", "orders.inspect":"cli", "reports.count":"cli" };
+    await store.createBusinessUnit({ ...base, id: "worker", name: "Worker", kind: "operator", harnessRuntime: "codex",
+      metadata: inside ? { capabilityPlan } : {} });
+    if (inside) {
+      await mkdir(join(root, "capabilities"));
+      await writeFile(join(root, "capabilities", "inside.json"), JSON.stringify({version:1, bindings:[{
+        machineId:"producer", operatorId:"worker", businessSystemId, machineRef:snapshot.ref,
+        sources:inside.sources.map(source=>({...source,machine:"producer"})),
+      }]}), "utf8");
+    }
     const profile = { role: "operator" as const, runtime: "codex", model: "fixture", mode: "session" as const };
     if (store instanceof SqliteStore) store.saveHarnessProfile({ ...profile, baseUrl: "", executionMode: "native_host" });
     else await store.saveHarnessProfile({ ...profile, base_url: "", execution_mode: "native_host" });
@@ -330,3 +340,31 @@ test("an Agent can deliver judgment work but cannot launch a second production a
     }, "agent");
     try { await fixture.runRound(1); } finally { await fixture.close(); }
   }));
+
+test("Operator dispatch exposes Inside services without MCU and preserves the Machine delivery gate on both stores", { timeout: 90_000 }, async () => {
+  await bothStores(async asynchronous => {
+    const inside = demo();
+    const fixture = await deliveryFixture(asynchronous, async ({call, denied}, contract) => {
+      const task = await call("operator.task.get");
+      expect(task.capabilities).toMatchObject({ native:[], cli:["inside.history","orders.inspect","reports.count"] });
+      await denied("capability.call", {id:"inside.inspect",surface:"cli",input:{id:"a"}}, "ACTION_NOT_AVAILABLE");
+      await denied("capability.call", {id:"inside.history",surface:"native",input:{id:"a"}}, "ACTION_NOT_AVAILABLE");
+      const cli = async (...args:string[]) => {
+        const child = Bun.spawn([process.execPath, "--no-env-file", join(contract,"mcp2cli.mjs"), ...args], {
+          env: { MAO_OPERATOR_MAILBOX:join(contract,"..") }, stdout:"pipe", stderr:"pipe", timeout:10000,
+        });
+        const result = await new Response(child.stdout).text();
+        if (await child.exited !== 0) throw new Error("Inside client failed: " + result + await new Response(child.stderr).text());
+        return JSON.parse(result);
+      };
+      expect(await cli("inside.history","--id","doc")).toMatchObject({data:{structuredContent:{id:"doc",revision:7}}});
+      expect(await cli("orders.inspect","--input",'{"id":"order"}')).toMatchObject({data:{id:"order",state:"open"}});
+      expect(await cli("reports.count")).toMatchObject({data:8});
+      const after = await call("operator.task.get");
+      expect(after.receipts).toEqual([]);
+      await call("machine.call", {machineId:"producer", tool:"build", input:{round:1}, requestId:"build"});
+    }, "agent", inside);
+    try { await fixture.runRound(1); }
+    finally { inside.close(); await fixture.close(); }
+  });
+});

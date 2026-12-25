@@ -6,6 +6,7 @@ import { CtlServer } from "./legacy/factoryctl";
 import { AttemptBrowserVision } from "./browser-vision";
 import { FactoryError } from "./legacy/errors";
 import { operatorLoginArguments, operatorLoginOperation } from "./operator-browser-login";
+import insideClient from "./inside-client.mjs" with { type: "text" };
 import machineClient from "./operator-machine-client.mjs" with { type: "text" };
 import { getActivePlatformSettings, type PlatformLocale } from "./platform-settings";
 import { prompts, renderPrompt, type PromptLibrary } from "./prompt-library";
@@ -79,7 +80,10 @@ export function writePlatformContract(root: string, role: PlatformContractRole, 
     writeFileSync(join(directory, file), files[file], { encoding: "utf8", mode: 0o644 });
   }
   if (role === "foreman") writeForemanSkill(directory, locale, files);
-  else writeFileSync(join(directory, "machine.mjs"), machineClient, { encoding: "utf8", mode: 0o644 });
+  else {
+    writeFileSync(join(directory, "machine.mjs"), machineClient, { encoding: "utf8", mode: 0o644 });
+    writeFileSync(join(directory, "mcp2cli.mjs"), insideClient, { encoding: "utf8", mode: 0o644 });
+  }
   return directory;
 }
 
@@ -156,7 +160,7 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
         "a2a.list", "a2a.send", "a2a.get", "a2a.review",
         "operator.script.start", "operator.script.status", "operator.script.logs", "operator.script.result", "operator.script.resume", "operator.script.pause",
         "operator.script.stop", "operator.script.progress", "operator.script.checkpoint", "operator.script.put", "operator.script.get",
-        "desktop.observe", "desktop.annotate",
+        "desktop.observe", "desktop.annotate", "capability.list", "capability.describe", "capability.call",
         "mcu.perception.start", "mcu.perception.update", "mcu.perception.status", "mcu.perception.stop",
         "mcu.perception.pause", "mcu.perception.resume", "mcu.observe", "mcu.correct", "mcu.watch", "mcu.events.read", "mcu.events.ack",
         "mcu.execute", "mcu.executeAsync", "mcu.execution.status", "mcu.execution.interrupt", "mcu.recover", "mcu.experience",

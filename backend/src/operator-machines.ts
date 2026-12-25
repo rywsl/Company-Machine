@@ -1,3 +1,4 @@
+import type { InsideSession } from "./capabilities/inside";
 import { operatorFeedback } from "./prompt-feedback";
 import { workLogDetail } from "./run-work-log";
 import { sharedOutputScope } from "./machine-call-receipt";
@@ -62,6 +63,7 @@ async function authorizedProgramFiles(store: OperatorStore, attempt: UnitRun, va
   return files;
 }
 export type OperatorTaskContext = {
+  inside?: InsideSession;
   perception?: PerceptionHarnessCapabilities;
   waiting?: boolean;
   perceptionWake?: OperatorWake | { pending: boolean; blocked: boolean; gap: boolean };
@@ -172,6 +174,7 @@ export async function operatorTask(runtime: AuthoredMachineRuntime | undefined, 
     runId: attempt.runId, unitRunId: attempt.id, attempt: attempt.attempt, operatorId: unit.id,
     ...(runtime?.perceptionRuntime && (context.script || context.perception) && perceptionScope(unit, attempt)
       && { mcu: perceptionTools(context.script ? undefined : context.perception, runtime.perceptionRuntime.supportsWake) }),
+    ...(context.inside && { capabilities: context.inside.summary() }),
     ...(context.perceptionWake && { perceptionWake: context.perceptionWake }),
     runOrigin: operatorRunOrigin(row, attempt),
     contract: sanitizePortableValue(contract, []), bindings: sanitizePortableValue(bindings, []),
@@ -257,6 +260,10 @@ export function operatorMachines(
       if (op.startsWith("mcu.") && scope && vision?.active) runtime?.perceptionRuntime?.release(scope);
       if (op === "desktop.observe" || op === "desktop.annotate") vision?.desktop.close();
       throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+    }
+    if (op.startsWith("capability.")) {
+      if (!task?.inside) throw new FactoryError("CAPABILITY_UNAVAILABLE", "本次尝试没有绑定接口目录");
+      return task.inside.handle(op,args,task.script);
     }
     if (op.startsWith("mcu.")) {
       if (op === "mcu.watch" && args.waitForWake === true &&

@@ -1,0 +1,70 @@
+import {type Action,type Obj,type Provider,type Source,type Grant,check,own,validate,validateSources} from "./common";
+import {digestBytes} from "../legacy/foundation";
+import {mcp} from "./mcp";
+import {openapi,graphql} from "./api";
+type Entry={id:string;source:Source;grant:Grant;action:Action;revision:string};
+const digest=(x:unknown)=>digestBytes(new TextEncoder().encode(JSON.stringify(x)));
+type Surface=Grant["surface"];
+type Loader=(s:Source)=>Promise<Provider>;
+const loaders:Record<Source["protocol"],Loader>={mcp,openapi,graphql};
+
+export class Catalog{
+  private entries=new Map<string,Entry>();
+  private active:Provider[]=[];
+  constructor(private readonly sources:Source[],private load:Loader=s=>loaders[s.protocol](s)){
+    validateSources(sources);
+  }
+  async open(only?:Surface){
+    try{
+      for(const s of this.sources){
+        const grants=Object.entries(s.allow).filter(([,g])=>!only||g.surface===only);
+        if(!grants.length)continue;
+        const projection={...s,allow:Object.fromEntries(grants)};
+        const provider=await this.load(projection);
+        this.active.push(provider);
+        for(const a of provider.actions){
+          if(!own(projection.allow,a.name))continue;
+          const grant=projection.allow[a.name],id=s.id+"."+a.name;
+          check(!this.entries.has(id),"DUPLICATE_ACTION",id);
+          const revision=digest([id,s.machine,s.protocol,s.url,s.argv,grant,a.input,a.binding]);
+          this.entries.set(id,{id,source:s,grant,action:a,revision});
+        }
+        for(const [name] of grants)check(this.entries.has(s.id+"."+name),"GRANT_NOT_FOUND",s.id+"."+name);
+      }
+      return this;
+    }catch(e){await this.close();throw e}
+  }
+  private lookup(id:string,surface:Surface){
+    const e=this.entries.get(id);
+    check(e&&e.grant.surface===surface,"ACTION_NOT_AVAILABLE");
+    return e;
+  }
+  private view(e:Entry){
+    return {id:e.id,machine:e.source.machine,protocol:e.source.protocol,surface:e.grant.surface,
+      effect:e.grant.effect,description:e.action.description.slice(0,500),revision:e.revision};
+  }
+  list(surface:Surface){
+    return [...this.entries.values()].filter(e=>e.grant.surface===surface).map(e=>this.view(e));
+  }
+  describe(id:string,surface:Surface){
+    const e=this.lookup(id,surface);
+    return {...this.view(e),inputSchema:e.action.input};
+  }
+  nativeTools(){
+    return this.list("native").map(info=>{
+      const schema=this.describe(info.id,"native").inputSchema;
+      return {name:info.id,description:info.description,inputSchema:schema,annotations:{readOnlyHint:info.effect==="read"},
+        _meta:{"mao/revision":info.revision}};
+    });
+  }
+  async invoke(id:string,surface:Surface,args:Obj,revision:string,permit?:string) {
+    const e=this.lookup(id,surface);
+    check(e.revision===revision,"STALE_REVISION");
+    validate(args,e.action.input);
+    check(e.grant.effect==="read"||!!permit,"WRITE_REQUIRES_APPROVAL");
+    return e.action.invoke(args,permit);
+  }
+  async close(){
+    await Promise.allSettled(this.active.splice(0).map(p=>p.close?.()));this.entries.clear();
+  }
+}

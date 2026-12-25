@@ -9,6 +9,25 @@ Build and start the service at the repository root using [the first-run guide](g
 - `GET /healthz` checks process and release health.
 - `GET /readyz` checks the database and the selected runtime. Look for `ok` in default mode or `ready` in asynchronous mode. Use HTTP 200 as the readiness signal. On 503, keep the service up for diagnosis. Both modes check the database on each request and cache runtime health for five seconds using a monotonic clock. Verify models, blob storage, credentials and a real workflow separately.
 
+## Inside services
+
+An administrator registers trusted services in `capabilities/inside.json` under the factory root. Discovery and child processes stay off until an Operator is assigned a plan. Replace the example IDs, source reference, loopback endpoint and operation names with real values. Keep credentials out of this file.
+
+```json
+{"version":1,"bindings":[{
+  "businessSystemId":"example","operatorId":"review","machineId":"project",
+  "machineRef":"cas://sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "sources":[{"id":"editor","machine":"project","protocol":"mcp","url":"http://127.0.0.1:8943/mcp",
+    "allow":{"inspect":{"effect":"read"},"history":{"effect":"read"}}}]
+}]}
+```
+
+The Foreman sets `metadata.capabilityPlan` on the Operator to `{"editor.inspect":"native","editor.history":"cli"}`. Alternatively use `{"mrl":"…"}` with the Operator ID as the unit input and proposal triples as output. Assign one surface per operation. Native tools need local ACP with MCP support. Use cli for CLI-only sessions and standalone scripts. After a change, start a new attempt. Old sessions cannot use a changed catalog.
+
+From the platform contract directory, run `bun --no-env-file mcp2cli.mjs list`, `describe editor.history` or `editor.history --id doc1` with the issued Operator mailbox. JSON arguments can use `--input` or `--stdin`. For MCP stdio replace url with argv starting with an absolute executable path. OpenAPI accepts protocol openapi, url and an inline spec with JSON bodies and simple path or query parameters. GraphQL accepts protocol graphql and url with introspection, scalar inputs and approved fields.
+
+Use `--dry-run` to check inputDigest and revision. An administrator must authorize each write in the binding’s approvals array with a unique id, operation, unitRunId, attempt, inputDigest and revision. On timeout or EFFECT_UNKNOWN verify the business outcome before proceeding. Never change the ID to resend an uncertain operation. Only register trusted services. Stdio programs run with the local user's permissions.
+
 ## Resident Registry processes
 
 Use `instance list` to inspect the last observation. After `instance stop INSTANCE_OR_STATION`, a resident station stays disabled across service restarts. Request a new generation with `instance restart INSTANCE_OR_STATION` and let the scheduler reconcile it. The station keeps its `/factory/state` directory. Check active jobs before stopping a station.

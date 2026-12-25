@@ -6,6 +6,10 @@ import { randomUuid } from "./legacy/foundation";
 // Legacy Machine receipts are keyed by the digest of a call. Persist the
 // reverse edge before crossing the execution boundary, never the account or input.
 export const unitRecoverySchema = `
+  CREATE TABLE IF NOT EXISTS capability_effects (
+    call_id VARCHAR(71) PRIMARY KEY, unit_run_id VARCHAR(191) NOT NULL, operation_digest VARCHAR(71) NOT NULL,
+    state VARCHAR(20) NOT NULL, result_digest VARCHAR(71)
+  );
   CREATE TABLE IF NOT EXISTS unit_recovery_calls (
     unit_run_id VARCHAR(191) NOT NULL, attempt INTEGER NOT NULL, call_id VARCHAR(71) NOT NULL, kind VARCHAR(16) NOT NULL,
     PRIMARY KEY(unit_run_id, attempt, call_id)
@@ -16,7 +20,7 @@ export const unitRecoverySchema = `
     claim_token VARCHAR(160), expires_at BIGINT, evidence_ref VARCHAR(96), created_at VARCHAR(40) NOT NULL
   );
   CREATE INDEX IF NOT EXISTS unit_recovery_owners ON unit_recovery_reviews(unit_run_id,state);`;
-type Kind = "browser" | "interactive" | "execution" | "database" | "native";
+type Kind = "capability" | "browser" | "interactive" | "execution" | "database" | "native";
 export type RecoveryCall = { call_id: string; kind: Kind; browser_state?: string | null; receipt?: string | null };
 type Source = { unitRunId: string; runId: string; unitId: string };
 
@@ -34,7 +38,9 @@ export const pendingUnitCalls = `SELECT link.call_id,link.kind,web.state AS brow
   FROM unit_recovery_calls link
   LEFT JOIN browser_machine_calls web ON web.id=link.call_id AND link.kind='browser'
   LEFT JOIN authored_machine_calls receipt ON receipt.id=link.call_id AND link.kind<>'browser'
-  WHERE link.unit_run_id=? AND link.attempt=? AND receipt.id IS NULL`;
+  LEFT JOIN capability_effects effect ON effect.call_id=link.call_id AND link.kind='capability'
+  WHERE link.unit_run_id=? AND link.attempt=? AND receipt.id IS NULL
+  AND (effect.state IS NULL OR effect.state<>'returned')`;
 export const pendingExecution = "SELECT state FROM execution_tasks WHERE task_id=?";
 export const boundBrowser = "SELECT 1 FROM business_resource_grants WHERE unit_id=? AND kind='browser_account' AND revoked_at IS NULL";
 export const recoveryHolds = ["UNIT_RESULT_UNKNOWN", "UNIT_HOST_BOUND"] as const;
