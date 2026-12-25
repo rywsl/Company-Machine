@@ -185,12 +185,12 @@ class LocalSandboxImpl implements Sandbox {
     // Even a timeout before process creation has two empty result streams.
     for (const log of [options.stdout,options.stderr]) {
       mkdirSync(dirname(log),{recursive:true});
-      writeFileSync(log,"",{mode:0o600});
+      writeFileSync(log,"",{mode:0o600,encoding:"utf8"});
     }
     const generation = randomUuid();
     const directory = join(this.home,"exec-"+generation);
     const child = startOwnedLocal({command,generation,directory,cwd:workdir,env:this.egress?.env(environment)??environment,
-      stdout:options.stdout,stderr:options.stderr,stdin:options.stdin,deadlineMs:Date.now()+options.timeoutMs});
+      stdout:options.stdout,stderr:options.stderr,stdin:options.stdin,timeoutMs:options.timeoutMs});
     this.children.add(child);
     try {
       const {exitCode,timedOut,receipt} = await waitForOwnedExit(child,options.timeoutMs);

@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { FactoryError } from "../src/legacy/errors";
-import { canonicalBytes, digestBytes, randomUuid } from "../src/legacy/foundation";
+import { canonicalBytes, digestBytes, randomUuid, SystemClock, type Clock } from "../src/legacy/foundation";
 import supervisor from "./local-supervisor.mjs" with { type: "text" };
 
 export type LocalLaunch = { directory: string; generation: string };
@@ -64,11 +64,14 @@ export type OwnedProcess = {
 
 type OwnedLaunch = LocalLaunch & {
   command: string[]; cwd: string; env: Record<string,string>; stdout?: string; stderr?: string; stdin?: Uint8Array;
-  deadlineMs?:number;
+  timeoutMs?:number;
 };
 
-export function startOwnedLocal(spec: OwnedLaunch): OwnedProcess {
+export function startOwnedLocal(spec: OwnedLaunch, hostClock:Clock=new SystemClock()): OwnedProcess {
   const {command, generation, env, stdin} = spec;
+  // Absolute host time is shared with the launcher, independent of simulated
+  // business clocks used for retry and allocation scheduling.
+  const deadlineMs=spec.timeoutMs===undefined?undefined:hostClock.now().getTime()+spec.timeoutMs;
   const directory = resolve(spec.directory), cwd = resolve(spec.cwd);
   const stdout = spec.stdout ? resolve(spec.stdout) : null, stderr = spec.stderr ? resolve(spec.stderr) : null;
   const fingerprint = digestBytes(canonicalBytes(["mao.owned-launch/1",generation,command,cwd,stdout,stderr]));
@@ -93,7 +96,7 @@ export function startOwnedLocal(spec: OwnedLaunch): OwnedProcess {
   try {
     writeFileSync(join(directory,"launch"),JSON.stringify({generation,fingerprint,supervisor:child.pid}),
       {flag:"wx",mode:0o600,encoding:"utf8"});
-    child.stdin!.write(JSON.stringify({command,generation,env,directory,cwd,stdout,stderr,fingerprint,truncate:true,deadlineMs:spec.deadlineMs,
+    child.stdin!.write(JSON.stringify({command,generation,env,directory,cwd,stdout,stderr,fingerprint,truncate:true,deadlineMs,
       ...(stdin && {input:Buffer.from(stdin).toString("base64")})}) + "\n");
     void Promise.resolve(child.stdin!.flush()).catch(stop);
   } catch (error) { stop(); throw error; }
@@ -125,7 +128,7 @@ export function startOwnedLocal(spec: OwnedLaunch): OwnedProcess {
  * returning a timeout, or propagating cancellation to the scheduler. */
 export async function runOwnedLocal(spec:OwnedLaunch, timeoutMs:number, signal?:AbortSignal) {
   signal?.throwIfAborted();
-  const child = startOwnedLocal({...spec,deadlineMs:Date.now()+timeoutMs});
+  const child = startOwnedLocal({...spec,timeoutMs});
   return waitForOwnedExit(child,timeoutMs,signal);
 }
 

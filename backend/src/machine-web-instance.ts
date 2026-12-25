@@ -4,7 +4,7 @@ import { machineBaseImage } from "../runtime/machine-service-ports";
 import type { ContainerProvider, Sandbox } from "../runtime/podman";
 import { extractAuthoredProjectSource, readAuthoredProjectSourceArchive } from "./authored-project-source";
 import { FactoryError } from "./legacy/errors";
-import { digestBytes } from "./legacy/foundation";
+import { digestBytes, SystemClock, type Clock } from "./legacy/foundation";
 import { machineBasePath, type MachinePublishCandidate } from "./machine-development-types";
 import type { MachinePostgres } from "./machine-postgres";
 import type { BlobProvider } from "./providers";
@@ -27,8 +27,10 @@ async function healthy(url: string, authorize?: WebInstance["authorizeUpstream"]
 }
 
 export function startMachineWebInstance(options: {
-  provider: () => ContainerProvider; blob: BlobProvider; postgres: MachinePostgres; root: string;
+  provider: () => ContainerProvider; blob: BlobProvider; postgres: MachinePostgres; root: string; probeClock?:Clock;
 }): StartWebInstance {
+  const clock=options.probeClock??new SystemClock();
+  const elapsedMs=()=>clock.monotonic()*1000;
   return async (candidate,current=async()=>true) => {
     const provider = options.provider();
     const { sourceRef, runtime, machineId, businessSystemId, scope } = candidate;
@@ -66,15 +68,15 @@ export function startMachineWebInstance(options: {
       const valid=async()=>!stopping && await current() && !stopping;
       const probe=async(name:string,[path]:string[],timeoutMs:number)=>{
         stage=name;
-        const until=performance.now()+timeoutMs;
+        const until=elapsedMs()+timeoutMs;
         for (let attempt=0;attempt<50 && await valid();attempt++) {
-          const remaining=until-performance.now();
+          const remaining=until-elapsedMs();
           if (remaining<=0) return false;
           if (await healthy(origin+path,authorizeUpstream,Math.min(1500,Math.ceil(remaining)))) {
-            return performance.now()<=until && await valid();
+            return elapsedMs()<=until && await valid();
           }
           if (attempt%5===0 && instance.alive && !await instance.alive()) return false;
-          await new Promise(resolve=>setTimeout(resolve,Math.max(0,Math.min(200,until-performance.now()))));
+          await clock.sleep(Math.max(0,Math.min(200,until-elapsedMs()))/1000);
         }
         return false;
       };
