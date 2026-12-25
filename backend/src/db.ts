@@ -3683,7 +3683,7 @@ export class SqliteStore {
                OR EXISTS (SELECT 1 FROM unit_runs AS prior WHERE prior.run_id=run.id AND prior.status='completed')
              )
          )`;
-    const otherWaits = new Set(["waiting-foreman-action", "SANDBOX_GRANT_UNSUPPORTED", ...recoverableOperatorFaultParams, ...recoveryHolds]);
+    const otherWaits = new Set(["waiting-script-repair", "waiting-foreman-action", "SANDBOX_GRANT_UNSUPPORTED", ...recoverableOperatorFaultParams, ...recoveryHolds]);
     return this.db.transaction(() => {
       const rows = this.db.query<{ id: string; run_id: string; error: string | null }>(`
         SELECT id,run_id,error FROM unit_runs

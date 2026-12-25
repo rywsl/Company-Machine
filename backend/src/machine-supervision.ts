@@ -15,20 +15,24 @@ export const supervisionSchema = `
   CREATE INDEX IF NOT EXISTS supervised_work_due ON supervised_work(next_wake_at,id);
   CREATE INDEX IF NOT EXISTS supervised_work_attempt ON supervised_work(unit_run_id,attempt);
   CREATE INDEX IF NOT EXISTS supervised_work_incident ON supervised_work(incident_id,phase);
+  CREATE TABLE IF NOT EXISTS script_repair_claims (
+    context_ref VARCHAR(71) PRIMARY KEY, work_id VARCHAR(71) NOT NULL UNIQUE, unit_run_id VARCHAR(255) NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS supervision_events (
     event_id VARCHAR(71) PRIMARY KEY, work_id VARCHAR(71) NOT NULL, unit_run_id VARCHAR(255) NOT NULL,
     revision INTEGER NOT NULL, event_type VARCHAR(32) NOT NULL, created_at VARCHAR(32) NOT NULL,
     evidence TEXT NOT NULL, UNIQUE(work_id,revision)
   );`;
 
-type Write = { sql: string; params: unknown[] };
+export type SupervisedWrite = { sql: string; params: unknown[] };
+type Write = SupervisedWrite;
 type Boundary = ReturnType<typeof decideScriptExit>;
 type Exit = {
   scope: OperatorSkillScope; origin?: ScriptOrigin; decision: Boundary; snapshot: string;
   versionId: string; entry: string; scriptId: string; revision: number; reason: string; at: string;
 };
 
-const idOf = (v: unknown) => digestBytes(canonicalBytes(v));
+export const idOf = (v: unknown) => digestBytes(canonicalBytes(v));
 const after = (at: string, seconds: number) => new Date(Date.parse(at) + seconds * 1000).toISOString();
 const lost = () => new Error("SUPERVISION_REVISION_CONFLICT");
 
@@ -39,7 +43,8 @@ export function scriptExitWrites(x: Exit): Write[] {
   }
   const id = idOf(["script-exit", scope, x.scriptId, x.revision]);
   const incident = idOf(["script-repair", scope.businessSystemId, origin?.originId ?? x.versionId, x.entry, decision.revision, x.reason]);
-  const owner = decision.responsible === "author" ? origin?.context : undefined;
+  const owner = decision.responsible === "author" && origin?.context.businessSystemId === scope.businessSystemId
+    ? origin.context : undefined;
   const evidence = canonicalJson({
     policy: decision.revision, scriptId: x.scriptId, versionId: x.versionId, entry: x.entry,
     origin: origin ?? null, execution: scope, programRevision: x.revision, snapshot: x.snapshot, reason: x.reason,
@@ -70,11 +75,12 @@ export async function commitSupervisedWrites(db: StateDatabase | AsyncStateDatab
   }
 }
 
-type RecordRow = {
+export type SupervisedRecord = {
   id: string; business_system_id: string; unit_run_id: string; attempt: number;
   revision: number; epoch: number; phase: string; owner_role: string; owner_ref: string;
   context_ref: string | null; next_wake_at: string; deadline: string; disposition: string; evidence: string;
 };
+type RecordRow = SupervisedRecord;
 export type SupervisionAlert = { role: "system"; body: string; metadata: Record<string,unknown> };
 type Trial = { unit_run_id: string; attempt: number; evidence: string; trial_version_id: string; document: string };
 const independentTrial = `SELECT a.unit_run_id,a.attempt,a.evidence,a.trial_version_id,v.document
@@ -94,7 +100,7 @@ function trialArgs(row: RecordRow, log?: {evidence:string} | null) {
   return [change.replacement, row.business_system_id, row.owner_ref, row.unit_run_id];
 }
 function verifiedRepair(row: RecordRow, trial: Trial | null | undefined, at: string) {
-  if (!trial) return;
+  if (!trial || row.deadline<=at) return;
   const observation = JSON.parse(trial.evidence);
   const exit = JSON.parse(row.evidence);
   const files = JSON.parse(trial.document).files as { path: string; digest: string }[];
@@ -109,10 +115,19 @@ function verifiedRepair(row: RecordRow, trial: Trial | null | undefined, at: str
     { trial: trial.unit_run_id, attempt: Number(trial.attempt), versionId: trial.trial_version_id }) };
 }
 
+// Wake only the parked consumer of the verified revision. Pausing the business
+// wins over the repair, and never requeues a historical or cancelled attempt.
+const returnAttempt = `UPDATE unit_runs SET status=CASE WHEN EXISTS
+  (SELECT 1 FROM business_runs r WHERE r.id=unit_runs.run_id AND r.status='paused') THEN 'paused' ELSE 'queued' END,
+  error=NULL,session_id=NULL,updated_at=? WHERE id=? AND attempt=? AND status='waiting_resources'
+  AND error='waiting-script-repair' AND waiting_foreman_id IS NULL
+  AND EXISTS (SELECT 1 FROM business_runs r WHERE r.id=unit_runs.run_id AND r.status IN ('queued','running','paused'))
+  AND EXISTS (SELECT 1 FROM operator_programs p WHERE p.unit_run_id=unit_runs.id AND p.attempt=unit_runs.attempt
+    AND p.status='needs_agent' AND p.snapshot=?)`;
 export const dueRepairs = `SELECT w.* FROM supervised_work w JOIN business_systems s ON w.business_system_id=s.id
   WHERE w.kind='script_repair' AND s.status='active' AND w.next_wake_at<=?
   ORDER BY w.next_wake_at,w.id LIMIT 100`;
-const logTransition = (row: RecordRow, event: string, at: string, data: object): Write => {
+export const logTransition = (row: RecordRow, event: string, at: string, data: object): Write => {
   const revision = Number(row.revision) + 1;
   return { sql: `INSERT INTO supervision_events(event_id,work_id,unit_run_id,revision,event_type,created_at,evidence)
     VALUES(?,?,?,?,?,?,?)`, params: [idOf([row.id, revision]), row.id, row.unit_run_id, revision, event, at, canonicalJson(data)] };
@@ -166,8 +181,11 @@ export function recoverLocalRepairs(db: StateDatabase, at: string, enqueue: (mes
       const proof = args ? db.query<Trial>(independentTrial).get(...args) : undefined;
       const {change, alert, event} = verifiedRepair(row, proof, at) ?? repairTimeout(row, at);
       if (!db.query(change.sql).run(...change.params).changes) return;
+      db.query("DELETE FROM script_repair_claims WHERE work_id=?").run(row.id);
       const log = event(alert ? enqueue(alert) : undefined);
       if (db.query(log.sql).run(...log.params).changes !== 1) throw lost();
+      if (!alert && row.phase==="verifying" && row.disposition==="dispatch")
+        db.query(returnAttempt).run(at,row.unit_run_id,row.attempt,JSON.parse(row.evidence).snapshot);
     }).immediate();
   }
 }
@@ -182,8 +200,11 @@ export async function recoverProviderRepairs(db: AsyncStateDatabase, at: string,
       const proof = args ? await tx.query<Trial>(independentTrial).get(...args) : undefined;
       const {change, alert, event} = verifiedRepair(row, proof, at) ?? repairTimeout(row, at);
       if (!(await tx.query(change.sql).run(...change.params)).changes) return;
+      await tx.query("DELETE FROM script_repair_claims WHERE work_id=?").run(row.id);
       const log = event(alert ? await enqueue(tx, alert) : undefined);
       if ((await tx.query(log.sql).run(...log.params)).changes !== 1) throw lost();
+      if (!alert && row.phase==="verifying" && row.disposition==="dispatch")
+        await tx.query(returnAttempt).run(at,row.unit_run_id,row.attempt,JSON.parse(row.evidence).snapshot);
     });
   }
 }

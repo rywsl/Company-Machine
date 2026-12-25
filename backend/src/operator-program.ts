@@ -1,4 +1,4 @@
-import { commitSupervisedWrites, replacementWrites, scriptExitWrites } from "./machine-supervision";
+import { idOf, commitSupervisedWrites, replacementWrites, scriptExitWrites } from "./machine-supervision";
 import { decideScriptExit, scriptBoundary, scriptEffectUnknown } from "./script-boundary";
 import type { ScriptOrigin } from "./operator-skills";
 import { operatorFeedback } from "./prompt-feedback";
@@ -87,6 +87,13 @@ export class OperatorProgram {
         hasCheckpoint: s.checkpoint !== undefined }), refs: [s.scriptId, s.versionId] };
   }
   get yielding() { return this.launching; }
+  authorJob(signal:AbortSignal) {
+    const state=this.state;
+    if (state?.status!=="needs_agent" || state.disposition!=="dispatch" || !state.originId) return;
+    const {scope,skills,verify,claim}=this.opts;
+    return {scope,skills,verify,claim,signal,revision:this.revision,scriptId:state.scriptId,entry:state.entry,
+      originId:state.originId,versionId:state.versionId};
+  }
   // Two repair turns are enough to distinguish a recurring execution fault from a single exception.
   get escalation() {
     if (this.state?.disposition && this.state.disposition !== "repair") return this.unresolved;
@@ -108,6 +115,27 @@ export class OperatorProgram {
     if (Number(row.attempt) === scope.attempt) {
       this.state = state;
       this.revision = Number(row.revision);
+      if (state.status==="needs_agent" && state.disposition==="dispatch" && state.boundaryRevision===scriptBoundary.revision &&
+          state.checkpoint===undefined && !this.contract?.outputs.some(port=>port.required)) {
+        const work=idOf(["script-exit",scope,state.scriptId,this.revision]);
+        const proof=await skills.verifiedRepair(scope,work);
+        if (proof && proof.snapshot===row.snapshot && proof.previous===state.versionId && proof.entry===state.entry &&
+            !await db.query("SELECT 1 FROM unit_recovery_calls WHERE unit_run_id=?").get(scope.unitRunId) &&
+            await db.query("SELECT 1 FROM unit_runs WHERE id=? AND attempt=? AND status='running' AND outputs='[]'").get(scope.unitRunId,scope.attempt)) {
+          let versionId=proof.versionId;
+          if (proof.owner!==scope.unitId) {
+            const previous=await skills.scriptBundle(scope,state.versionId,state.entry);
+            const adopted=await skills.mailbox(scope,"operator.skill.adopt",{versionId,key:previous.key},this.opts.verify,s=>s) as {versionId:string};
+            versionId=adopted.versionId;
+          }
+          const origin=await skills.scriptOrigin(scope,versionId,state.entry);
+          if (origin && origin.sourceVersion===proof.versionId && origin.codeDigest!==state.codeDigest) {
+            await this.persist({...state,status:"queued",scriptId:randomUuid(),requestId:work,versionId,
+              originId:origin.originId,codeDigest:origin.codeDigest,disposition:undefined,reason:undefined,trial:false,
+              waitCount:0,fingerprint:digest(JSON.stringify([versionId,state.entry,state.input]))},"repair_return",undefined,proof);
+          }
+        }
+      }
     } else this.previous = state;
   }
 
@@ -135,7 +163,7 @@ export class OperatorProgram {
       execution: operatorExecution(this.contract, this.state ?? this.previous, this.delivered(task)) };
   }
 
-  private async persist(next: State, event: string, exit?: { decision: ReturnType<typeof decideScriptExit>; origin?: ScriptOrigin }) {
+  private async persist(next: State, event: string, exit?: { decision: ReturnType<typeof decideScriptExit>; origin?: ScriptOrigin }, returning?: {owner:string;versionId:string}) {
     const { scope, db, skills, now, verify } = this.opts;
     const at = now().toISOString();
     const prior = this.state;
@@ -172,6 +200,15 @@ export class OperatorProgram {
       const writes = scriptExitWrites({ scope, ...exit, snapshot: hash, at, reason: state.reason!,
         versionId: state.versionId, scriptId: state.scriptId, entry: state.entry, revision: this.revision + 1 });
       await commitSupervisedWrites(db, "owner" in claim, [update, ...writes]);
+    } else if (returning) {
+      const guard={sql:update.sql+`
+          AND NOT EXISTS (SELECT 1 FROM unit_recovery_calls WHERE unit_run_id=?)
+          AND EXISTS (SELECT 1 FROM operator_skill_heads WHERE unit_id=? AND version_id=?)
+          AND (?=1 OR EXISTS (SELECT 1 FROM operator_skill_publications WHERE business_system_id=? AND version_id=?))
+          AND EXISTS (SELECT 1 FROM supervised_work WHERE id=? AND phase='resolved' AND disposition='dispatch')`,
+        params:[...update.params,scope.unitRunId,returning.owner,returning.versionId,
+          returning.owner===scope.unitId?1:0,scope.businessSystemId,returning.versionId,state.requestId]};
+      await commitSupervisedWrites(db,"owner" in claim,[guard]);
     } else if (prior?.status === "needs_agent" && state.status === "queued" && prior.disposition) {
       const writes = await replacementWrites(db, scope, prior.scriptId, this.revision, state.versionId, state.entry, at);
       await commitSupervisedWrites(db, "owner" in claim, [update, ...writes]);
@@ -268,7 +305,7 @@ export class OperatorProgram {
       const next = { scriptId: randomUuid(), versionId: bundle.versionId, entry: bundle.entry, requestId: args.requestId,
         status: "queued" as const, input, fingerprint, checkpoint: keep ? prior.checkpoint : undefined,
         boundaryRevision: scriptBoundary.revision, codeDigest: bundle.codeDigest, originId: origin?.originId, failedCode: repairRequired(prior) && prior?.codeDigest ? [...failedCode, prior.codeDigest] : failedCode,
-        executions: state?.executions ?? 0, waitCount: 0, interventions: state?.interventions ?? 0, lastFault: state?.lastFault,
+        executions: state?.executions ?? 0, waitCount: 0, interventions: prior?.interventions ?? 0, lastFault: prior?.lastFault,
         activeMs: state?.activeMs ?? 0, waitingMs: state?.waitingMs ?? 0, agentStarts: (state?.agentStarts ?? 0) + 1,
         reused: bundle.trial || !(await this.opts.db.query("SELECT 1 FROM operator_skill_versions WHERE id=? AND source_unit_run_id=? AND source_attempt=?")
           .get(bundle.versionId, scope.unitRunId, scope.attempt)), trial: bundle.trial,

@@ -62,7 +62,7 @@ type SkillDocument = {
   summary: string; applicability: string; files: SkillFile[];
   // Only the verified mailbox scope can produce this binding. The digest is part
   // of the existing version seal, including in a frozen production release.
-  authorship?: { context: string; adoptedFrom?: string };
+  authorship?: { context: string; adoptedFrom?: string; repair?: string };
 };
 export type ScriptOrigin = {
   originId: string; sourceVersion: string; entry: string; entryDigest: string;
@@ -312,7 +312,7 @@ export class OperatorSkills {
       LEFT JOIN operator_programs p ON p.unit_run_id=a.unit_run_id AND p.attempt=a.attempt
       WHERE a.unit_id=? AND a.trial_version_id IS NOT NULL AND a.outcome IS NULL
         AND (r.attempt<>a.attempt OR r.status IN ('completed','failed','cancelled','blocked')
-          OR (r.status='waiting_resources' AND r.error=?))`).all(unitId, executionFaultReason);
+          OR (r.status='waiting_resources' AND r.error IN (?, 'waiting-script-repair')))`).all(unitId, executionFaultReason);
     for (const row of rows) {
       const use = row.evidence && JSON.parse(row.evidence);
       // A shell probe before handing off to another version does not verify this trial.
@@ -420,7 +420,11 @@ export class OperatorSkills {
     const draft = selected.runId === scope.runId && selected.unitRunId === scope.unitRunId && selected.attempt === scope.attempt;
     if(draft && publishedRun(await this.db.query<RunReceipt>(runReceiptQuery)
       .get(scope.runId,scope.businessSystemId),scope.businessSystemId))throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
-    if (!draft && !JSON.parse(row.versions).includes(selected.id)) throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
+    if (!draft && !JSON.parse(row.versions).includes(selected.id)) {
+      const work = selected.document.authorship?.repair;
+      const verified = work && await this.verifiedRepair(scope,work);
+      if (!verified || verified.versionId!==selected.id || entry!==verified.entry) throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
+    }
     checkVersion(selected);
     const programs = selected.document.files.filter(file => programEntry(file.path));
     const file = entry === undefined
@@ -460,6 +464,78 @@ export class OperatorSkills {
     const originId = digest(JSON.stringify(["mao.script-origin/1", author.id, entry, file.digest]));
     return { originId, sourceVersion: author.id, context, contextRef: contextRef(context), entry,
       entryDigest: file.digest, codeDigest: codeDigest(author.document) };
+  }
+
+  /** A verified repair is a narrow exception for one halted entry, never a change to a published release. */
+  async verifiedRepair(scope:Scope, work:string) {
+    const found=await this.db.query<{evidence:string;proof:string;owner_ref:string}>(`SELECT w.evidence,w.owner_ref,e.evidence AS proof FROM supervised_work w
+      JOIN supervision_events e ON e.work_id=w.id AND e.revision=w.revision AND e.event_type='verified'
+      WHERE w.id=? AND w.phase='resolved' AND w.disposition='dispatch' AND w.owner_role='operator'
+        AND w.business_system_id=? AND w.unit_run_id=? AND w.attempt=?`)
+      .get(work,scope.businessSystemId,scope.unitRunId,scope.attempt);
+    if (!found || publishedRun(await this.db.query<RunReceipt>(runReceiptQuery).get(scope.runId,scope.businessSystemId),scope.businessSystemId)) return;
+    const exit=JSON.parse(found.evidence);
+    const {versionId}=JSON.parse(found.proof);
+    const active=await this.db.query<VersionRow>(`SELECT v.* FROM operator_skill_versions v
+      JOIN operator_skill_heads h ON h.unit_id=v.unit_id AND h.skill_key=v.skill_key AND h.version_id=v.id
+      JOIN business_units b ON b.id=v.unit_id AND b.business_system_id=v.business_system_id AND b.status<>'archived'
+      WHERE v.id=? AND v.unit_id=? AND v.business_system_id=?`).get(versionId,found.owner_ref,scope.businessSystemId);
+    if (!active) return;
+    const candidate=version(active);
+    checkVersion(candidate);
+    if (candidate.document.authorship?.repair!==work || candidate.document.authorship.context!==exit.origin.contextRef) return;
+    if (found.owner_ref!==scope.unitId) {
+      const previous=await this.scriptOrigin(scope,exit.versionId,exit.entry);
+      if (previous?.originId!==exit.origin.originId || !await this.db.query(
+        "SELECT 1 FROM operator_skill_publications WHERE version_id=? AND business_system_id=?"
+      ).get(candidate.id,scope.businessSystemId)) return;
+    }
+    return {versionId:candidate.id,owner:found.owner_ref,entry:exit.entry as string,previous:exit.versionId as string,snapshot:exit.snapshot as string};
+  }
+
+  /** Rebuild only the sealed source. The consumer's inputs and workspace stay private. */
+  async repairSource(origin: ScriptOrigin) {
+    const scope = origin.context;
+    const row = await this.db.query<VersionRow>("SELECT * FROM operator_skill_versions WHERE id=? AND unit_id=? AND business_system_id=?")
+      .get(origin.sourceVersion,scope.unitId,scope.businessSystemId);
+    if (!row) throw new Error("OPERATOR_SKILL_ORIGIN_UNAVAILABLE");
+    const source = version(row);
+    checkVersion(source);
+    if (source.document.authorship?.context !== contextRef(scope) || contextRef(scope) !== origin.contextRef ||
+        source.document.authorship.adoptedFrom || codeDigest(source.document) !== origin.codeDigest ||
+        !source.document.files.some(file => file.path === origin.entry && file.digest === origin.entryDigest) ||
+        digest(JSON.stringify(["mao.script-origin/1", source.id, origin.entry, origin.entryDigest])) !== origin.originId) {
+      throw new Error("OPERATOR_SKILL_CONTEXT_MISMATCH");
+    }
+    return { version: source, trial:false };
+  }
+
+  // Stage bytes in CAS. A fenced supervision transaction publishes the draft and its event together.
+  async prepareRepair(origin: ScriptOrigin, workId: string, args: Record<string, unknown>, redact: (s:string)=>string) {
+    const {version:source} = await this.repairSource(origin);
+    const {parsed,document:candidate} = operatorSkillCandidate(args,redact);
+    if (parsed.key !== source.key || codeDigest(candidate) === origin.codeDigest ||
+        !candidate.files.some(f=>f.path===origin.entry)) throw new Error("OPERATOR_SKILL_FILES_INVALID");
+    for (const file of parsed.files) {
+      if (executableFile(file.path)) {
+        try { new Bun.Transpiler({ loader:file.path.endsWith(".ts")?"ts":"js",macro:false }).scan(file.content); }
+        catch { throw new Error(invalidSyntax); }
+      }
+      const hash = digest(file.bytes);
+      if (await this.blob.put(file.bytes,hash)!==hash) throw new Error("OPERATOR_SKILL_BLOB_MISMATCH");
+    }
+    const {unitId,businessSystemId,runId,unitRunId,attempt} = origin.context;
+    const key = source.key;
+    const document = {...candidate,authorship:{context:origin.contextRef,repair:workId}};
+    const id = digest(JSON.stringify({businessSystemId,unitId,key,document}));
+    const head = await this.head(unitId,key);
+    if (head.id && head.id!==source.id && head.id!==source.baseId) throw new Error("OPERATOR_SKILL_HEAD_CHANGED");
+    return { id, write: {sql:`INSERT INTO operator_skill_versions
+      (id,business_system_id,unit_id,skill_key,base_id,base_generation,executable,document,source_run_id,source_unit_run_id,source_attempt,created_at)
+      SELECT ?,?,?,?,version_id,generation,1,?,?,?,?,? FROM operator_skill_heads
+      WHERE unit_id=? AND skill_key=? AND generation=? AND (version_id=? OR (version_id IS NULL AND ?=1))`,
+      params:[id,businessSystemId,unitId,key,JSON.stringify(document),runId,unitRunId,attempt,this.now(),
+        unitId,key,head.generation,head.id,head.id===null?1:0]} };
   }
 
   /** Resolve immutable CAS bytes, never a path in an Agent's writable workspace. */

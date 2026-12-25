@@ -36,6 +36,7 @@
 - 实现：`backend/src/operator-program.ts#OperatorProgram`
 - 实现：`backend/src/script-boundary.ts#compileScriptBoundary`
 - 实现：`backend/src/script-boundary.ts#decideScriptExit`
+- 实现：`backend/src/author-repair.ts#dispatchAuthorRepair`
 - 实现：`backend/src/machine-supervision.ts#scriptExitWrites`
 - 实现：`backend/src/machine-supervision.ts#recoverLocalRepairs`
 - 实现：`backend/src/machine-supervision.ts#recoverProviderRepairs`
@@ -149,7 +150,11 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 托管程序默认边界由 [MRL 规则](../mrl/machine/script-boundary.mrl) 和独立宿主合同共同决定。对来源、触发类型和两类剩余次数的 48 种组合校验唯一结果。来源未确认、策略版本变动或回执未决，均不允许自动继续。运行前和处理结果时复查未决调用。脚本报告的等待原因仅有 rate_limit、timeout、temporary_unavailable 和 dependency_unavailable 可自动退避，单次提示超过 15 分钟则交由责任方处理。累计两次介入后再次越界交厂长复核，变换错误名不会清空同一尝试的介入计数。
 
-程序断点、越界事件和维修义务在同一事务登记。当前编写尝试可在 300 秒内提交修订。其他来源另记原作者及上下文，交厂长协调，不能在采用者会话冒充作者。未决回执只待核对。超期从工位升级厂长，厂长超期后转隔离复查，定时检查不反复发送新消息。业务完成不直接清偿缺陷。核销当前尝试提交的替代修订须在复查时有不同尝试、相同工位和入口、改变的代码、受管程序成功及业务验收产生的独立晋升证据。诊断数据不包含原作者的私有脚本输入或检查点。
+程序断点、越界事件和维修义务在同一事务登记。当前编写尝试可在 300 秒内提交修订。其他本业务编写上下文按修订追溯。发现跨业务编写来源时由当前业务厂长核实。未决回执只待核对。超期从工位升级厂长，厂长超期后转隔离复查，定时检查不反复发送新消息。业务完成不直接清偿缺陷。核销当前尝试提交的替代修订须在复查时有不同尝试、相同工位和入口、改变的代码、受管程序成功及业务验收产生的独立晋升证据。诊断数据不包含原作者的私有脚本输入或检查点。
+
+同业务其他尝试的脚本故障先回原工位。领取事务按编写上下文互斥，核对工位、业务、运行、尝试、绑定、当前授权和完整源文件。使用 rebuild 新建专用维修会话，独立请求目录只允许提交同一入口的候选修订或报告无法解决。不会向维修会话挂载采用方物料、原登录、生产邮箱或 Machine 授权。原生 Harness 仍有其宿主权限。原作者绑定失效或受托远端无法在当前主机还原时直接升级，拒绝自动改用其他工位或本地登录。领取后 30 秒内启动，维修与独立验证各至多 300 秒，受最初 900 秒总限约束。无法解决、迟到和失效分别登记，校验旧代次不能发布。候选修订和验证事件原子登记，历史生产状态保持不变。
+
+独立试用晋升后只唤醒匹配的等待尝试。暂停优先，取消或已换代的尝试不被唤醒。自动继续限于无已登记调用、无已有产物、无必交件约束、无检查点、无冻结版本发布的初始安全点。跨工位还要求本业务仍可使用旧版本，且新版本经独立发布。重新采用后仍归实际编写者。其他情况由厂长核对生产处置。独立试用等待另一次符合条件的运行，超时升级。维修次数随同一单元的历史脚本状态跨尝试保存。
 
 暂时性错误按未来的 `resumeAt` 恢复，缺省时采用指数退避。最多连续自动等待五轮，仍需处理时唤醒工位 Agent。明确报告 `needs_agent`、退出异常、缺少有效结果或交付不全也交回工位。无人解决的执行故障由厂长接管。托管进程每次运行上限 24 小时，连续 5 分钟无邮箱活动时由看护定时器中止并交给工位诊断。已有独立脚本模式仍使用原执行约束。
 
@@ -179,6 +184,10 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 数值不合格返回 `quality-number-failed`。缺少、拒绝或失效的独立回执分别对应 `independent-review-required`、`independent-review-rejected`、`independent-review-invalid`。创建运行时如质检配置失效，返回 `BUSINESS_RUN_CONTRACT_INVALID`，连线记录配置故障，不要求补充运行参数。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-program.test.ts#reused scripts rebuild the exact author context without consumer powers on both stores`
+- 验收：`backend/tests/operator-program.test.ts#a declined, expired or unprovable author escalates once and cannot publish a late repair`
+- 验收：`backend/tests/operator-program.test.ts#an adopting Operator returns to its own attempt after the actual author repairs and republishes`
 
 - 验收：`backend/tests/inside-capabilities.test.ts#native MCP exposes only the frozen projection and rejects a guest-selected channel or stale binding`
 - 验收：`backend/tests/inside-capabilities.test.ts#host-approved writes reserve before dispatch and unknown effects stay fenced across restarts on both stores`

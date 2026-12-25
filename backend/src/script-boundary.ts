@@ -51,7 +51,7 @@ export function decideScriptExit(scope: OperatorSkillScope, origin: ScriptOrigin
   trigger: Trigger, waits: number, interventions: number) {
   if (![waits, interventions].every(v => Number.isSafeInteger(v) && v >= 0)) throw new Error("SCRIPT_BOUNDARY_INVALID_COUNTER");
   const author = origin?.context;
-  const owner = !author ? "missing" : author.businessSystemId === scope.businessSystemId && author.unitId === scope.unitId
+  const owner = !author || author.businessSystemId !== scope.businessSystemId ? "missing" : author.unitId === scope.unitId
     && author.runId === scope.runId && author.unitRunId === scope.unitRunId && author.attempt === scope.attempt ? "current" : "other";
   return scriptBoundary.decide([owner, trigger, waits >= 5 ? "spent" : "open", interventions >= 2 ? "spent" : "open"]);
 }

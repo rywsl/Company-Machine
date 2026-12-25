@@ -1,0 +1,43 @@
+id: operator.author-repair
+version: 1
+metadata:
+  role: operator
+  name: "原作者维修"
+  category: guidance
+description:
+  scenario: "已登记脚本在另一次生产中越界。"
+  purpose: "由原作者在独立上下文提交候选修订。"
+  expected_effect: "不重放生产操作，无法修复时明确上报。"
+behavior:
+  expected: ["修复原入口并提交完整文件。"]
+  prohibited: ["直接执行生产脚本或代替采用者交付。"]
+activation:
+  all: []
+dependencies:
+  prompts: []
+  skills: ["mao-operator"]
+  capabilities: [operator.skill.save, operator.signal]
+  context: []
+  code:
+    - path: backend/src/author-repair.ts
+      symbol: dispatchAuthorRepair
+      purpose: "绑定原始编写上下文，限制维修权限。"
+content:
+  zh-CN: |-
+    这是你的脚本维修会话。读取 $MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json 和其中挂载的源码。保留原 key、入口、交付合同和检查点格式。不要执行生产操作。通过 operator.skill.save 提交完整修订文件。无法安全修复时用 operator.signal 报告 kind=blocked。独立试用通过后才能恢复。
+  en-US: |-
+    Repair your script. Read $MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json and its mounted sources. Keep the key, entry, output contract and checkpoint format. Do not run production operations. Submit the complete revision with operator.skill.save. If unsafe or unresolved, report kind=blocked via operator.signal. Recovery requires a separate trial.
+  ja-JP: |-
+    $MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json のソースを修正します。キー、入口、出力契約、チェックポイントを維持し、本番操作は行わず全ファイルを operator.skill.save で提出してください。修正できない場合は operator.signal で kind=blocked を報告してください。再開には独立試験が必要です。
+  ko-KR: |-
+    $MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json 의 코드를 수정하세요. 키, 진입점, 출력 계약, 체크포인트 형식을 유지하고 운영 작업을 실행하지 마세요. operator.skill.save 로 전체 파일을 제출하세요. 해결하지 못하면 operator.signal 로 kind=blocked 를 보고하세요. 재개하려면 별도 검증이 필요합니다.
+  fr-FR: |-
+    Réparez les sources de $MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json. Gardez la clé, le point d’entrée, le contrat de sortie et le format de reprise. Évitez toute opération de production. Remettez tous les fichiers via operator.skill.save ou signalez kind=blocked via operator.signal. La reprise exige un essai indépendant.
+  de-DE: |-
+    Repariere die Quellen aus $MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json. Behalte Schlüssel, Einstiegspunkt, Ausgabevertrag und Prüfpunktformat bei. Führe keine Produktionsaktionen aus. Sende alle Dateien mit operator.skill.save oder melde kind=blocked über operator.signal. Ein unabhängiger Test ist erforderlich.
+  es-ES: |-
+    Repara los archivos de $MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json. Conserva la clave, la entrada, el contrato de salida y el formato de recuperación. No ejecutes operaciones de producción. Envía todos los archivos con operator.skill.save o indica kind=blocked mediante operator.signal. Se exige una prueba independiente.
+  pt-BR: |-
+    Corrija as fontes de $MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json. Mantenha chave, entrada, contrato de saída e formato do ponto de controle. Não execute operações de produção. Envie todos os arquivos via operator.skill.save ou comunique kind=blocked via operator.signal. É necessário um teste independente.
+  ru-RU: |-
+    Исправьте исходники из $MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json. Сохраните ключ, точку входа, контракт результата и формат контрольной точки. Не запускайте рабочие операции. Отправьте все файлы через operator.skill.save или сообщите kind=blocked через operator.signal. Требуется независимая проверка.

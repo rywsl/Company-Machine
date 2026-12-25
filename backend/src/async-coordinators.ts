@@ -1,3 +1,4 @@
+import { dispatchAuthorRepair } from "./author-repair";
 import { externalGrant } from "./a2a-directory";
 import { foremanNotice } from "./foreman-resource-reply";
 import { composeOperatorTask, effectiveOperatorRequirements, operatorContract } from "./prompt-composition";
@@ -1321,7 +1322,14 @@ export class AsyncOperatorCoordinator {
       });
       await program?.restore();
       const machineOutputs = new Set(claimed.outputs);
+      const offerAuthorRepair=async (signal:AbortSignal)=>{
+        const job=program?.authorJob(signal);
+        if (!job || await dispatchAuthorRepair(this.options,job)!=="waiting") return false;
+        await store.completeUnitRun(claimed.id,"waiting_resources",[...machineOutputs],"waiting-script-repair",claimId);
+        return true;
+      };
       if (program?.escalation) {
+        if (await offerAuthorRepair(signal)) return;
         signalWaiting = await this.reportSignal(unit, claimed, program.escalation, "script", claimId, machineOutputs);
         return;
       }
@@ -1689,6 +1697,7 @@ export class AsyncOperatorCoordinator {
             projectSources: sourceMounts?.facts, permissionFeedback, questionAnswers },
         });
         if (program.escalation) {
+          if (await offerAuthorRepair(signal)) return;
           signalWaiting = await this.reportSignal(unit, claimed, program.escalation, "script", claimId, machineOutputs);
           return;
         }

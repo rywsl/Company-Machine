@@ -1,3 +1,4 @@
+import { dispatchAuthorRepair } from "./author-repair";
 import { OperatorProgram } from "./operator-program";
 import { runManagedProgram } from "./operator-program-runtime";
 import type { ContainerProvider } from "../runtime/podman";
@@ -680,7 +681,14 @@ export class OperatorCoordinator {
         redact: value => redactCredentialValues(value, Object.values(credentials)),
       });
       await program?.restore();
+      const offerAuthorRepair=async (signal:AbortSignal)=>{
+        const job=program?.authorJob(signal);
+        if (!job || await dispatchAuthorRepair(this.options,job)!=="waiting") return false;
+        this.options.store.completeUnitRun(unitRunId,"waiting_resources",[...outputIds],"waiting-script-repair",owner.token);
+        return true;
+      };
       if (program?.escalation) {
+        if (await offerAuthorRepair(turn.signal)) return;
         foremanActionRequested = this.reportSignal(unit, claimed, program.escalation, "script", owner.token, outputIds);
         return null;
       }
@@ -964,6 +972,7 @@ export class OperatorCoordinator {
         });
         if (status !== "completed") {
           if (program.escalation) {
+            if (await offerAuthorRepair(control.signal)) return;
             foremanActionRequested = this.reportSignal(unit, claimed, program.escalation, "script", owner.token, outputIds);
             return null;
           }

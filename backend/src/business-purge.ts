@@ -96,6 +96,7 @@ function deletions(dialect: SqlDialect | undefined): Deletion[] {
     ["operator_skill_attempt_uses", unitRunOwned],
     ["operator_skill_tool_calls", unitRunOwned],
     ["supervision_events", unitRunOwned],
+    ["script_repair_claims", unitRunOwned],
     ["supervised_work", unitRunOwned],
     ["operator_program_files", unitRunOwned],
     ["operator_programs", unitRunOwned],

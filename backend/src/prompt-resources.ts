@@ -196,48 +196,49 @@ import p193 from "../../prompts/management/resource.signal-unavailable.yaml" wit
 import p194 from "../../prompts/management/resource.target-unavailable.yaml" with { type: "text" };
 import p195 from "../../prompts/manifest.yaml" with { type: "text" };
 import p196 from "../../prompts/operator/already-delivered.yaml" with { type: "text" };
-import p197 from "../../prompts/operator/choose.yaml" with { type: "text" };
-import p198 from "../../prompts/operator/complete.yaml" with { type: "text" };
-import p199 from "../../prompts/operator/contract.yaml" with { type: "text" };
-import p200 from "../../prompts/operator/developerContract.yaml" with { type: "text" };
-import p201 from "../../prompts/operator/developerTask.yaml" with { type: "text" };
-import p202 from "../../prompts/operator/diagnose.yaml" with { type: "text" };
-import p203 from "../../prompts/operator/experience.yaml" with { type: "text" };
-import p204 from "../../prompts/operator/inputs.yaml" with { type: "text" };
-import p205 from "../../prompts/operator/invalid-login.yaml" with { type: "text" };
-import p206 from "../../prompts/operator/invalid-signal.yaml" with { type: "text" };
-import p207 from "../../prompts/operator/kernelBound.yaml" with { type: "text" };
-import p208 from "../../prompts/operator/kernelUnbound.yaml" with { type: "text" };
-import p209 from "../../prompts/operator/login-machine.yaml" with { type: "text" };
-import p210 from "../../prompts/operator/machine-account.yaml" with { type: "text" };
-import p211 from "../../prompts/operator/machine-binding.yaml" with { type: "text" };
-import p212 from "../../prompts/operator/machine-help.yaml" with { type: "text" };
-import p213 from "../../prompts/operator/machine-products.yaml" with { type: "text" };
-import p214 from "../../prompts/operator/machine-publish.yaml" with { type: "text" };
-import p215 from "../../prompts/operator/machine-runtime.yaml" with { type: "text" };
-import p216 from "../../prompts/operator/outputGate.yaml" with { type: "text" };
-import p217 from "../../prompts/operator/permissionFeedback.yaml" with { type: "text" };
-import p218 from "../../prompts/operator/pinned.yaml" with { type: "text" };
-import p219 from "../../prompts/operator/prepare-script.yaml" with { type: "text" };
-import p220 from "../../prompts/operator/program-blocked.yaml" with { type: "text" };
-import p221 from "../../prompts/operator/program-invalid.yaml" with { type: "text" };
-import p222 from "../../prompts/operator/receipts-missing.yaml" with { type: "text" };
-import p223 from "../../prompts/operator/received.yaml" with { type: "text" };
-import p224 from "../../prompts/operator/repair-required.yaml" with { type: "text" };
-import p225 from "../../prompts/operator/requirements.yaml" with { type: "text" };
-import p226 from "../../prompts/operator/resume.yaml" with { type: "text" };
-import p227 from "../../prompts/operator/review-rejected.yaml" with { type: "text" };
-import p228 from "../../prompts/operator/script-repair.yaml" with { type: "text" };
-import p229 from "../../prompts/operator/script-required.yaml" with { type: "text" };
-import p230 from "../../prompts/operator/skillTrial.yaml" with { type: "text" };
-import p231 from "../../prompts/operator/stage.yaml" with { type: "text" };
-import p232 from "../../prompts/operator/task-layout.yaml" with { type: "text" };
-import p233 from "../../prompts/operator/task.yaml" with { type: "text" };
-import p234 from "../../prompts/shared/a2a.yaml" with { type: "text" };
-import p235 from "../../prompts/shared/continue.yaml" with { type: "text" };
-import p236 from "../../prompts/shared/harness.yaml" with { type: "text" };
-import p237 from "../../prompts/shared/run-already-rebuilt.yaml" with { type: "text" };
-import p238 from "../../prompts/shared/work-contract.yaml" with { type: "text" };
+import p197 from "../../prompts/operator/author-repair.yaml" with { type: "text" };
+import p198 from "../../prompts/operator/choose.yaml" with { type: "text" };
+import p199 from "../../prompts/operator/complete.yaml" with { type: "text" };
+import p200 from "../../prompts/operator/contract.yaml" with { type: "text" };
+import p201 from "../../prompts/operator/developerContract.yaml" with { type: "text" };
+import p202 from "../../prompts/operator/developerTask.yaml" with { type: "text" };
+import p203 from "../../prompts/operator/diagnose.yaml" with { type: "text" };
+import p204 from "../../prompts/operator/experience.yaml" with { type: "text" };
+import p205 from "../../prompts/operator/inputs.yaml" with { type: "text" };
+import p206 from "../../prompts/operator/invalid-login.yaml" with { type: "text" };
+import p207 from "../../prompts/operator/invalid-signal.yaml" with { type: "text" };
+import p208 from "../../prompts/operator/kernelBound.yaml" with { type: "text" };
+import p209 from "../../prompts/operator/kernelUnbound.yaml" with { type: "text" };
+import p210 from "../../prompts/operator/login-machine.yaml" with { type: "text" };
+import p211 from "../../prompts/operator/machine-account.yaml" with { type: "text" };
+import p212 from "../../prompts/operator/machine-binding.yaml" with { type: "text" };
+import p213 from "../../prompts/operator/machine-help.yaml" with { type: "text" };
+import p214 from "../../prompts/operator/machine-products.yaml" with { type: "text" };
+import p215 from "../../prompts/operator/machine-publish.yaml" with { type: "text" };
+import p216 from "../../prompts/operator/machine-runtime.yaml" with { type: "text" };
+import p217 from "../../prompts/operator/outputGate.yaml" with { type: "text" };
+import p218 from "../../prompts/operator/permissionFeedback.yaml" with { type: "text" };
+import p219 from "../../prompts/operator/pinned.yaml" with { type: "text" };
+import p220 from "../../prompts/operator/prepare-script.yaml" with { type: "text" };
+import p221 from "../../prompts/operator/program-blocked.yaml" with { type: "text" };
+import p222 from "../../prompts/operator/program-invalid.yaml" with { type: "text" };
+import p223 from "../../prompts/operator/receipts-missing.yaml" with { type: "text" };
+import p224 from "../../prompts/operator/received.yaml" with { type: "text" };
+import p225 from "../../prompts/operator/repair-required.yaml" with { type: "text" };
+import p226 from "../../prompts/operator/requirements.yaml" with { type: "text" };
+import p227 from "../../prompts/operator/resume.yaml" with { type: "text" };
+import p228 from "../../prompts/operator/review-rejected.yaml" with { type: "text" };
+import p229 from "../../prompts/operator/script-repair.yaml" with { type: "text" };
+import p230 from "../../prompts/operator/script-required.yaml" with { type: "text" };
+import p231 from "../../prompts/operator/skillTrial.yaml" with { type: "text" };
+import p232 from "../../prompts/operator/stage.yaml" with { type: "text" };
+import p233 from "../../prompts/operator/task-layout.yaml" with { type: "text" };
+import p234 from "../../prompts/operator/task.yaml" with { type: "text" };
+import p235 from "../../prompts/shared/a2a.yaml" with { type: "text" };
+import p236 from "../../prompts/shared/continue.yaml" with { type: "text" };
+import p237 from "../../prompts/shared/harness.yaml" with { type: "text" };
+import p238 from "../../prompts/shared/run-already-rebuilt.yaml" with { type: "text" };
+import p239 from "../../prompts/shared/work-contract.yaml" with { type: "text" };
 export const promptResources: Record<string, string> = {
   "prompts/auxiliary/archive-review.yaml": p0,
   "prompts/auxiliary/change-review-mailbox.yaml": p1,
@@ -436,46 +437,47 @@ export const promptResources: Record<string, string> = {
   "prompts/management/resource.target-unavailable.yaml": p194,
   "prompts/manifest.yaml": p195,
   "prompts/operator/already-delivered.yaml": p196,
-  "prompts/operator/choose.yaml": p197,
-  "prompts/operator/complete.yaml": p198,
-  "prompts/operator/contract.yaml": p199,
-  "prompts/operator/developerContract.yaml": p200,
-  "prompts/operator/developerTask.yaml": p201,
-  "prompts/operator/diagnose.yaml": p202,
-  "prompts/operator/experience.yaml": p203,
-  "prompts/operator/inputs.yaml": p204,
-  "prompts/operator/invalid-login.yaml": p205,
-  "prompts/operator/invalid-signal.yaml": p206,
-  "prompts/operator/kernelBound.yaml": p207,
-  "prompts/operator/kernelUnbound.yaml": p208,
-  "prompts/operator/login-machine.yaml": p209,
-  "prompts/operator/machine-account.yaml": p210,
-  "prompts/operator/machine-binding.yaml": p211,
-  "prompts/operator/machine-help.yaml": p212,
-  "prompts/operator/machine-products.yaml": p213,
-  "prompts/operator/machine-publish.yaml": p214,
-  "prompts/operator/machine-runtime.yaml": p215,
-  "prompts/operator/outputGate.yaml": p216,
-  "prompts/operator/permissionFeedback.yaml": p217,
-  "prompts/operator/pinned.yaml": p218,
-  "prompts/operator/prepare-script.yaml": p219,
-  "prompts/operator/program-blocked.yaml": p220,
-  "prompts/operator/program-invalid.yaml": p221,
-  "prompts/operator/receipts-missing.yaml": p222,
-  "prompts/operator/received.yaml": p223,
-  "prompts/operator/repair-required.yaml": p224,
-  "prompts/operator/requirements.yaml": p225,
-  "prompts/operator/resume.yaml": p226,
-  "prompts/operator/review-rejected.yaml": p227,
-  "prompts/operator/script-repair.yaml": p228,
-  "prompts/operator/script-required.yaml": p229,
-  "prompts/operator/skillTrial.yaml": p230,
-  "prompts/operator/stage.yaml": p231,
-  "prompts/operator/task-layout.yaml": p232,
-  "prompts/operator/task.yaml": p233,
-  "prompts/shared/a2a.yaml": p234,
-  "prompts/shared/continue.yaml": p235,
-  "prompts/shared/harness.yaml": p236,
-  "prompts/shared/run-already-rebuilt.yaml": p237,
-  "prompts/shared/work-contract.yaml": p238,
+  "prompts/operator/author-repair.yaml": p197,
+  "prompts/operator/choose.yaml": p198,
+  "prompts/operator/complete.yaml": p199,
+  "prompts/operator/contract.yaml": p200,
+  "prompts/operator/developerContract.yaml": p201,
+  "prompts/operator/developerTask.yaml": p202,
+  "prompts/operator/diagnose.yaml": p203,
+  "prompts/operator/experience.yaml": p204,
+  "prompts/operator/inputs.yaml": p205,
+  "prompts/operator/invalid-login.yaml": p206,
+  "prompts/operator/invalid-signal.yaml": p207,
+  "prompts/operator/kernelBound.yaml": p208,
+  "prompts/operator/kernelUnbound.yaml": p209,
+  "prompts/operator/login-machine.yaml": p210,
+  "prompts/operator/machine-account.yaml": p211,
+  "prompts/operator/machine-binding.yaml": p212,
+  "prompts/operator/machine-help.yaml": p213,
+  "prompts/operator/machine-products.yaml": p214,
+  "prompts/operator/machine-publish.yaml": p215,
+  "prompts/operator/machine-runtime.yaml": p216,
+  "prompts/operator/outputGate.yaml": p217,
+  "prompts/operator/permissionFeedback.yaml": p218,
+  "prompts/operator/pinned.yaml": p219,
+  "prompts/operator/prepare-script.yaml": p220,
+  "prompts/operator/program-blocked.yaml": p221,
+  "prompts/operator/program-invalid.yaml": p222,
+  "prompts/operator/receipts-missing.yaml": p223,
+  "prompts/operator/received.yaml": p224,
+  "prompts/operator/repair-required.yaml": p225,
+  "prompts/operator/requirements.yaml": p226,
+  "prompts/operator/resume.yaml": p227,
+  "prompts/operator/review-rejected.yaml": p228,
+  "prompts/operator/script-repair.yaml": p229,
+  "prompts/operator/script-required.yaml": p230,
+  "prompts/operator/skillTrial.yaml": p231,
+  "prompts/operator/stage.yaml": p232,
+  "prompts/operator/task-layout.yaml": p233,
+  "prompts/operator/task.yaml": p234,
+  "prompts/shared/a2a.yaml": p235,
+  "prompts/shared/continue.yaml": p236,
+  "prompts/shared/harness.yaml": p237,
+  "prompts/shared/run-already-rebuilt.yaml": p238,
+  "prompts/shared/work-contract.yaml": p239,
 };

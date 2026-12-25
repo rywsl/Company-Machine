@@ -263,6 +263,7 @@ test("managed script decisions cover every frame and reject missing, overlapping
   const ctx = { businessSystemId:"business", unitId:"op", runId:"r", unitRunId:"u", attempt:1 };
   const origin = { context:ctx, entry:"a.ts", codeDigest:"d", entryDigest:"e", contextRef:"c", sourceVersion:"v", originId:"o" };
   expect(decideScriptExit(ctx,origin,"fault",0,0).action).toBe("repair");
+  expect(decideScriptExit({...ctx,businessSystemId:"foreign"},origin,"fault",0,0)).toMatchObject({action:"hold",responsible:"foreman"});
   expect(decideScriptExit({...ctx, attempt:2},origin,"fault",0,0).action).toBe("dispatch");
   expect(decideScriptExit({...ctx, unitId:"op-B"},origin,"fault",0,0).action).toBe("dispatch");
   expect(decideScriptExit(ctx,undefined,"transient",0,0).action).toBe("hold");
@@ -375,4 +376,140 @@ test("an independent promoted trial discharges only the matching script repair o
       expect(JSON.parse(evidence!.evidence)).toMatchObject({versionId:revision,trial:independent.unitRunId});
     } finally {await f.close();}
   }
+});
+
+async function reuseProgram(mode:"sync"|"async", outcome:"submit"|"decline"|"expired"|"revoked",adopt=false) {
+  const f=await setup(mode,['if(input.seed===41) script.finish({status:"completed",result:1}); else script.finish({status:"needs_agent",reason:"unknown_dialog"});']);
+  const {store,skills}=f;
+  const db=store.db;
+  let worker:OperatorCoordinator|AsyncOperatorCoordinator|undefined;
+  try {
+    await f.dispatch();
+    const original=await f.snapshot();
+    const historical=await f.row();
+    const origin=await skills.scriptOrigin(f.scope,original.versionId,"main.ts");
+    expect(origin?.context).toEqual(f.scope);
+    let consumerId=f.scope.unitId;
+    if(adopt) {
+      const originalUnit=(await store.getBusinessUnit(f.scope.unitId))!;
+      const target=await store.createBusinessUnit({id:"consumer",businessSystemId:f.scope.businessSystemId,
+        projectId:originalUnit.projectId,kind:"operator",name:"Consumer",status:"ready",metadata:{}});
+      consumerId=target.id;
+      const now=store.timestamp();
+      const independent={...f.scope,runId:"first-review",unitRunId:"first-review"};
+      await db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,attempt,created_at,updated_at) VALUES(?,?,?,'running',1,?,?)")
+        .run(independent.unitRunId,independent.runId,independent.unitId,now,now);
+      await skills.select(independent,false);
+      await skills.recordScriptUse(independent,original.versionId,"main.ts",true);
+      await db.query("INSERT INTO operator_programs(unit_run_id,attempt,revision,status,updated_at,snapshot) VALUES(?,1,1,'completed',?,?)")
+        .run(independent.unitRunId,now,"first-review");
+      await db.query("UPDATE unit_runs SET status='completed',outputs=?,accepted_output_contract=? WHERE id=?")
+        .run('["artifact://first-trial"]',"accepted",independent.unitRunId);
+      await skills.finish(independent);
+      await skills.publish(f.scope,original.versionId,f.scope.businessSystemId);
+    }
+    const run=store instanceof SqliteStore ? store.createBusinessRun(f.scope.businessSystemId)! :
+      await store.createBusinessRun({businessSystemId:f.scope.businessSystemId});
+    const unit=(await store.listUnitRuns(run.id)).find(u=>u.unitId===consumerId)!;
+    if(adopt) await db.query("UPDATE unit_runs SET status='completed' WHERE run_id=? AND unit_id=?").run(run.id,f.scope.unitId);
+    let attempts=0;
+    const observations:unknown[]=[];
+    const spawn:OfficialSpawn=async(argv,options)=>{
+      const index=attempts++;
+      const send=(op:string,args:Record<string,unknown>)=>request(op,args,{ctl:options.operatorMailbox!,pollIntervalMs:5,timeoutMs:4000});
+      if (!index) {
+        if (outcome==="revoked") {
+          const table=store instanceof SqliteStore?"operator_binding_snapshots":"async_unit_execution";
+          await db.query("DELETE FROM "+table+" WHERE unit_run_id=?").run(f.scope.unitRunId);
+        }
+        const versionId=adopt ? ((await send("operator.skill.adopt",{versionId:original.versionId})).result as {versionId:string}).versionId : original.versionId;
+        const result=await send("operator.script.start",{requestId:"reuse",versionId,input:{seed:99,private:"never-copy-this"}});
+        observations.push(result.ok);
+      } else {
+        observations.push(argv.join(" ").includes(origin!.contextRef),argv.join(" ").includes("never-copy-this"));
+        observations.push((await send("machine.call",{})).ok,(await send("operator.script.start",{})).ok);
+        if(outcome==="expired") {
+          await db.query("UPDATE supervised_work SET next_wake_at='2000-01-01T00:00:00.000Z' WHERE unit_run_id=?").run(unit.id);
+          const {recoverLocalRepairs}=await import("../src/machine-supervision");
+          if(store instanceof SqliteStore)recoverLocalRepairs(store.db,store.timestamp(),msg=>store.enqueueForemanTalk(msg).envelope.id);
+          else await store.recoverScriptRepairs();
+        }
+        const result=outcome==="decline" ? await send("operator.signal",{kind:"blocked",summary:"unable to repair"}) :
+          await send("operator.skill.save",files('script.finish({status:"completed",result:2});'));
+        observations.push(result.ok);
+      }
+      return {stdout:new Response('{"type":"turn.completed"}\n').body!,kill(){}};
+    };
+    worker=store instanceof SqliteStore?new OperatorCoordinator({store,skills,events:new EventBus(store),spawn}):
+      new AsyncOperatorCoordinator({store,skills,spawn});
+    await worker.dispatch(run.id,unit.id);
+    const work=await db.query("SELECT * FROM supervised_work WHERE unit_run_id=?").get(unit.id);
+    const events=await db.query<{event_type:string,evidence:string}>("SELECT event_type,evidence FROM supervision_events WHERE unit_run_id=? ORDER BY revision").all(unit.id);
+    const current=await store.getUnitRun(run.id,unit.id);
+    expect({mode,outcome,attempts,observations,events,current,work}).toMatchObject({
+      attempts:outcome==="revoked"?1:2,
+      observations:outcome==="revoked"?[true]:[true,true,false,false,false,outcome!=="expired"],
+      work:outcome==="submit"?{phase:"verifying",owner_role:"operator",context_ref:origin!.contextRef}:{phase:"escalated",owner_role:"foreman"},
+      current:{status:"waiting_resources"},
+    });
+    expect(await db.query("SELECT * FROM script_repair_claims").all()).toHaveLength(0);
+    expect(await f.row()).toEqual(historical);
+    expect((await f.snapshot()).versionId).toBe(original.versionId);
+    if(outcome==="submit") {
+      expect(current?.error).toBe("waiting-script-repair");
+      expect(events.map(e=>e.event_type)).toEqual(["boundary_exit","author_claimed","author_started","replacement"]);
+      const revision=JSON.parse(events.at(-1)!.evidence).replacement;
+      const repaired=await db.query("SELECT source_unit_run_id,source_attempt FROM operator_skill_versions WHERE id=?").get(revision);
+      expect(repaired).toEqual({source_unit_run_id:f.scope.unitRunId,source_attempt:1});
+      expect(await db.query("SELECT * FROM operator_foreman_signals WHERE unit_run_id=?").all(unit.id)).toHaveLength(0);
+      expect((await skills.list(f.scope)).versions.find(v=>v.id===revision)?.document.authorship).toMatchObject({context:origin!.contextRef,repair:work.id});
+      const independent={...f.scope,runId:"review",unitRunId:"review"};
+      const now=store.timestamp();
+      await db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,attempt,created_at,updated_at) VALUES(?,?,?,'running',1,?,?)")
+        .run(independent.unitRunId,independent.runId,independent.unitId,now,now);
+      expect(await skills.select(independent,false)).toMatchObject([{trial:true,version:{id:revision}}]);
+      await skills.recordScriptUse(independent,revision,"main.ts",true);
+      await db.query("INSERT INTO operator_programs(unit_run_id,attempt,revision,status,updated_at,snapshot) VALUES(?,1,1,'completed',?,?)")
+        .run(independent.unitRunId,now,"review");
+      await db.query("UPDATE unit_runs SET status='completed',outputs=?,accepted_output_contract=? WHERE id=?")
+        .run('["artifact://trial-product"]',"accepted",independent.unitRunId);
+      await skills.finish(independent);
+      if (adopt) {
+        const consumer={...f.scope,unitId:consumerId,runId:run.id,unitRunId:unit.id};
+        await expect(skills.scriptOrigin(consumer,revision,"main.ts")).rejects.toThrow("OPERATOR_SKILL_VERSION_UNAVAILABLE");
+        await skills.publish(f.scope,revision,f.scope.businessSystemId);
+      }
+      await db.query("UPDATE supervised_work SET next_wake_at=? WHERE unit_run_id=?").run(now,unit.id);
+      const { recoverLocalRepairs }=await import("../src/machine-supervision");
+      if (store instanceof SqliteStore) recoverLocalRepairs(store.db,store.timestamp(),()=>{throw Error("unexpected escalation");});
+      else await store.recoverScriptRepairs();
+      expect(await store.getUnitRun(run.id,unit.id)).toMatchObject({status:"queued",attempt:1});
+      await worker.dispatch(run.id,unit.id);
+      const p=await db.query<{snapshot:string}>("SELECT snapshot FROM operator_programs WHERE unit_run_id=?").get(unit.id);
+      const result=JSON.parse(new TextDecoder().decode(await skills.blob.get(p!.snapshot)));
+      expect({mode,result,current:await store.getUnitRun(run.id,unit.id),attempts}).toMatchObject({attempts:2,
+        result:{status:"completed",...(!adopt && {versionId:revision}),interventions:1,result:2,input:{seed:99}},current:{status:"completed",attempt:1}});
+      const consumer={...f.scope,unitId:consumerId,runId:run.id,unitRunId:unit.id};
+      expect(await skills.scriptOrigin(consumer,result.versionId,"main.ts")).toMatchObject({context:f.scope,sourceVersion:revision});
+      expect(await f.row()).toEqual(historical);
+    } else {
+      expect((await skills.list(f.scope)).versions).toHaveLength(1);
+      if (outcome!=="expired") expect(events.at(-1)?.event_type).toBe("author_unavailable");
+    }
+    return events;
+  } finally {await worker?.close();await f.close();}
+}
+
+test("reused scripts rebuild the exact author context without consumer powers on both stores",{timeout:40000},async()=>{
+  for(const mode of ["sync","async"] as const) await reuseProgram(mode,"submit");
+});
+test("a declined, expired or unprovable author escalates once and cannot publish a late repair",{timeout:80000},async()=>{
+  for(const mode of ["sync","async"] as const) for(const outcome of ["decline","expired","revoked"] as const) {
+    const events=await reuseProgram(mode,outcome);
+    if (outcome==="decline") expect(JSON.parse(events.at(-1)!.evidence).reason).toBe("author_declined");
+  }
+});
+
+test("an adopting Operator returns to its own attempt after the actual author repairs and republishes",{timeout:40000},async()=>{
+  for(const mode of ["sync","async"] as const) await reuseProgram(mode,"submit",true);
 });
