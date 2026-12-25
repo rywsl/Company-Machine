@@ -159,7 +159,7 @@ test("login observer reports installation errors and removes partially installed
   expect(f.calls.at(-1)?.method).toBe("Runtime.removeBinding");
 });
 
-const executable = process.env.MAO_TEST_CHROME;
+const executable = process.env.MAO_ACCEPTANCE_CHROME ?? process.env.MAO_TEST_CHROME;
 if (executable && existsSync(executable)) {
   test("real Chrome login bindings survive redirects and reloads with Runtime events disabled", { timeout: 35_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-login-observer-"));

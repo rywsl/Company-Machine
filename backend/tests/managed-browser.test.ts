@@ -539,14 +539,15 @@ test("scoped authorization preview survives an unbounded web deadline and fences
 });
 
 const installedChrome = process.env.MAO_TEST_CHROME;
-if (installedChrome && existsSync(installedChrome)) {
+const cdpChrome = process.env.MAO_ACCEPTANCE_CHROME ?? installedChrome;
+if (cdpChrome && existsSync(cdpChrome)) {
   test("managed browser connects to a local CDP Chrome and detaches without closing it", { timeout: 40_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-browser-cdp-"));
     const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("reserved") });
     const port = reservation.port;
     reservation.stop(true);
     const endpoint = `http://127.0.0.1:${port}`;
-    const external = Bun.spawn([installedChrome, "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`,
+    const external = Bun.spawn([cdpChrome, "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`,
       `--user-data-dir=${join(root, "external-profile")}`, "--no-first-run", "--no-default-browser-check", "--headless=new", "about:blank"],
     { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
     let browser: ManagedBrowser | undefined;
@@ -576,6 +577,9 @@ if (installedChrome && existsSync(installedChrome)) {
     }
   });
 
+}
+
+if (installedChrome && existsSync(installedChrome)) {
   // This case starts Chrome three times, with a fresh profile each time.
   test("real local Chrome probes its version, enforces a pin and prints with separate profiles", { timeout: 100_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-local-chrome-"));

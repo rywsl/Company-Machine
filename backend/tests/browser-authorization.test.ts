@@ -1107,7 +1107,8 @@ for (const matched of [false,true]) test(`admin confirms a live business tab ${m
   }
 });
 
-if (process.env.MAO_TEST_CHROME) {
+const acceptanceChrome = process.env.MAO_ACCEPTANCE_CHROME ?? process.env.MAO_TEST_CHROME;
+if (acceptanceChrome) {
   test("real Chrome confirms a web authorization after a full-page login redirect and a delayed marker", { timeout: 60_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-browser-cross-page-"));
     const store = new SqliteStore(":memory:", ":memory:");
@@ -1136,7 +1137,7 @@ if (process.env.MAO_TEST_CHROME) {
     });
     const origin = site.url.origin;
     const project = store.createIntake({ name: "Cross page authorization", skip_default_units: true });
-    const browser = new ManagedBrowser({ root, executable: process.env.MAO_TEST_CHROME, allowLoopback: true });
+    const browser = new ManagedBrowser({ root, executable: acceptanceChrome, allowLoopback: true });
     let auth: BrowserAuthorizations | undefined;
     try {
       browser.setEnabled(true);
