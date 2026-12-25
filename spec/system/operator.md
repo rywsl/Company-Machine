@@ -129,6 +129,8 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 平台从已固定版本或本次尝试自行保存的草稿加载程序，核验内容摘要。运行时先确认领取权再提交快照，更新时复查版本号和领取权。等待会释放脚本进程，保留定时唤醒与运行领取权。服务重启或暂停后重读原程序、已确认断点和同一尝试的 Machine 回执。相同版本和参数可复用上次进度，修复后的程序用 `resumeFrom` 明确标识兼容的前一个脚本。程序对可能重复的操作须用稳定请求标识核对回执。
 
+[脚本边界证明](../mrl/machine/ScriptBoundary.lean) 对默认策略的有限域校验唯一性、责任约束、重试条件和预算。每次验收独立枚举全部输入并比对规则实际返回值、运行时表和证明中的决策表。指定 `LEAN_EXE` 时还运行 Lean 内核，并检验将未知效果改为重试的错误策略无法通过。定理以来源分类、计数器和效果状态可信为前提，不涵盖取证、派单活性或实际外部副作用。
+
 托管程序默认边界由 [MRL 规则](../mrl/machine/script-boundary.mrl) 和独立宿主合同共同决定。对来源、触发类型和两类剩余次数的 48 种组合校验唯一结果。来源未确认、策略版本变动或回执未决，均不允许自动继续。运行前和处理结果时复查未决调用。脚本报告的等待原因仅有 rate_limit、timeout、temporary_unavailable 和 dependency_unavailable 可自动退避，单次提示超过 15 分钟则交由责任方处理。累计两次介入后再次越界交厂长复核，变换错误名不会清空同一尝试的介入计数。
 
 程序断点、越界事件和维修义务在同一事务登记。当前编写尝试可在 300 秒内提交修订。其他来源另记原作者及上下文，交厂长协调，不能在采用者会话冒充作者。未决回执只待核对。超期从工位升级厂长，厂长超期后转隔离复查，定时检查不反复发送新消息。业务完成不直接清偿缺陷。核销当前尝试提交的替代修订须在复查时有不同尝试、相同工位和入口、改变的代码、受管程序成功及业务验收产生的独立晋升证据。诊断数据不包含原作者的私有脚本输入或检查点。
@@ -162,6 +164,7 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/machine-proof.test.ts#the shipped Lean decision table is exactly the one evaluated and dispatched by MAO`
 - 验收：`backend/tests/operator-program.test.ts#an independent promoted trial discharges only the matching script repair on both stores`
 
 - 验收：`backend/tests/operator-program.test.ts#managed script decisions cover every frame and reject missing, overlapping and unsafe branches`
