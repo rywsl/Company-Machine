@@ -830,7 +830,7 @@ if (installedChrome && existsSync(installedChrome)) {
       await expect(visual.check()).rejects.toMatchObject({code:"BROWSER_VISUAL_ACCESS_ENDED"});
       await expect(browser.capture(a.id, tab.id)).rejects.toMatchObject({code:"BROWSER_VISUAL_ACCESS_ENDED"});
       await expect(browser.claim(a.id, tab.id, owner)).rejects.toMatchObject({code:"BROWSER_VISUAL_ACCESS_ENDED"});
-      await expect(browser.perform(a.id, tab.id, resumed.token, {type:"snapshot"})).rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
+      await expect(browser.perform(a.id, tab.id, resumed.token, {type:"snapshot"})).rejects.toMatchObject({code:"BROWSER_VISUAL_ACCESS_ENDED"});
       expect((await browser.observe(a.id,tab.id,{origin,selector:"#signedIn"})).matches).toBe(true);
       const scopedLease = await browser.claim(a.id,tab.id,{kind:"human",id:"scoped-owner"},true,"scoped-view");
       await expect(browser.claim(a.id,tab.id,{kind:"human",id:"scoped-owner"},true,"scoped-peer"))
