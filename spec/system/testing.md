@@ -22,6 +22,7 @@
 - 实现：`tools/prompt-index.ts#syncPromptFiles`
 - 实现：`tools/mrl-conformance.ts#runMrlConformance`
 - 实现：`tools/test-windows.ts#testProcessWindowPolicy`
+- 实现：`tools/acceptance-paths.ts#exactBunTestPath`
 
 ## 3. 接口
 
@@ -37,7 +38,7 @@
 
 文档、模块策略、提示词与界面文案检查使用前端工作区的 TypeScript 7 原生编译器。检查通过异步接口读取语法树和符号，等待全部诊断完成后释放编译器。安装依赖时须保留当前平台的 TypeScript 二进制包。
 
-1. 检查组件、手册、MRL 诊断与标准库、Factory Profile 输入关系、测试清单。根目录只保留英文首页 `README.md`，各翻译版位于 `docs/README_<语言代码>.md`。所有首页都检查本地链接和 Bun 版本。按目录收集验收文件，不从文档中拼接待执行命令。
+1. 检查组件、手册、MRL 诊断与标准库、Factory Profile 输入关系、测试清单。根目录只保留英文首页 `README.md`，各翻译版位于 `docs/README_<语言代码>.md`。所有首页都检查本地链接和 Bun 版本。按目录收集验收文件，使用仓库根相对的显式文件路径交给 Bun，避免按名称筛选命中 `output` 内的旧副本。不从文档中拼接待执行命令。
 2. 分片运行验收，合并 JUnit，检查绑定用例真实通过。启动分片前为无头浏览器用例定位 `MAO_TEST_CHROME`、系统浏览器或已核验的本机缓存，未找到则提前报错。仅显式传入 `MAO_TEST_CHROME` 时同时启用额外的有界面桌面授权用例。这项要求仅用于仓库验收。Windows 测试子进程默认隐藏独立控制台窗口，CrossDesk 原生窗口夹具仍保持可见。`test-windows` 的静态门禁会拒绝测试源码中未明确设置 `windowsHide: true` 的 Node `child_process` 调用，防止新增测试绕过策略。验收分片中每个用例默认限时 15 秒，以容纳并行归档与恢复的磁盘开销。用例显式指定的时限优先。`tests/fakes` 提供转录、校验器与上游替身。Machine 产物验收覆盖直接写入被拒、授权、来源证明、重试及私有修订。
 3. 完整校验还执行 `bun test ./tools/`、MRL 一致性数据与内核规则触发检查、后端类型检查、Web 回归、前端类型和发布构建。工具目录含文档与代码策略回归、SQLite 兼容性和缺失 PostgreSQL 配置时的拒绝测试。新增标准函数、诊断或规则必须同步更新语言资料与覆盖证据。
 4. 异步业务迁移检查引用重映射、文件授权、失败回滚、凭据重新配置与历史运行隔离。真实 SQL 环境另见[兼容性验收](sql-compatibility.md)。
@@ -72,7 +73,7 @@
 
 | 文件 | 验证 |
 |---|---|
-| `backend/tests/test-windows.test.ts` | Windows 子进程隐藏控制台的策略，同时保留 CrossDesk 原生窗口夹具的可见性 |
+| `backend/tests/test-windows.test.ts` | Windows 子进程隐藏控制台的策略、Node 调用静态门禁、精确验收路径，同时保留 CrossDesk 原生窗口夹具的可见性 |
 | `backend/tests/a2a-client.test.ts` | 外部 Agent 客户端的收发、句柄归属、协议与网络限制 |
 | `backend/tests/a2a-delegation.test.ts` | 两种控制面的外部委托核验与运行入库 |
 | `backend/tests/a2a-directory.test.ts` | 两台离线工厂的双向连接、凭据指纹和角色授权 |

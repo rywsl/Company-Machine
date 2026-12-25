@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { API } from "../frontend/typescript-api";
 import { runMrlConformance } from "./mrl-conformance";
 import { prepareAcceptanceGitFixture } from "./acceptance-git-fixture";
+import { exactBunTestPath } from "./acceptance-paths";
 import { acceptanceProblems, acceptanceRoots, activePolicyProblems, inspectSpecifications, parseAcceptanceReport } from "./spec-consistency";
 import { listFiles } from "../backend/mrl/factory/paths";
 
@@ -34,6 +35,7 @@ function reportProblems(problems: string[]): void {
 function acceptanceFiles(root: string): string[] {
   return acceptanceRoots.flatMap((directory) => listFiles(join(root, directory)))
     .filter((file) => file.endsWith(".test.ts"))
+    .map((file) => exactBunTestPath(root, file, acceptanceRoots))
     .sort();
 }
 
@@ -79,6 +81,7 @@ async function runAcceptanceShard(files: string[], report: string, json: boolean
     "--timeout=15000",
     "--reporter=junit",
     `--reporter-outfile=${report}`,
+    // The ./ prefix makes Bun run these exact files instead of treating bare paths as filename filters.
     ...files,
   ];
   const quiet = json;

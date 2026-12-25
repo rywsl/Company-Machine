@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, test } from "bun:test";
+import { exactBunTestPath } from "../../tools/acceptance-paths";
 import { testProcessWindowPolicy } from "../../tools/test-windows";
 
 test("Windows test processes hide console windows while the CrossDesk target remains visible", () => {
@@ -34,4 +35,13 @@ test("test sources cannot spawn Node child processes without an explicit hidden-
   expect(violations).toEqual([]);
   const unsafeFixture = ["import { spawn", "Sync } from \"node:child_process\"; spawn", "Sync(\"tool\", [], { stdio: \"inherit\" });"].join("");
   expect(testProcessWindowPolicy.unhiddenChildProcessCalls(unsafeFixture)).toHaveLength(1);
+});
+
+test("Bun acceptance uses exact repository-relative files and cannot select output copies", () => {
+  const root = "D:/workspace/mao";
+  const allowedRoots = ["backend/tests", "backend/runtime", "backend/mrl", "tests/fakes"];
+  expect(exactBunTestPath(root, "D:/workspace/mao/backend/tests/example.test.ts", allowedRoots))
+    .toBe("./backend/tests/example.test.ts");
+  expect(() => exactBunTestPath(root, "D:/workspace/mao/output/old/backend/tests/example.test.ts", allowedRoots))
+    .toThrow("Acceptance test path is outside the configured roots");
 });
