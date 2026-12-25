@@ -152,7 +152,7 @@ test("starts managed JavaScript ACP adapters under Bun without a Node executable
     writeFileSync(join(pkg, "child.js"), 'console.log(JSON.stringify([process.versions.bun, process.argv.slice(2), Bun.which("node"), process.env.MAO_TEST_WORKSPACE]))');
     writeFileSync(entry, `#!/usr/bin/env node
       import {spawnSync} from "node:child_process";
-      const child = spawnSync(process.execPath, [import.meta.dir + "/child.js", ...process.argv.slice(2)], { stdio: "inherit" });
+      const child = spawnSync(process.execPath, [import.meta.dir + "/child.js", ...process.argv.slice(2)], { stdio: "inherit", windowsHide: true });
       process.exitCode = child.status;`);
     for (const definition of officialHarnesses()) {
       const launch = managedAcpCommand(root, definition, {});

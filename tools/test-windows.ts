@@ -7,33 +7,60 @@ function commandOf(command: TestCommand): string[] | undefined {
   return Array.isArray(command) ? command : command.cmd;
 }
 
-function isVisibleDesktopFixture(command: TestCommand): boolean {
-  if (process.platform !== "win32") return false;
+function isVisibleDesktopFixture(command: TestCommand, platform = process.platform): boolean {
+  if (platform !== "win32") return false;
   const expected = process.env.MAO_CROSSDESK_TEST_WINDOW;
   const executable = commandOf(command)?.[0];
   return Boolean(expected && executable && resolve(expected).toLowerCase() === resolve(executable).toLowerCase());
 }
 
-function hideUnlessVisibleFixture(command: TestCommand, options?: TestProcessOptions): boolean {
-  const commandWindowsHide = Array.isArray(command) ? undefined : command.windowsHide;
-  return process.platform === "win32"
-    && options?.windowsHide === undefined
-    && commandWindowsHide === undefined
-    && !isVisibleDesktopFixture(command);
+function hideUnlessVisibleFixture(command: TestCommand, platform = process.platform): boolean {
+  return platform === "win32" && !isVisibleDesktopFixture(command, platform);
+}
+
+function withHiddenConsole(options: TestProcessOptions | undefined, platform = process.platform): TestProcessOptions | undefined {
+  return platform === "win32" ? { ...options, windowsHide: true } : options;
+}
+
+function unhiddenChildProcessCalls(source: string): string[] {
+  const imports = /import\s*\{([^}]+)\}\s*from\s*["'](?:node:)?child_process["']/g;
+  const violations: string[] = [];
+  const namedImports = new Set<number>();
+  for (const imported of source.matchAll(imports)) {
+    namedImports.add(imported.index!);
+    const bindings = imported[1]!.split(",").map(value => value.trim()).filter(Boolean);
+    for (const binding of bindings) {
+      const parts = binding.split(/\s+as\s+/);
+      const local = parts.at(-1)!.replace(/^type\s+/, "");
+      if (!/^(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)$/.test(parts[0]!.replace(/^type\s+/, ""))) continue;
+      const calls = new RegExp(`(?<![\\w$.])${local}\\s*\\(`, "g");
+      for (const call of source.matchAll(calls)) {
+        const start = call.index!;
+        const end = source.indexOf(";", start);
+        const statement = source.slice(start, end < 0 ? Math.min(source.length, start + 2000) : end);
+        if (!/windowsHide\s*:\s*true/.test(statement)) violations.push(`${local} call at offset ${start}`);
+      }
+    }
+  }
+  const directModuleAccess = /\b(?:import\s*(?:\(\s*["'](?:node:)?child_process["']\s*\)|[^;\n]{0,160}?["'](?:node:)?child_process["'])|require\s*\(\s*["'](?:node:)?child_process["']\s*\))/g;
+  for (const access of source.matchAll(directModuleAccess)) {
+    if (!namedImports.has(access.index!)) violations.push(`unsupported child_process access at offset ${access.index}`);
+  }
+  return violations;
 }
 
 const spawn = Bun.spawn.bind(Bun) as (...args: unknown[]) => ReturnType<typeof Bun.spawn>;
 Bun.spawn = ((command: TestCommand, options?: TestProcessOptions) => {
-  if (!hideUnlessVisibleFixture(command, options)) return spawn(command, options);
-  if (Array.isArray(command)) return spawn(command, { ...options, windowsHide: true });
+  if (!hideUnlessVisibleFixture(command)) return spawn(command, options);
+  if (Array.isArray(command)) return spawn(command, withHiddenConsole(options));
   return spawn({ ...command, windowsHide: true });
 }) as typeof Bun.spawn;
 
 const spawnSync = Bun.spawnSync.bind(Bun) as (...args: unknown[]) => ReturnType<typeof Bun.spawnSync>;
 Bun.spawnSync = ((command: TestCommand, options?: TestProcessOptions) => {
-  if (!hideUnlessVisibleFixture(command, options)) return spawnSync(command, options);
-  if (Array.isArray(command)) return spawnSync(command, { ...options, windowsHide: true });
+  if (!hideUnlessVisibleFixture(command)) return spawnSync(command, options);
+  if (Array.isArray(command)) return spawnSync(command, withHiddenConsole(options));
   return spawnSync({ ...command, windowsHide: true });
 }) as typeof Bun.spawnSync;
 
-export const testProcessWindowPolicy = { hideUnlessVisibleFixture };
+export const testProcessWindowPolicy = { hideUnlessVisibleFixture, withHiddenConsole, unhiddenChildProcessCalls };

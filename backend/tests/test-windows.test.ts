@@ -1,16 +1,37 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { expect, test } from "bun:test";
 import { testProcessWindowPolicy } from "../../tools/test-windows";
 
 test("Windows test processes hide console windows while the CrossDesk target remains visible", () => {
-  const platform = process.platform;
   const original = process.env.MAO_CROSSDESK_TEST_WINDOW;
   try {
     process.env.MAO_CROSSDESK_TEST_WINDOW = "D:/fixtures/crossdesk-window.exe";
-    expect(testProcessWindowPolicy.hideUnlessVisibleFixture(["bun", "test"], undefined)).toBe(platform === "win32");
-    expect(testProcessWindowPolicy.hideUnlessVisibleFixture(["D:/fixtures/CROSSDESK-WINDOW.exe"], undefined)).toBe(false);
-    expect(testProcessWindowPolicy.hideUnlessVisibleFixture(["bun", "test"], { windowsHide: false })).toBe(false);
+    expect(testProcessWindowPolicy.hideUnlessVisibleFixture(["bun", "test"], "win32")).toBe(true);
+    expect(testProcessWindowPolicy.hideUnlessVisibleFixture(["D:/fixtures/CROSSDESK-WINDOW.exe"], "win32")).toBe(false);
+    expect(testProcessWindowPolicy.hideUnlessVisibleFixture({ cmd: ["bun", "test"], windowsHide: false }, "win32")).toBe(true);
+    expect(testProcessWindowPolicy.withHiddenConsole({ windowsHide: false }, "win32")).toEqual({ windowsHide: true });
+    expect(testProcessWindowPolicy.withHiddenConsole(undefined, "linux")).toBeUndefined();
   } finally {
     if (original === undefined) delete process.env.MAO_CROSSDESK_TEST_WINDOW;
     else process.env.MAO_CROSSDESK_TEST_WINDOW = original;
   }
+});
+
+test("test sources cannot spawn Node child processes without an explicit hidden-console option", () => {
+  const root = resolve(import.meta.dir, "../..");
+  const files: string[] = [];
+  const collect = (directory: string) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) collect(path);
+      else if (entry.isFile() && entry.name.endsWith(".test.ts")) files.push(path);
+    }
+  };
+  for (const directory of ["backend/tests", "backend/runtime", "backend/mrl", "tests/fakes", "tools"]) collect(join(root, directory));
+  const violations = files.flatMap(path => testProcessWindowPolicy.unhiddenChildProcessCalls(readFileSync(path, "utf8"))
+    .map(call => `${path}: ${call}`));
+  expect(violations).toEqual([]);
+  const unsafeFixture = ["import { spawn", "Sync } from \"node:child_process\"; spawn", "Sync(\"tool\", [], { stdio: \"inherit\" });"].join("");
+  expect(testProcessWindowPolicy.unhiddenChildProcessCalls(unsafeFixture)).toHaveLength(1);
 });
