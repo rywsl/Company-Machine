@@ -1,7 +1,7 @@
 import { createPublicKey, verify } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { canonicalBytes, digestBytes, digestFileSync, randomUuid } from "./legacy/foundation";
+import { canonicalBytes, digestBytes, digestFileSync, randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { FactoryError } from "./legacy/errors";
 import { ManagedDatabase } from "./sqlite";
 
@@ -80,7 +80,8 @@ async function download(value: string, limit: number, signal: AbortSignal) {
 /** No network, identity, cache or host work happens until enable() is called. */
 export class CrossDeskRelease {
   private loading?: { cancel: AbortController; result: Promise<string> };
-  constructor(private settings: () => Settings,private readonly probe:Health=preflightHost) {}
+  constructor(private settings: () => Settings,private readonly probe:Health=preflightHost,
+    private readonly clock:Clock=new SystemClock()) {}
 
   enable(): Promise<string> {
     if (this.loading) return this.loading.result;
@@ -111,7 +112,7 @@ export class CrossDeskRelease {
     }
     if(Object.keys(channel).some(field=>!["sequence","expiresAt","fallbackDigest"].includes(field)) ||
       !Number.isSafeInteger(channel.sequence) || channel.sequence<1 || typeof channel.expiresAt!=="string" ||
-      !Number.isFinite(Date.parse(channel.expiresAt)) || Date.parse(channel.expiresAt)<=Date.now() ||
+      !Number.isFinite(Date.parse(channel.expiresAt)) || Date.parse(channel.expiresAt)<=this.clock.now().getTime() ||
       (channel.fallbackDigest!==undefined && !/^sha256:[0-9a-f]{64}$/.test(channel.fallbackDigest))) throw invalid();
     mkdirSync(cache,{recursive:true,mode:0o700});
     if(!lstatSync(cache).isDirectory())throw invalid();
@@ -133,7 +134,7 @@ export class CrossDeskRelease {
       };
       const save=(active?:Signed)=>{
         signal.throwIfAborted();
-        if(Date.parse(channel.expiresAt)<=Date.now())throw invalid();
+        if(Date.parse(channel.expiresAt)<=this.clock.now().getTime())throw invalid();
         db.transaction(()=>{
           const latest=load();
           if(latest?.manifest.digest===manifest.digest && active?.manifest.digest!==manifest.digest) {
