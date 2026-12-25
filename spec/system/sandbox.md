@@ -22,6 +22,8 @@
 - 实现：`backend/src/harness-sandbox.ts#prepareHarnessEgress`
 - 实现：`backend/src/legacy/sandbox.ts#LocalProvider`
 
+- 实现：`backend/runtime/local-supervision.ts#LocalSupervisor`
+
 ## 3. 接口
 
 `selectedContainerClient` 读取运行时设置并确定命令与连接，`selectedContainerProvider` 构造本机、Podman 或 Kiri 提供方。Registry 通过 `open、exec、close` 管理沙箱，可对已运行的实例调用 `attach`。官方 Harness 通过独立的启动参数与授权检查运行。`LocalProvider` 映射挂载、工作目录、环境和标准输入，按参数数组启动宿主子进程。
@@ -48,11 +50,16 @@
 6. 本机运行在同步和异步控制面使用相同的运行时选择，脚本 Operator、Machine 与 Web 服务使用本机执行。运行时选择持久化，切换时丢弃旧探测结果，保留容器配置。对本机覆盖下的 Harness 做连通性验证也不得擦除镜像。容器专属授权不能在宿主进程里伪装成已生效。
 7. 连续目标任务可选本机厂长，规划、Worker、评估分别使用独立临时目录。配置摘要区分本机与固定镜像。仅容器请求发送镜像拉取策略。原有目标授权、预算、来源和幂等约束继续生效。宿主执行不保证断网。
 
+8. Registry 本机常驻主命令通过独立监督进程启动。Windows 启动器在执行应用前加入专用 Job Object，监督器在关闭时检查活跃进程数为零。其他系统当前仅跟踪直接子进程，退出记录中的 remaining 为 null。历史记录缺失或监督器失联时不得补造存活和停止回执。普通本机作业的 reap 只回收当前提供方登记的指定尝试。
+
 ## 6. 错误
 
 非法规格或不安全挂载应在启动前失败。无可用受管出网能力时 Registry 报 `EGRESS_UNSUPPORTED`，Harness 可产生待处理的启动网络授权请求。无镜像却携带 Operator 沙箱授权时返回 `SANDBOX_GRANT_UNSUPPORTED`。无法附着已消失的实例时报告 `INSTANCE_LOST`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/legacy-instances.test.ts#local reattachment requires a live supervisor for the exact generation and stops owned descendants`
+- 验收：`backend/tests/legacy-instances.test.ts#local reaping is scoped to the owned job attempt and is idempotent`
 
 - 验收：`backend/tests/bun-runtime.test.ts#Bun runtime starts with prebuilt or missing Web assets without installing the browser driver`
 - 验收：`backend/tests/local-runtime.test.ts#fresh factories use local Bun and retain the selected provider across restarts on both stores`

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { ContainerProvider, RuntimeHealth, Sandbox, SandboxSpec } from "../../runtime/podman";
 import { spawnLoggedProcess, type LoggedProcess } from "../../runtime/process-logs";
+import { LocalSupervisor } from "../../runtime/local-supervision";
 import { FactoryError } from "./errors";
 import { SystemClock, type Clock } from "./foundation";
 import { startLocalSandboxEgress, type SandboxEgress, type StartSandboxForwarder } from "./sandbox-egress";
@@ -67,6 +68,7 @@ function mapping(spec: SandboxSpec): Array<[string, string]> {
 
 export class LocalProvider implements ContainerProvider {
   readonly name = "local";
+  private readonly active = new Map<string, Set<LocalSandboxImpl>>();
   constructor(readonly commands: LocalCommandMap = {}, private readonly startEgress?: StartSandboxForwarder, private readonly clock: Clock = new SystemClock()) {}
   buildRunArgv(spec: SandboxSpec): string[] { return Object.hasOwn(this.commands, spec.image) ? this.commands[spec.image] : []; }
   async ensureReady(): Promise<RuntimeHealth> {
@@ -83,38 +85,85 @@ export class LocalProvider implements ContainerProvider {
   async health(): Promise<RuntimeHealth> { return this.ensureReady(); }
   async open(spec: SandboxSpec): Promise<Sandbox> {
     const egress = await startLocalSandboxEgress(spec, this.startEgress);
-    try { return new LocalSandboxImpl(spec, this.commands, this.clock, egress); }
+    try {
+      const sandbox = new LocalSandboxImpl(spec, this.commands, this.clock, egress);
+      await sandbox.initialize(false);
+      return this.track(sandbox);
+    }
     catch (error) { await egress?.close(); throw error; }
   }
   async attach(spec: SandboxSpec): Promise<Sandbox> {
-    return new LocalSandboxImpl(spec, this.commands, this.clock, undefined, false);
+    if (!spec.localLaunch || spec.egressPlan || spec.network === "egress") {
+      throw new FactoryError("INSTANCE_UNCONFIRMED", "缺少可核实的本机监督记录或尚未恢复出网授权");
+    }
+    const sandbox = new LocalSandboxImpl(spec, this.commands, this.clock);
+    await sandbox.initialize(true);
+    return this.track(sandbox);
+  }
+  private track(sandbox: LocalSandboxImpl) {
+    const entries = this.active.get(sandbox.name) ?? new Set<LocalSandboxImpl>();
+    this.active.set(sandbox.name, entries);
+    entries.add(sandbox);
+    sandbox.onClosed = () => {
+      entries.delete(sandbox);
+      if (entries.size === 0) this.active.delete(sandbox.name);
+    };
+    return sandbox;
   }
   async resolveImage(image: string): Promise<string> { return image; }
   async prepareInjectVolume(_image: string, _volume: string): Promise<void> {}
   async removeVolume(_name: string): Promise<boolean> { return false; }
-  async reap(_jobId: string, _attempt: number): Promise<number> { return 0; }
+  async reap(jobId: string, attempt: number): Promise<number> {
+    const owned = [...(this.active.get(`mao-${jobId}-${attempt}`) ?? [])];
+    await Promise.all(owned.map(resource => resource.close()));
+    return owned.length;
+  }
 }
 
 class LocalSandboxImpl implements Sandbox {
   private readonly children = new Set<LoggedProcess>();
   private closing?: Promise<void>;
   private mainExited = false;
-  private readonly home = mkdtempSync(join(tmpdir(), "mao-local-"));
-  constructor(private readonly spec: SandboxSpec, private readonly commands: LocalCommandMap, private readonly clock: Clock, private readonly egress?: SandboxEgress, startMain = true) {
-    if (startMain && spec.command?.length) {
+  private readonly home: string;
+  private supervisor?: LocalSupervisor;
+  onClosed?: () => void;
+  constructor(private readonly spec: SandboxSpec, private readonly commands: LocalCommandMap, private readonly clock: Clock, private readonly egress?: SandboxEgress) {
+    this.home = spec.localLaunch ? join(spec.localLaunch.directory, "home") : mkdtempSync(join(tmpdir(), "mao-local-"));
+  }
+
+  async initialize(attach: boolean) {
+    const spec = this.spec;
+    if (spec.localLaunch) {
+      const mappings = mapping(spec);
+      const cwd = replacePath(spec.workdir ?? "/workspace", mappings);
+      const logs = join(dirname(spec.localLaunch.directory), "logs");
+      const environment = this.environment(mappings);
+      this.supervisor = new LocalSupervisor({ ...spec.localLaunch, cwd,
+        command: spec.command?.length ? this.command(spec.command, mappings) : [],
+        env: this.egress?.env(environment) ?? environment,
+        stdout: join(logs, "main.stdout"), stderr: join(logs, "main.stderr") });
+      if (!attach) {
+        mkdirSync(logs, { recursive: true });
+        await this.supervisor.start();
+      }
+      return;
+    }
+    if (spec.command?.length) {
       try { this.startMain(spec.command); }
       catch (error) { rmSync(this.home, { recursive: true, force: true }); throw error; }
     }
   }
+
   get name(): string { return this.spec.name; }
-  alive(): boolean { return !this.closing && !this.mainExited; }
+  alive(): boolean | Promise<boolean> { return !this.closing && !this.mainExited && (this.supervisor?.alive() ?? true); }
+  stopReceipt() { return this.supervisor?.exit(); }
   private command(argv: string[], mappings: Array<[string, string]>): string[] {
     const prefix = Object.hasOwn(this.commands, argv[0]) ? this.commands[argv[0]]
       : argv[0] === "bun" ? [process.execPath, "--no-env-file", ...(argv[1] === "run" ? ["--bun"] : [])] : [replacePath(argv[0], mappings)];
     return [...prefix, ...argv.slice(1).map(item => replacePath(item, mappings))];
   }
   async exec(argv: string[], options: Parameters<Sandbox["exec"]>[1]) {
-    if (this.closing) throw new FactoryError("SANDBOX_CLOSED", "Local sandbox is closed", { name: this.name });
+    if (this.closing || this.mainExited || (this.supervisor && (!await this.supervisor.alive() || this.closing))) throw new FactoryError("SANDBOX_CLOSED", "Local sandbox is closed", { name: this.name });
     if (!argv.length || options.timeoutMs <= 0) throw new FactoryError("SANDBOX_SPEC_INVALID", "Invalid local exec request");
     const mappings = mapping(this.spec);
     let command = this.command(argv, mappings);
@@ -166,14 +215,15 @@ class LocalSandboxImpl implements Sandbox {
   }
 
   close(): Promise<void> {
-    return this.closing ??= this.closeResources();
+    return this.closing ??= this.closeResources().catch(error => { this.closing = undefined; this.mainExited = true; throw error; });
   }
 
   private async closeResources(): Promise<void> {
     const children = [...this.children];
     for (const child of children) child.kill(9);
-    const [egress] = await Promise.allSettled([this.egress?.close(), ...children.map((child) => child.exited)]);
+    const results = await Promise.allSettled([this.supervisor?.close(), this.egress?.close(), ...children.map((child) => child.exited)]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
     rmSync(this.home, { recursive: true, force: true, maxRetries: 3 });
-    if (egress.status === "rejected") throw egress.reason;
+    this.onClosed?.();
   }
 }

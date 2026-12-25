@@ -9,6 +9,12 @@ Build and start the service at the repository root using [the first-run guide](g
 - `GET /healthz` checks process and release health.
 - `GET /readyz` checks the database and the selected runtime. Look for `ok` in default mode or `ready` in asynchronous mode. Use HTTP 200 as the readiness signal. On 503, keep the service up for diagnosis. Both modes check the database on each request and cache runtime health for five seconds using a monotonic clock. Verify models, blob storage, credentials and a real workflow separately.
 
+## Resident Registry processes
+
+Use `instance list` to inspect the last observation. After `instance stop INSTANCE_OR_STATION`, a resident station stays disabled across service restarts. Request a new generation with `instance restart INSTANCE_OR_STATION` and let the scheduler reconcile it. The station keeps its `/factory/state` directory. Check active jobs before stopping a station.
+
+If the state is `reconciling`, keep the instance directory and logs. Check the original host, supervisor, launch configuration and unfinished jobs. Exit is still unconfirmed. MAO will not adopt or duplicate a legacy local process without ownership evidence. Windows uses a Job Object for the resident main command. Other platforms currently confirm only direct process exit.
+
 ## Container runtimes
 
 New factories default to local Bun execution. Run `bun start` in a writable checkout. Startup initializes local storage without installing the browser driver. Set `BUN_CONFIG_REGISTRY` before launch to select a package mirror.

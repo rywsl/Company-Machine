@@ -589,13 +589,12 @@ async function runInstanceCli(context: Context, snapshots: RegistrySelection, op
   const instances = runner.instances as typeof runner.instances & {
     restart?: (ref: string) => Promise<unknown>;
   };
-  await instances.recover();
   const print = (value: unknown) => console.log(canonicalJson(value));
   if (operation === "list") {
     const fields = readOptions(args, ["--station", "--state"]);
     const station = fields.has("--station") ? required(fields, "--station") : undefined;
     const state = fields.has("--state") ? required(fields, "--state") : undefined;
-    const allowed = ["starting", "ready", "busy", "failed", "crashed", "stopped"];
+    const allowed = ["starting", "reconciling", "stopping", "ready", "busy", "failed", "crashed", "stopped"];
     if (state !== undefined && !allowed.includes(state)) throw new CliUsageError(cliText("invalid", "--state"));
     const rows = instances.list(station, { includeStopped: true }).filter((record) => state === undefined || record.state === state);
     print(rows);

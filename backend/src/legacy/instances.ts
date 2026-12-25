@@ -6,7 +6,8 @@ import { FactoryError } from "./errors";
 import { installFactoryctl, type Context } from "./context";
 import type { Job } from "./jobs";
 import type { Snapshot } from "./snapshot";
-import { utcIso, type Clock, type IdSource } from "./foundation";
+import { canonicalBytes, digestBytes, randomUuid, utcIso, type Clock, type IdSource } from "./foundation";
+import { authoritySchema, headColumns, instanceQuery, residentWrite, staleInstance } from "./instance-authority";
 import { CtlServer, type CtlResponse } from "./factoryctl";
 import { unavailableServiceOperator } from "./service-gateway";
 
@@ -32,7 +33,9 @@ export type InstanceRecord = {
   id: string;
   station: string;
   mode: "pooled" | "resident";
-  state: "starting" | "ready" | "busy" | "failed" | "crashed" | "stopped";
+  revision?: number;
+  desired?: "running" | "stopped";
+  state: "starting" | "reconciling" | "stopping" | "ready" | "busy" | "failed" | "crashed" | "stopped";
   jobsServed: number;
   job?: string;
   failures: number;
@@ -67,6 +70,7 @@ type ManagedInstance = {
 export type PersistedInstance = {
   id: string; station: string; mode: "pooled" | "resident"; digest: string; state: InstanceRecord["state"];
   sandbox: string; job?: string | null; jobs_served: number; failures: number; next_restart_at?: string | null;
+  revision?: number | null; desired?: "running" | "stopped" | null;
   idle_since?: string | null; started_at: string; updated_at: string; error?: string | null;
 };
 
@@ -197,67 +201,107 @@ export class Instances {
     return snapshot.keys("Station").filter((station) => (snapshot.docs[station]?.metadata?.lifecycle ?? "active") === "active");
   }
 
-  private async startResident(station: string, machine: Record<string, any>, config: InstanceConfig, digest: string): Promise<ManagedInstance> {
-    const id = this.context.ids.new("inst");
+  private async instanceSpec(record: InstanceRecord, machine: Record<string, any>, config: InstanceConfig): Promise<SandboxSpec> {
+    const { id, station } = record;
     const root = join(this.base, id);
-    for (const path of [join(root, "job", "in"), join(root, "job", "out"), join(root, "job", "ctl"), join(root, "workspace"), join(root, "main", "ctl"), join(root, "main", "out"), join(root, "logs"), join(root, "state")]) mkdirSync(path, { recursive: true });
     const runtime = machine.runtime ?? {};
-    const image = typeof runtime.image === "string" ? runtime.image : "local";
+    const name = record.sandbox!;
+    const state = join(this.base, "state", digestBytes(canonicalBytes([station])).slice(7));
     const factoryctl = await installFactoryctl(this.context.root);
-    const spec: SandboxSpec = {
-      name: `mao-inst-${id}`, image, command: config.command,
+    return {
+      name, image: typeof runtime.image === "string" ? runtime.image : "local", command: config.command,
+      ...(this.provider.name === "local" && name.startsWith("mao-local-")
+        ? { localLaunch: { directory: join(root, "supervisor"), generation: name } } : {}),
       mounts: [
         { source: join(root, "job", "in"), target: "/factory/in", readonly: true },
         { source: join(root, "job", "out"), target: "/factory/out", readonly: false },
         { source: join(root, "job", "ctl"), target: "/factory/ctl", readonly: false },
         { source: join(root, "main"), target: "/factory/instance", readonly: false },
-        { source: join(root, "state"), target: "/factory/state", readonly: false },
+        { source: state, target: "/factory/state", readonly: false },
         { source: join(root, "workspace"), target: "/workspace", readonly: false },
         { source: factoryctl, target: "/opt/factory/bin/factoryctl", readonly: true },
       ],
       env: { FACTORY_INSTANCE: id, FACTORY_STATION: station, FACTORY_INSTANCE_CTL: "/factory/instance/ctl", FACTORY_STATE: "/factory/state" },
     };
-    let sandbox: Sandbox | undefined;
-    try {
-      sandbox = await this.provider.open(spec);
-      if (config.health.length) {
-        const health = await sandbox.exec(config.health, { timeoutMs: config.healthTimeoutMs, stdout: join(root, "logs", "health.stdout"), stderr: join(root, "logs", "health.stderr") });
-        if (health.timedOut || health.exitCode !== 0) throw new FactoryError("INSTANCE_UNHEALTHY", "实例健康检查失败", { instance: id, exit_code: health.exitCode });
-      }
-      const now = utcIso(this.context.clock.now());
-      const record: InstanceRecord = { id, station, mode: "resident", state: "ready", jobsServed: 0, failures: 0, startedAt: now, idleSince: now, digest, sandbox: sandbox.name };
-      const managed = { record, config, root, sandbox };
-      this.active.set(id, managed);
-      this.startControl(managed);
-      await this.save(managed, ["instance.started", { instance: id, station, mode: "resident" }]);
-      return managed;
-    } catch (error) {
-      this.active.delete(id);
-      await this.stopControl(id);
-      await sandbox?.close().catch(() => {});
-      await this.provider.removeVolume?.(id).catch(() => false);
-      rmSync(root, { recursive: true, force: true });
-      throw error;
-    }
   }
 
-  private async recordResidentFailure(station: string, config: InstanceConfig, digest: string, error: unknown): Promise<void> {
-    const now = this.now();
-    const code = error instanceof FactoryError ? error.code : "INSTANCE_START_FAILED";
-    const message = error instanceof Error ? error.message : String(error);
-    const id = `${station}:failure-${this.context.ids.new("inst")}`;
-    const managed: ManagedInstance = {
-      record: { id, station, mode: "resident", state: "failed", jobsServed: 0, failures: 1, digest, nextRestartAt: new Date(Date.parse(now) + config.backoffBaseMs).toISOString(), startedAt: now, updatedAt: now, error: { code, message } },
-      config, root: "", sandbox: { name: id, alive: () => false, exec: async () => ({ exitCode: 1, timedOut: false, durationMs: 0 }), close: async () => {} },
-    };
+  private async healthy(managed: ManagedInstance, runProbe: boolean) {
+    const { sandbox, config, root } = managed;
+    if (sandbox.alive ? !await sandbox.alive() : managed.record.mode === "resident") return false;
+    if (!runProbe || !config.health.length) return true;
+    const result = await sandbox.exec(config.health, { timeoutMs: config.healthTimeoutMs,
+      stdout: join(root, "logs", "health.stdout"), stderr: join(root, "logs", "health.stderr") });
+    return !result.timedOut && result.exitCode === 0 && (!sandbox.alive || await sandbox.alive());
+  }
+
+  private async hold(record: InstanceRecord, error: unknown) {
+    record.state = "reconciling";
+    record.nextRestartAt = undefined;
+    record.error = { code: error instanceof FactoryError ? error.code : "INSTANCE_UNCONFIRMED", message: "实例归属或清理结果仍需核实" };
+    await this.stopControl(record.id);
+    await this.saveRecord(record, ["instance.reconciling", { instance: record.id, station: record.station, code: record.error.code }]);
+  }
+
+  private async failed(managed: ManagedInstance, code: string) {
+    const { record, config } = managed;
+    record.state = "stopping";
+    await this.save(managed, ["instance.stopping", { instance: record.id, station: record.station, reason: code }]);
+    await this.stopControl(record.id);
+    try { await managed.sandbox.close(); }
+    catch (error) { return this.hold(record, error); }
+    record.failures++;
+    record.error = { code, message: "实例启动或健康检查失败" };
+    record.state = record.failures >= config.restartMax ? "crashed" : "failed";
+    const delay = Math.min(config.backoffBaseMs * 2 ** Math.min(30, record.failures - 1), config.backoffMaxMs);
+    record.nextRestartAt = record.state === "crashed" ? undefined : new Date(this.context.clock.now().getTime() + delay).toISOString();
+    await this.save(managed, ["instance." + record.state, { instance: record.id, station: record.station, code, failures: record.failures,
+      receipt: managed.sandbox.stopReceipt?.() ?? null }]);
+  }
+
+  private async startResident(station: string, machine: Record<string, any>, config: InstanceConfig, digest: string, previous?: InstanceRecord) {
+    const id = "inst-" + randomUuid();
+    const root = join(this.base, id);
+    const record: InstanceRecord = { id, station, mode: "resident", state: "starting", jobsServed: 0,
+      failures: previous?.digest === digest ? previous.failures : 0, revision: previous?.revision, desired: "running",
+      startedAt: this.now(), digest, sandbox: "mao-" + this.provider.name + "-" + randomUuid() };
+    const spec = await this.instanceSpec(record, machine, config);
+    await this.saveRecord(record, ["instance.starting", { instance: id, station, sandbox: record.sandbox }]);
+    let sandbox: Sandbox;
+    try {
+      for (const mount of spec.mounts) if (!mount.readonly || mount.target === "/factory/in") mkdirSync(mount.source, { recursive: true });
+      for (const path of ["main/ctl", "main/out", "logs"]) mkdirSync(join(root, path), { recursive: true });
+      sandbox = await this.provider.open(spec);
+    } catch (error) {
+      // A failed launch can have started a real process before losing its reply.
+      await this.hold(record, error);
+      return false;
+    }
+    const managed = { record, config, root, sandbox };
     this.active.set(id, managed);
-    await this.save(managed, ["instance.failed", { instance: id, station, code, reason: message }]);
+    try {
+      if (!await this.healthy(managed, true)) throw new FactoryError("INSTANCE_UNHEALTHY", "实例健康检查失败");
+    } catch (error) {
+      await this.failed(managed, error instanceof FactoryError ? error.code : "INSTANCE_START_FAILED");
+      return false;
+    }
+    record.state = "ready";
+    record.idleSince = this.now();
+    await this.save(managed, ["instance.started", { instance: id, station, mode: "resident" }]);
+    this.startControl(managed);
+    return true;
+  }
+
+  private serial<T>(station: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.locks.get(station);
+    const current = (previous?.catch(() => {}) ?? Promise.resolve()).then(task);
+    this.locks.set(station, current);
+    return current.finally(() => { if (this.locks.get(station) === current) this.locks.delete(station); });
   }
 
   async reconcile(snapshot: Snapshot = this.snapshot): Promise<{ started: string[]; stopped: string[]; failed: string[] }> {
     await this.recover();
     const result = { started: [] as string[], stopped: [] as string[], failed: [] as string[] };
-    const now = this.context.clock.now();
+    const now = this.context.clock.now().getTime();
     const maintenance = this.maintenance();
     const desired = new Set<string>();
     for (const station of this.desiredStations(snapshot)) {
@@ -267,60 +311,73 @@ export class Instances {
       desired.add(station);
       const { machine, config } = found;
       const digest = JSON.stringify({ station, machine, command: config.command });
-      const resident = [...this.active.values()].find((instance) => instance.record.station === station && instance.record.mode === "resident" && instance.record.state !== "stopped");
-      if (!resident) {
-        try { await this.startResident(station, machine, config, digest); result.started.push(station); } catch (error) { await this.recordResidentFailure(station, config, digest, error); result.failed.push(station); }
-        continue;
-      }
-      const currentDigest = resident.record.digest;
-      if (currentDigest && currentDigest !== digest && !resident.record.job) {
-        await this.stop(resident.record.id, "replaced");
-        result.stopped.push(resident.record.id);
-        try { await this.startResident(station, machine, config, digest); result.started.push(station); } catch (error) { await this.recordResidentFailure(station, config, digest, error); result.failed.push(station); }
-        continue;
-      }
-      const age = now.getTime() - Date.parse(resident.record.startedAt ?? now.toISOString());
-      const last = Date.parse(resident.record.idleSince ?? resident.record.startedAt ?? now.toISOString());
-      if (resident.record.state === "failed" && Date.parse(resident.record.nextRestartAt ?? now.toISOString()) <= now.getTime()) {
-        await this.stop(resident.record.id, "restarted");
-        try { await this.startResident(station, machine, config, digest); result.started.push(station); } catch (error) { await this.recordResidentFailure(station, config, digest, error); result.failed.push(station); }
-        continue;
-      }
-      if (resident.record.state === "ready" || resident.record.state === "busy") {
-        let healthy = true;
-        if (resident.sandbox.alive) healthy = await Promise.resolve(resident.sandbox.alive()).catch(() => false);
-        if (healthy && config.health.length && (!resident.record.idleSince || now.getTime() - last >= Math.max(config.healthEveryMs, maintenance.healthEveryMs))) {
-          const check = await resident.sandbox.exec(config.health, { timeoutMs: config.healthTimeoutMs, stdout: join(resident.root, "logs", "health.stdout"), stderr: join(resident.root, "logs", "health.stderr") });
-          healthy = !check.timedOut && check.exitCode === 0;
-        }
-        if (!healthy) {
-          resident.record.state = "failed";
-          resident.record.failures += 1;
-          resident.record.error = { code: "INSTANCE_DIED", message: "实例主进程已退出或健康检查失败" };
-          resident.record.nextRestartAt = new Date(now.getTime() + Math.min(maintenance.backoffBaseMs * 2 ** Math.max(0, resident.record.failures - 1), maintenance.backoffMaxMs)).toISOString();
-          if (resident.record.failures >= config.restartMax) {
-            resident.record.state = "crashed";
-            resident.record.nextRestartAt = undefined;
-            await this.save(resident, ["instance.crashed", { instance: resident.record.id, station, failures: resident.record.failures }]);
-          } else {
-            await this.save(resident, ["instance.failed", { instance: resident.record.id, station, code: resident.record.error.code, reason: resident.record.error.message }]);
+      try {
+        await this.serial(station, async () => {
+          const rows = (await this.rows()).filter(row => row.station === station && row.mode === "resident");
+          const row = rows.find(r => r.revision != null) ?? rows.find(r => r.state !== "stopped");
+          let previous = row && this.recordFromRow(row);
+          for (const local of this.active.values()) {
+            if (local.record.station === station && local.record.mode === "resident" &&
+              (local.record.id !== row?.id || local.record.revision !== previous?.revision || row.state === "stopped")) {
+              await this.stopControl(local.record.id);
+              this.active.delete(local.record.id);
+            }
           }
-          await this.stopControl(resident.record.id);
-          await resident.sandbox.close();
-          result.failed.push(station);
-          continue;
-        }
-        if (age >= maintenance.backoffMaxMs) resident.record.failures = 0;
+          if (row && row.state !== "stopped" && !this.active.has(row.id)) {
+            await this.restore(row);
+            return;
+          }
+          if (previous?.desired === "stopped") return;
+          const resident = row && this.active.get(row.id);
+          if (resident) {
+            const { record } = resident;
+            if (record.state === "reconciling" || record.state === "stopping") {
+              result.failed.push(station);
+              return;
+            }
+            const replaced = record.digest !== digest && !record.job;
+            const retry = record.state === "failed" && record.nextRestartAt && Date.parse(record.nextRestartAt) <= now;
+            if (replaced || retry) {
+              previous = await this.retire(resident, replaced ? "replaced" : "restarted");
+              result.stopped.push(record.id);
+            } else {
+              if (record.state !== "ready" && record.state !== "busy") return;
+              const last = Date.parse(record.idleSince ?? record.startedAt!);
+              let healthy: boolean;
+              try { healthy = await this.healthy(resident, !record.job && now - last >= config.healthEveryMs); }
+              catch (error) {
+                await this.hold(record, error);
+                result.failed.push(station);
+                return;
+              }
+              if (!healthy) {
+                await this.failed(resident, "INSTANCE_DIED");
+                result.failed.push(station);
+              } else if (!record.job && record.failures && now - Date.parse(record.startedAt!) >= config.backoffMaxMs) {
+                record.failures = 0;
+                await this.save(resident);
+              }
+              return;
+            }
+          }
+          if (await this.startResident(station, machine, config, digest, previous)) result.started.push(station);
+          else result.failed.push(station);
+        });
+      } catch (error) {
+        if (!(error instanceof FactoryError && error.code === "INSTANCE_STALE")) throw error;
       }
     }
     for (const resident of [...this.active.values()]) {
-      if (resident.record.mode === "resident" && !desired.has(resident.record.station) && !resident.record.job) {
-        await this.stop(resident.record.id, "removed");
-        result.stopped.push(resident.record.id);
+      const { record } = resident;
+      if (record.state === "reconciling" || record.state === "stopping" || record.job) continue;
+      if (record.mode === "resident" && !desired.has(record.station)) {
+        await this.stop(record.id, "removed");
+        result.stopped.push(record.id);
       }
-      if (resident.record.mode === "pooled" && resident.record.state === "ready" && resident.record.idleSince && now.getTime() - Date.parse(resident.record.idleSince) >= maintenance.idleTtlMs) {
-        await this.stop(resident.record.id, "idle");
-        result.stopped.push(resident.record.id);
+      if (record.mode === "pooled" && record.state === "ready" && record.idleSince &&
+        now - Date.parse(record.idleSince) >= Math.min(maintenance.idleTtlMs, resident.config.idleTtlMs)) {
+        await this.stop(record.id, "idle");
+        result.stopped.push(record.id);
       }
     }
     return result;
@@ -332,105 +389,86 @@ export class Instances {
   }
 
   private async recoverPersisted(): Promise<void> {
-    await this.hydratePersisted();
-    for (const managed of [...this.active.values()]) {
-      if (managed.record.state === "stopped") continue;
-      if (managed.record.mode === "pooled") { await this.stop(managed.record.id, "recovered"); continue; }
-      if (managed.record.job) managed.record.job = undefined;
-      const alive = managed.sandbox.alive ? await Promise.resolve(managed.sandbox.alive()).catch(() => false) : true;
-      if (!alive) {
-        managed.record.state = "failed";
-        managed.record.failures += 1;
-        managed.record.error = { code: "INSTANCE_DIED", message: "实例恢复时主进程不可用" };
-        managed.record.nextRestartAt = utcIso(this.context.clock.now());
-        await this.save(managed, ["instance.failed", { instance: managed.record.id, station: managed.record.station, code: "INSTANCE_DIED", reason: "recover" }]);
-      } else {
-        managed.record.state = "ready";
-        managed.record.idleSince = utcIso(this.context.clock.now());
-        await this.save(managed, ["instance.released", { instance: managed.record.id, job: null, reset: false }]);
+    for (const row of await this.rows()) {
+      if (row.state === "stopped" || this.active.has(row.id)) continue;
+      try { await this.restore(row); }
+      catch (error) {
+        if (!(error instanceof FactoryError && error.code === "INSTANCE_STALE")) throw error;
       }
     }
   }
 
-  private async hydratePersisted(): Promise<void> {
-    const rows = (await this.rows()).filter((row) => row.state !== "stopped");
-    for (const row of rows) {
-      if (this.active.has(row.id)) continue;
-      const found = await this.machineForStation(this.snapshot, row.station);
-      if (!found || found.config.mode !== row.mode) {
-        await this.persistRecovered(row, "stopped", { code: "INSTANCE_LOST", message: "实例配置已不存在" });
-        continue;
-      }
-      const root = join(this.base, row.id);
-      for (const path of [join(root, "job", "in"), join(root, "job", "out"), join(root, "job", "ctl"), join(root, "workspace"), join(root, "main", "ctl"), join(root, "main", "out"), join(root, "logs"), join(root, "state")]) mkdirSync(path, { recursive: true });
-      if (row.mode === "pooled") {
-        await this.persistRecovered(row, "stopped", { code: "INSTANCE_RECOVERED", message: "pooled 实例在进程恢复时销毁" });
-        continue;
-      }
-      const runtime = found.machine.runtime ?? {};
-      const factoryctl = await installFactoryctl(this.context.root);
-      const spec: SandboxSpec = {
-        name: row.sandbox || `mao-inst-${row.id}`, image: typeof runtime.image === "string" ? runtime.image : "local", command: found.config.command,
-        mounts: [
-          { source: join(root, "job", "in"), target: "/factory/in", readonly: true },
-          { source: join(root, "job", "out"), target: "/factory/out", readonly: false },
-          { source: join(root, "job", "ctl"), target: "/factory/ctl", readonly: false },
-          { source: join(root, "main"), target: "/factory/instance", readonly: false },
-          { source: join(root, "state"), target: "/factory/state", readonly: false },
-          { source: join(root, "workspace"), target: "/workspace", readonly: false },
-          { source: factoryctl, target: "/opt/factory/bin/factoryctl", readonly: true },
-        ],
-        env: { FACTORY_INSTANCE: row.id, FACTORY_STATION: row.station, FACTORY_INSTANCE_CTL: "/factory/instance/ctl", FACTORY_STATE: "/factory/state" },
-      };
-      try {
-        const sandbox = found.config.mode === "resident" && this.provider.attach ? await this.provider.attach(spec) : await this.provider.open(spec);
-        const record: InstanceRecord = {
-          id: row.id, station: row.station, mode: row.mode, state: row.state, jobsServed: row.jobs_served,
-          failures: row.failures, digest: row.digest, sandbox: row.sandbox, job: row.job ?? undefined,
-          nextRestartAt: row.next_restart_at ?? undefined, idleSince: row.idle_since ?? undefined,
-          startedAt: row.started_at, updatedAt: row.updated_at, error: row.error ? JSON.parse(row.error) : undefined,
-        };
-        const managed = { record, config: found.config, root, sandbox };
-        this.active.set(row.id, managed);
-        this.startControl(managed);
-      } catch {
-        await this.persistRecovered(row, "failed", { code: "INSTANCE_LOST", message: "实例恢复时无法连接" });
-      }
+  private async restore(row: PersistedInstance) {
+    const record = this.recordFromRow(row);
+    const found = await this.machineForStation(this.snapshot, row.station);
+    const root = join(this.base, row.id);
+    if (!found || found.config.mode !== row.mode || !this.provider.attach
+      || !/^inst-[a-zA-Z0-9-]+$/.test(row.id) || !row.sandbox.startsWith("mao-" + this.provider.name + "-")) {
+      if (row.state !== "reconciling") await this.hold(record, undefined);
+      return;
     }
+    const { machine, config } = found;
+    if (row.state === "failed" || row.state === "crashed") {
+      // Only new, fenced failure rows follow a confirmed close. A retry
+      // needs no connection to an already removed container.
+      if (row.revision == null) return this.hold(record, undefined);
+      const closed = { name: row.sandbox, alive: () => false, close: async () => {},
+        exec: async () => { throw new FactoryError("SANDBOX_CLOSED", "实例已关闭"); } };
+      this.active.set(row.id, { record, config, root, sandbox: closed });
+      return;
+    }
+    const spec = await this.instanceSpec(record, machine, config);
+    let sandbox: Sandbox;
+    try { sandbox = await this.provider.attach(spec); }
+    catch (error) {
+      if (row.state !== "reconciling") await this.hold(record, error);
+      return;
+    }
+    const managed = { record, config, root, sandbox };
+    this.active.set(record.id, managed);
+    if (record.mode === "pooled" || record.state === "stopping" || record.desired === "stopped") {
+      await this.retire(managed, "recovered");
+      return;
+    }
+    if (record.job || record.state === "busy") {
+      // Another controller may still hold this lease. Never clear it on a read.
+      return;
+    }
+    let healthy: boolean;
+    try { healthy = await this.healthy(managed, true); }
+    catch (error) {
+      if (record.state !== "reconciling") await this.hold(record, error);
+      this.active.delete(record.id);
+      return;
+    }
+    if (!healthy) return this.failed(managed, "INSTANCE_DIED");
+    if (record.state !== "ready") {
+      record.state = "ready";
+      record.error = undefined;
+      record.idleSince = this.now();
+      await this.save(managed, ["instance.recovered", { instance: record.id, station: record.station }]);
+    }
+    this.startControl(managed);
   }
 
   async restart(ref: string): Promise<InstanceRecord> {
-    let managed = this.active.get(ref) ?? [...this.active.values()].find((instance) => instance.record.station === ref);
-    if (!managed) {
-      const row = (await this.rows()).find((item) => item.state === "stopped" && (item.id === ref || item.station === ref));
-      if (row && row.mode === "resident") {
-        const found = await this.machineForStation(this.snapshot, row.station);
-        if (found) {
-          const root = join(this.base, row.id);
-          for (const path of [join(root, "job", "in"), join(root, "job", "out"), join(root, "job", "ctl"), join(root, "workspace"), join(root, "main", "ctl"), join(root, "main", "out"), join(root, "state"), join(root, "logs")]) mkdirSync(path, { recursive: true });
-          managed = {
-            config: found.config, root,
-            sandbox: { name: row.sandbox, alive: () => false, exec: async () => ({ exitCode: 1, timedOut: false, durationMs: 0 }), close: async () => {} },
-            record: { id: row.id, station: row.station, mode: row.mode, state: "failed", jobsServed: row.jobs_served, failures: row.failures, digest: row.digest, sandbox: row.sandbox, startedAt: row.started_at, updatedAt: row.updated_at, error: undefined },
-          };
-          this.active.set(row.id, managed);
-        }
-      }
-    }
-    if (!managed) throw new FactoryError("INSTANCE_NOT_FOUND", "找不到实例", { ref });
-    managed.record.failures = 0;
-    managed.record.error = undefined;
-    managed.record.nextRestartAt = utcIso(this.context.clock.now());
-    if (managed.record.job) throw new FactoryError("INSTANCE_BUSY", "实例正在执行任务", { ref });
-    if (managed.record.mode === "pooled") {
-      await this.stop(managed.record.id, "restarted");
-      return structuredClone(managed.record);
-    }
-    managed.record.state = "failed";
-    await this.stopControl(managed.record.id);
-    await managed.sandbox.close();
-    await this.save(managed, ["instance.failed", { instance: managed.record.id, station: managed.record.station, code: "INSTANCE_RESTART_REQUESTED", reason: "restarted" }]);
-    return structuredClone(managed.record);
+    await this.recover();
+    const row = (await this.rows()).find(item => (item.id === ref || item.station === ref)
+      && (item.mode === "pooled" ? item.state !== "stopped" : item.revision != null));
+    if (!row) throw new FactoryError("INSTANCE_NOT_FOUND", "找不到实例", { ref });
+    return this.serial(row.station, async () => {
+      const managed = this.active.get(row.id);
+      if (row.job || managed?.record.job) throw new FactoryError("INSTANCE_BUSY", "实例正在执行任务", { ref });
+      if (!managed && row.state !== "stopped") throw new FactoryError("INSTANCE_UNCONFIRMED", "旧实例尚未确认停止", { ref });
+      const record = managed ? await this.retire(managed, "restarted") : this.recordFromRow(row);
+      if (record.mode !== "resident") return record;
+      record.desired = "running";
+      record.failures = 0;
+      record.nextRestartAt = undefined;
+      record.error = undefined;
+      await this.saveRecord(record, ["instance.restart_requested", { instance: record.id, station: record.station }]);
+      return record;
+    });
   }
 
   private startControl(managed: ManagedInstance): void {
@@ -467,6 +505,7 @@ export class Instances {
 
   private ensureSchema(context: Context): void {
     context.db.exec(`
+      ${authoritySchema};
       CREATE TABLE IF NOT EXISTS instances (
         id TEXT PRIMARY KEY, station TEXT NOT NULL,
         mode TEXT NOT NULL CHECK (mode IN ('pooled','resident')),
@@ -517,14 +556,6 @@ export class Instances {
       .run(seq, context.ids.new("evt"), type, JSON.stringify(data), this.now());
   }
 
-  private async persistRecovered(row: PersistedInstance, state: "stopped" | "failed", error: NonNullable<InstanceRecord["error"]>): Promise<void> {
-    const record = { ...this.recordFromRow(row), state, job: undefined, error };
-    if (state === "failed") record.failures += 1;
-    await this.saveRecord(record, [state === "stopped" ? "instance.stopped" : "instance.failed", {
-      instance: row.id, station: row.station, code: error.code, reason: "recovered",
-    }]);
-  }
-
   private save(instance: ManagedInstance, event?: InstanceEvent): Promise<void> {
     return this.saveRecord(instance.record, event);
   }
@@ -533,10 +564,13 @@ export class Instances {
     const context = this.context;
     record.updatedAt = this.now();
     if ("db" in context) {
+      const write = residentWrite(record, insertIgnore(context.db.dialect ?? "sqlite", "instance_heads", headColumns, ["station"]));
       context.db.transaction(() => {
+        if (write && context.db.query(write.sql).run(...write.args).changes !== 1) throw staleInstance(record.station);
         this.persist(context, record);
         if (event) this.event(context, event[0], event[1]);
       })();
+      if (write) record.revision = write.revision;
     } else {
       await context.save(record, event);
     }
@@ -545,7 +579,7 @@ export class Instances {
   private rows(): PersistedInstance[] | Promise<PersistedInstance[]> {
     const context = this.context;
     return "db" in context
-      ? context.db.query<PersistedInstance>("SELECT id,station,mode,digest,state,sandbox,job,jobs_served,failures,next_restart_at,idle_since,started_at,updated_at,error FROM instances ORDER BY id").all()
+      ? context.db.query<PersistedInstance>(instanceQuery).all()
       : context.list();
   }
 
@@ -554,6 +588,7 @@ export class Instances {
     try { error = row.error ? JSON.parse(row.error) : undefined; } catch { error = { code: "INSTANCE_RECORD_INVALID", message: "实例状态记录无法解析" }; }
     return {
       id: row.id, station: row.station, mode: row.mode, state: row.state, jobsServed: Number(row.jobs_served),
+      revision: row.revision == null ? undefined : Number(row.revision), desired: row.desired ?? undefined,
       failures: Number(row.failures), digest: row.digest, sandbox: row.sandbox, job: row.job ?? undefined,
       nextRestartAt: row.next_restart_at ?? undefined, idleSince: row.idle_since ?? undefined,
       startedAt: row.started_at, updatedAt: row.updated_at, error,
@@ -572,7 +607,9 @@ export class Instances {
 
   private projectRecords(rows: PersistedInstance[], station?: string, includeStopped = false): InstanceRecord[] {
     const records = new Map(rows.map((row) => [row.id, this.recordFromRow(row)]));
-    for (const managed of this.active.values()) records.set(managed.record.id, structuredClone(managed.record));
+    for (const managed of this.active.values()) {
+      if (!records.has(managed.record.id)) records.set(managed.record.id, structuredClone(managed.record));
+    }
     return [...records.values()]
       .filter((record) => (station === undefined || record.station === station) && (includeStopped || record.state !== "stopped"))
       .sort((left, right) => left.id.localeCompare(right.id));
@@ -594,10 +631,13 @@ export class Instances {
       throw new FactoryError("EMIT_INVALID", "实例产出目录不存在", { reason: "dir", path: input.source });
     }
     const managed = input.instanceId ? this.active.get(input.instanceId) : undefined;
-    if (input.instanceId && (!managed || managed.record.station !== station || managed.record.state === "stopped")) {
+    if (input.instanceId && (!managed || managed.record.station !== station || !["ready", "busy"].includes(managed.record.state))) {
       throw new FactoryError("EMIT_INVALID", "实例不存在或不属于该工位", { reason: "instance", instance: input.instanceId, station });
     }
     if (managed) {
+      if (managed.record.mode === "resident" && !(await this.rows()).some(row => row.id === managed.record.id
+        && row.revision != null && Number(row.revision) === managed.record.revision && row.desired === "running"
+        && ["ready", "busy"].includes(row.state))) throw staleInstance(station);
       const instanceRoot = join(this.base, managed.record.id, "main", "out");
       const source = this.resolveUnder(input.source, instanceRoot);
       if (!source) throw new FactoryError("EMIT_INVALID", "实例产出目录必须位于实例输出目录下", { reason: "dir" });
@@ -649,12 +689,7 @@ export class Instances {
 
   async acquire(job: Job, station: string, machine: Record<string, any>, spec: SandboxSpec): Promise<InstanceLease> {
     await this.recover();
-    const previous = this.locks.get(station);
-    const current = (previous?.catch(() => {}) ?? Promise.resolve())
-      .then(() => this.acquireInstance(job, station, machine, spec));
-    this.locks.set(station, current);
-    try { return await current; }
-    finally { if (this.locks.get(station) === current) this.locks.delete(station); }
+    return this.serial(station, () => this.acquireInstance(job, station, machine, spec));
   }
 
   private async acquireInstance(job: Job, station: string, machine: Record<string, any>, spec: SandboxSpec): Promise<InstanceLease> {
@@ -693,8 +728,9 @@ export class Instances {
         ...spec, name: `mao-inst-${id}`, command: config.command.length ? config.command : spec.command,
         env: { ...(spec.env ?? {}), FACTORY_INSTANCE: id, FACTORY_STATION: station }, mounts,
       };
+      let sandbox: Sandbox | undefined;
       try {
-        const sandbox = await this.provider.open(instanceSpec);
+        sandbox = await this.provider.open(instanceSpec);
         if (config.health.length) {
           const health = await sandbox.exec(config.health, {
             timeoutMs: config.healthTimeoutMs,
@@ -702,7 +738,6 @@ export class Instances {
             stderr: join(root, "logs", "health.stderr"),
           });
           if (health.timedOut || health.exitCode !== 0) {
-            await sandbox.close();
             throw new FactoryError("INSTANCE_UNHEALTHY", "实例健康检查失败", { instance: id, exit_code: health.exitCode });
           }
         }
@@ -711,9 +746,14 @@ export class Instances {
         this.active.set(id, managed);
         await this.save(managed, ["instance.started", { instance: id, station, mode: config.mode }]);
       } catch (error) {
+        this.active.delete(id);
+        await sandbox?.close();
         rmSync(root, { recursive: true, force: true });
         throw error;
       }
+    }
+    if (managed.sandbox.alive && !await managed.sandbox.alive()) {
+      throw new FactoryError("INSTANCE_NOT_READY", "实例进程已经退出", { station });
     }
     managed.record.state = "busy";
     managed.record.job = job.id;
@@ -744,9 +784,15 @@ export class Instances {
   }
 
   async release(lease: InstanceLease, destroy = false): Promise<void> {
+    return this.serial(lease.record.station, () => this.releaseLease(lease, destroy));
+  }
+
+  private async releaseLease(lease: InstanceLease, destroy: boolean) {
     const managed = this.active.get(lease.record.id);
     if (!managed) return;
-    if (managed.record.job !== lease.jobId) return;
+    if (managed.record.job !== lease.jobId || managed.record.state !== "busy" || managed.record.revision !== lease.record.revision) return;
+    if (managed.record.mode === "resident" && !(await this.rows()).some(row => row.id === managed.record.id &&
+      row.job === lease.jobId && Number(row.revision) === lease.record.revision && row.state === "busy")) throw staleInstance(managed.record.station);
     managed.record.jobsServed += 1;
     const jobId = managed.record.job;
     managed.record.job = undefined;
@@ -754,39 +800,28 @@ export class Instances {
     clearDirectory(join(managed.root, "job", "out"));
     clearDirectory(join(managed.root, "job", "ctl"));
     if (destroy) {
-      managed.record.state = "stopped";
-      await this.save(managed, ["instance.stopped", { instance: managed.record.id, station: managed.record.station, reason: "timeout" }]);
-      await this.stopControl(managed.record.id);
-      await managed.sandbox.close();
-      this.active.delete(managed.record.id);
+      await this.retire(managed, "timeout");
       return;
     }
-    if (managed.config.mode === "pooled" && managed.config.reset.length) {
-      const logs = join(managed.root, "logs", `reset-${managed.record.jobsServed}.stdout`);
-      const result = await managed.sandbox.exec(managed.config.reset, { timeoutMs: managed.config.resetTimeoutMs, stdout: logs, stderr: `${logs}.err` });
-      if (result.timedOut || result.exitCode !== 0) {
-        managed.record.state = "failed";
-        managed.record.failures += 1;
-        managed.record.error = { code: "SERVICE_FAILED", message: "instance reset failed" };
-        await this.save(managed, ["instance.failed", { instance: managed.record.id, station: managed.record.station, code: "SERVICE_FAILED", reason: "reset" }]);
-        await this.stopControl(managed.record.id);
-        await managed.sandbox.close();
-        this.active.delete(managed.record.id);
-        return;
+    let code = "SERVICE_FAILED";
+    try {
+      if (managed.config.mode === "pooled") {
+        const logs = join(managed.root, "logs", `reset-${managed.record.jobsServed}.stdout`);
+        const result = await managed.sandbox.exec(managed.config.reset, { timeoutMs: managed.config.resetTimeoutMs, stdout: logs, stderr: logs + ".err" });
+        if (result.timedOut || result.exitCode !== 0) throw new Error("instance reset failed");
       }
-    }
-    if (managed.config.health.length) {
-      const health = await managed.sandbox.exec(managed.config.health, { timeoutMs: managed.config.healthTimeoutMs, stdout: join(managed.root, "logs", "health.stdout"), stderr: join(managed.root, "logs", "health.stderr") });
-      if (health.timedOut || health.exitCode !== 0) {
+      code = "INSTANCE_UNHEALTHY";
+      if (!await this.healthy(managed, true)) throw new Error("instance health check failed");
+    } catch {
+      if (managed.record.mode === "resident") await this.failed(managed, code);
+      else {
+        managed.record.failures++;
         managed.record.state = "failed";
-        managed.record.failures += 1;
-        managed.record.error = { code: "INSTANCE_UNHEALTHY", message: "instance health check failed" };
-        await this.save(managed, ["instance.failed", { instance: managed.record.id, station: managed.record.station, code: "INSTANCE_UNHEALTHY", reason: "health" }]);
-        await this.stopControl(managed.record.id);
-        await managed.sandbox.close();
-        this.active.delete(managed.record.id);
-        return;
+        managed.record.error = { code, message: "池化实例重置或健康检查失败" };
+        await this.save(managed, ["instance.failed", { instance: managed.record.id, station: managed.record.station, code, reason: "reset" }]);
+        await this.retire(managed, "reset");
       }
+      return;
     }
     managed.record.state = "ready";
     managed.record.idleSince = this.now();
@@ -795,22 +830,48 @@ export class Instances {
   }
 
   async stop(ref: string, reason: "idle" | "replaced" | "removed" | "manual" | "reset" | "timeout" | "recovered" | "restarted" = "manual"): Promise<InstanceRecord | undefined> {
-    const managed = this.active.get(ref) ?? [...this.active.values()].find((instance) => instance.record.station === ref);
-    if (!managed) return undefined;
-    managed.record.state = "stopped";
-    await this.save(managed, ["instance.stopped", { instance: managed.record.id, station: managed.record.station, reason }]);
-    await this.stopControl(managed.record.id);
-    await managed.sandbox.close();
-    this.active.delete(managed.record.id);
-    return structuredClone(managed.record);
+    await this.recover();
+    const row = (await this.rows()).find(entry => (entry.id === ref || entry.station === ref) && entry.state !== "stopped");
+    if (!row) return undefined;
+    return this.serial(row.station, async () => {
+      const managed = this.active.get(row.id);
+      if (managed) return this.retire(managed, reason);
+      const record = this.recordFromRow(row);
+      if (reason === "manual") record.desired = "stopped";
+      await this.hold(record, undefined);
+      return record;
+    });
+  }
+
+  private async retire(managed: ManagedInstance, reason: string): Promise<InstanceRecord> {
+    const { record } = managed;
+    if (reason === "manual") record.desired = "stopped";
+    record.state = "stopping";
+    record.nextRestartAt = undefined;
+    await this.save(managed, ["instance.stopping", { instance: record.id, station: record.station, reason }]);
+    try {
+      await this.stopControl(record.id);
+      await managed.sandbox.close();
+    } catch (error) {
+      await this.hold(record, error);
+      throw error;
+    }
+    const receipt = managed.sandbox.stopReceipt?.() ?? null;
+    record.state = "stopped";
+    record.job = undefined;
+    record.error = undefined;
+    await this.save(managed, ["instance.stopped", { instance: record.id, station: record.station, reason, receipt }]);
+    this.active.delete(record.id);
+    return structuredClone(record);
   }
 
   async close(): Promise<void> {
-    const all = [...this.active.values()];
-    this.active.clear();
-    for (const managed of all) {
-      await this.stopControl(managed.record.id);
-      await managed.sandbox.close();
-    }
+    const results = await Promise.allSettled([...this.active.values()].map(async managed => {
+      if (managed.record.mode === "pooled") await this.retire(managed, "shutdown");
+      else await this.stopControl(managed.record.id);
+      this.active.delete(managed.record.id);
+    }));
+    this.recovered = undefined;
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   }
 }

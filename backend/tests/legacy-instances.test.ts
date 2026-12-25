@@ -4,6 +4,12 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Context, CounterIds, Instances, LocalProvider, Runner, Snapshot, instanceConfig, loadSnapshot } from "../src/legacy";
 
+import { AsyncJobRepository, FakeClock } from "../src/legacy";
+import { AsyncInstanceStorage } from "../src/legacy/async-instances";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import type { SandboxSpec } from "../runtime/podman";
+
 const registry = "tests/fixtures/registry-m2";
 
 function sandboxSpec(root: string) {
@@ -129,3 +135,209 @@ test("Instances persist lifecycle records and events", async () => {
   }
 });
 
+
+test("local reattachment requires a live supervisor for the exact generation and stops owned descendants", { timeout: 25_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-resident-"));
+  const directory = join(root, "control");
+  const marker = join(root, "child");
+  const spec = { ...sandboxSpec(root), name: "mao-inst-test", localLaunch: { directory, generation: "generation-one" },
+    command: [process.execPath, "--no-env-file", "-e", `
+      const child = Bun.spawn([process.execPath, "--no-env-file", "-e", "await Bun.sleep(8000)"]);
+      await Bun.write(${JSON.stringify(marker)}, String(child.pid));
+      await Bun.sleep(10000);`] };
+  const first = new LocalProvider();
+  const next = new LocalProvider();
+  const sandbox = await first.open(spec);
+  try {
+    for (let i = 0; i < 100 && !existsSync(marker); i++) await new Promise(resolve => setTimeout(resolve, 25));
+    expect(existsSync(marker)).toBe(true);
+    const attached = await next.attach(spec);
+    expect(await attached.alive!()).toBe(true);
+    await expect(next.attach({ ...spec, localLaunch: undefined })).rejects.toMatchObject({ code: "INSTANCE_UNCONFIRMED" });
+    const wrong = await next.attach({ ...spec, localLaunch: { directory, generation: "wrong" } });
+    await expect(Promise.resolve(wrong.alive!())).rejects.toMatchObject({ code: "INSTANCE_UNCONFIRMED" });
+    await expect(wrong.close()).rejects.toMatchObject({ code: "INSTANCE_UNCONFIRMED" });
+    expect(await sandbox.alive!()).toBe(true);
+    await attached.close();
+    expect(await sandbox.alive!()).toBe(false);
+    expect(attached.stopReceipt!()).toMatchObject({ generation: "generation-one", stopped: true });
+    if (process.platform === "win32") {
+      expect(attached.stopReceipt!()).toMatchObject({ group: "windows-job", remaining: 0 });
+      const pid = Number(await Bun.file(marker).text());
+      let alive = false;
+      try { alive = process.kill(pid, 0); } catch {}
+      expect(alive).toBe(false);
+    }
+    await expect(sandbox.exec(["bun", "-v"], { stdout: join(root, "out.log"), stderr: join(root, "err.log"), timeoutMs: 1000 }))
+      .rejects.toMatchObject({ code: "SANDBOX_CLOSED" });
+  } finally {
+    await sandbox.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test("local reaping is scoped to the owned job attempt and is idempotent", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-reap-"));
+  const provider = new LocalProvider();
+  const spec = sandboxSpec(root);
+  const current = await provider.open({ ...spec, name: "mao-work-1", command: [process.execPath, "-e", "await Bun.sleep(10000)"] });
+  const other = await provider.open({ ...spec, name: "mao-work-2" });
+  try {
+    expect(await provider.reap("work", 1)).toBe(1);
+    expect(await current.alive!()).toBe(false);
+    expect(await other.alive!()).toBe(true);
+    expect(await provider.reap("work", 1)).toBe(0);
+  } finally {
+    await Promise.all([other.close(), current.close()]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const residentStation = "Station:upper@1";
+async function residentSnapshot(command: string[]) {
+  const base = await loadSnapshot("tests/fixtures/registry-m1");
+  const docs = structuredClone(base.docs);
+  delete docs["Station:writer@1"];
+  Object.assign(docs["Machine:toolbox@1"].spec.runtime, { instance: "resident", command, restart: { max: 2 }, backoff_base_s: 1 });
+  return new Snapshot(base.root, base.epoch, docs, base.result);
+}
+
+test("resident intent fences concurrent launches and manual stops survive recovery on both stores", { timeout: 30_000 }, async () => {
+  for (const asyncStorage of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), "mao-resident-store-"));
+    const clock = new FakeClock();
+    const context = Context.open(root, { clock });
+    const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
+    const storage = new AsyncInstanceStorage(root, db, clock, context.ids);
+    await new AsyncJobRepository(db, clock, context.ids).init();
+    await storage.init();
+    const snapshot = await residentSnapshot([process.execPath, "-e", "await Bun.sleep(60000)"]);
+    const store = asyncStorage ? storage : context;
+    const make = () => new Instances(store, snapshot, new LocalProvider());
+    const first = make(), second = make(), last = make();
+    try {
+      const results = await Promise.all([first.reconcile(), second.reconcile()]);
+      expect(results.flatMap(item => item.started)).toEqual([residentStation]);
+      const [initial] = await first.listAsync();
+      expect(initial).toMatchObject({ desired: "running", state: "ready" });
+      await Promise.all([first.close(), second.close()]);
+      await last.recover();
+      expect(last.ready(residentStation)).toBe(true);
+      expect((await last.listAsync())[0].id).toBe(initial.id);
+      expect(await last.stop(initial.id)).toMatchObject({ desired: "stopped", state: "stopped" });
+      clock.advance(1200);
+      expect((await last.reconcile()).started).toEqual([]);
+      expect((await first.reconcile()).started).toEqual([]);
+      await first.restart(residentStation);
+      expect((await first.reconcile()).started).toEqual([residentStation]);
+      const [next] = await first.listAsync();
+      expect(next.id).not.toBe(initial.id);
+      expect(next.sandbox).not.toBe(initial.sandbox);
+      expect(next.revision).toBeGreaterThan(initial.revision!);
+      await first.stop(next.id);
+    } finally {
+      await Promise.all([first.close(), second.close(), last.close()]);
+      await make().stop(residentStation);
+      context.close();
+      await db.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }
+});
+
+test("a lost launch receipt recovers the same process and a failed cleanup cannot certify stopped", { timeout: 20_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-resident-lost-"));
+  const context = Context.open(root);
+  const snapshot = await residentSnapshot([process.execPath, "-e", "await Bun.sleep(60000)"]);
+  let launches = 0, failClose = true;
+  class LostReceipt extends LocalProvider {
+    async open(spec: SandboxSpec) {
+      expect(context.db.query("SELECT state FROM instances WHERE sandbox=?").get(spec.name)).toMatchObject({ state: "starting" });
+      const sandbox = await super.open(spec);
+      if (++launches === 1) throw new Error("lost launch reply");
+      return sandbox;
+    }
+    async attach(spec: SandboxSpec) {
+      const sandbox = await super.attach(spec);
+      const close = sandbox.close.bind(sandbox);
+      sandbox.close = async () => {
+        if (failClose) throw new Error("cleanup not confirmed");
+        return close();
+      };
+      return sandbox;
+    }
+  }
+  const provider = new LostReceipt();
+  const first = new Instances(context, snapshot, provider);
+  const second = new Instances(context, snapshot, provider);
+  try {
+    expect((await first.reconcile()).failed).toEqual([residentStation]);
+    const [initial] = first.list();
+    expect(initial.state).toBe("reconciling");
+    await second.recover();
+    expect(second.list()).toMatchObject([{ id: initial.id, state: "ready" }]);
+    await expect(second.stop(initial.id)).rejects.toThrow("cleanup not confirmed");
+    expect(second.list()).toMatchObject([{ desired: "stopped", state: "reconciling" }]);
+    expect(context.db.query("SELECT type FROM business_events WHERE type='instance.stopped'").all()).toEqual([]);
+    failClose = false;
+    await first.reconcile();
+    expect(first.list(undefined, { includeStopped: true })).toMatchObject([{ desired: "stopped", state: "stopped" }]);
+    expect(launches).toBe(1);
+  } finally {
+    failClose = false;
+    await Promise.all([first.close(), second.close()]);
+    await new Instances(context, snapshot, provider).stop(residentStation);
+    context.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("a legacy local row without process identity cannot attach, restart or report a successful stop", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-resident-legacy-"));
+  const context = Context.open(root);
+  const snapshot = await residentSnapshot(["missing-command"]);
+  const instances = new Instances(context, snapshot, new LocalProvider());
+  try {
+    context.db.query("INSERT INTO instances (id,station,mode,digest,state,sandbox,started_at,updated_at) VALUES (?,?,?,?,?,?,?,?)")
+      .run("inst-old", residentStation, "resident", "legacy", "ready", "mao-inst-old", "then", "then");
+    await instances.recover();
+    expect(instances.ready(residentStation)).toBe(false);
+    expect((await instances.reconcile()).started).toEqual([]);
+    expect((await instances.reconcile()).started).toEqual([]);
+    expect(await instances.stop(residentStation)).toMatchObject({ desired: "stopped", state: "reconciling" });
+    await expect(instances.restart(residentStation)).rejects.toMatchObject({ code: "INSTANCE_UNCONFIRMED" });
+    expect(instances.list()).toHaveLength(1);
+  } finally {
+    await instances.close();
+    context.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("unstable residents retain their retry budget across generations and controller restarts", { timeout: 20_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-resident-crash-"));
+  const clock = new FakeClock();
+  const context = Context.open(root, { clock });
+  const snapshot = await residentSnapshot([process.execPath, "-e", "await Bun.sleep(60000)"]);
+  const runtime = snapshot.docs["Machine:toolbox@1"].spec.runtime;
+  runtime.health = { run: [process.execPath, "-e", "process.exit(1)"] };
+  const first = new Instances(context, snapshot, new LocalProvider());
+  const next = new Instances(context, snapshot, new LocalProvider());
+  try {
+    expect((await first.reconcile()).failed).toEqual([residentStation]);
+    expect(first.list()).toMatchObject([{ state: "failed", failures: 1 }]);
+    await first.close();
+    expect((await next.reconcile()).started).toEqual([]);
+    clock.advance(2);
+    expect((await next.reconcile()).failed).toEqual([residentStation]);
+    expect(next.list()).toMatchObject([{ state: "crashed", failures: 2 }]);
+    clock.advance(1000);
+    expect((await next.reconcile()).started).toEqual([]);
+    expect(next.list(undefined, { includeStopped: true })).toHaveLength(2);
+    await next.stop(residentStation);
+  } finally {
+    await Promise.all([first.close(), next.close()]);
+    context.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});

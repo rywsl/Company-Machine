@@ -42,6 +42,7 @@ export type SandboxSpec = {
   servicePort?: number;
   tcpForward?: MachineDatabasePort;
   useImageCommand?: boolean;
+  localLaunch?: import("./local-supervision").LocalLaunch;
 };
 
 export type ExecResult = {
@@ -74,6 +75,7 @@ export type Sandbox = {
   readonly name: string;
   readonly upstreamPort?: number;
   alive?(): Promise<boolean> | boolean;
+  stopReceipt?(): Record<string, unknown> | undefined;
   exec(
     argv: string[],
     options: {
