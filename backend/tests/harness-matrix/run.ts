@@ -17,6 +17,7 @@ export async function runIsolated(runtime: string, scope?: Scope): Promise<Outco
       process.execPath, "--no-env-file", "--no-install", join(import.meta.dir, "worker.ts"), runtime, ...(scope ? [scope] : []),
     ], {
       cwd: home, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 120_000,
+      ...(process.platform==="win32" && {windowsHide:true}),
       env: {
         ...(process.platform === "win32" && { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR }),
         NODE_ENV: "test", PATH: home, HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home,

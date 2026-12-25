@@ -37,6 +37,36 @@ test("test sources cannot spawn Node child processes without an explicit hidden-
   expect(testProcessWindowPolicy.unhiddenChildProcessCalls(unsafeFixture)).toHaveLength(1);
 });
 
+test("standalone test helpers hide nested Bun launches outside the test preload", () => {
+  const root = resolve(import.meta.dir,"../..");
+  const violations:string[]=[];
+  function check(path:string, source:string) {
+    for (const match of source.matchAll(/\bBun\.spawn(?:Sync)?\s*\(/g)) {
+      const call=source.slice(match.index!).split(/;\s*(?:\r?\n|$)/,1)[0];
+      if (!/\bwindowsHide\s*:\s*true\b/.test(call) || /\bwindowsHide\s*:\s*false\b/.test(call))
+        violations.push(path+"@"+match.index);
+    }
+  }
+  function scan(directory:string) {
+    for(const entry of readdirSync(directory,{withFileTypes:true})) {
+      if (entry.name.startsWith(".") || entry.name==="node_modules" || entry.name==="tmp") continue;
+      const path=join(directory,entry.name);
+      if (entry.isDirectory()) scan(path);
+      else if(entry.isFile() && /\.[cm]?[jt]s$/.test(entry.name) && !entry.name.endsWith(".test.ts")) {
+        const source=readFileSync(path,"utf8");
+        check(path,source);
+        violations.push(...testProcessWindowPolicy.unhiddenChildProcessCalls(source).map(call=>path+" "+call));
+      }
+    }
+  }
+  for(const directory of ["backend/tests","tests/fakes"]) scan(join(root,directory));
+  for(const file of ["tools/acceptance-git-fixture.ts","tools/harness.ts","tools/start.ts","backend/runtime/local-supervisor.mjs"])
+    check(file,readFileSync(join(root,file),"utf8"));
+  expect(violations).toEqual([]);
+  check("fixture",'Bun.spawn(["example"]);\nBun.spawnSync(["ok"],{windowsHide:true});');
+  expect(violations).toEqual(["fixture@0"]);
+});
+
 test("Bun acceptance uses exact repository-relative files and cannot select output copies", () => {
   const root = "D:/workspace/mao";
   const allowedRoots = ["backend/tests", "backend/runtime", "backend/mrl", "tests/fakes"];

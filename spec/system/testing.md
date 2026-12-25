@@ -54,6 +54,13 @@
 
 ## 7. 验收测试
 
+- 验收：`backend/tests/test-windows.test.ts#Windows test processes hide console windows while the CrossDesk target remains visible`
+- 验收：`backend/tests/test-windows.test.ts#test sources cannot spawn Node child processes without an explicit hidden-console option`
+- 验收：`backend/tests/test-windows.test.ts#standalone test helpers hide nested Bun launches outside the test preload`
+- 验收：`backend/tests/test-windows.test.ts#Bun acceptance uses exact repository-relative files and cannot select output copies`
+
+测试预加载只作用于测试进程。独立 Agent 夹具、嵌套启动器、Git 验收准备和本机监督器须在各自的 Bun 启动点隐藏 Windows 控制台。验收同时扫描测试辅助文件，防止独立进程绕开预加载。
+
 - 验收：`backend/tests/business-recycle.test.ts#every README language requires its exact recycle confirmation with the original unit name`
 
 - 验收：`backend/tests/prompt-catalog.test.ts#keeps history boundaries and interpolated messages opaque in the localized catalog`

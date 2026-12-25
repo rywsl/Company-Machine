@@ -19,7 +19,8 @@ export function prepareAcceptanceGitFixture(directory: string, env = process.env
     delete fixtureEnv[name];
   }
   const git = (...args: string[]) => {
-    const result = Bun.spawnSync(["git", ...args], { cwd: directory, env: fixtureEnv, stdout: "pipe", stderr: "pipe" });
+    const result = Bun.spawnSync(["git", ...args], { cwd: directory, env: fixtureEnv, stdout: "pipe", stderr: "pipe",
+      ...(process.platform==="win32" && {windowsHide:true}) });
     if (result.exitCode !== 0) throw new Error(`Acceptance Git fixture failed: ${new TextDecoder().decode(result.stderr).trim()}`);
   };
   git("init", "-q", "--initial-branch=main", "--template=", checkout);

@@ -1,3 +1,4 @@
+import "./test-windows";
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { freemem, tmpdir } from "node:os";

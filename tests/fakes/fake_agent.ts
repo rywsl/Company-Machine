@@ -91,7 +91,8 @@ async function saveText(path: string, value: string): Promise<void> {
 }
 
 async function runProcess(argv: string[], options: { cwd?: string; input?: string; timeoutMs?: number } = {}): Promise<{ code: number; stdout: string; stderr: string }> {
-  const child = Bun.spawn(argv, { cwd: options.cwd, stdin: options.input === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn(argv, { cwd: options.cwd, stdin: options.input === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe",
+    ...(process.platform==="win32" && {windowsHide:true}) });
   if (options.input !== undefined) {
     await child.stdin.write(options.input);
     await child.stdin.end();

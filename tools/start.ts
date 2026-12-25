@@ -5,7 +5,8 @@ import { join, resolve } from "node:path";
 const root = resolve(import.meta.dir, "..");
 
 async function run(args: string[]) {
-  const child = Bun.spawn([process.execPath, ...args], { cwd: root, stdout: "inherit", stderr: "inherit" });
+  const child = Bun.spawn([process.execPath, ...args], { cwd: root, stdout: "inherit", stderr: "inherit",
+    ...(process.platform==="win32" && {windowsHide:true}) });
   const result = await child.exited;
   if (result !== 0) throw new Error(cliText("startup", args[0], result));
 }

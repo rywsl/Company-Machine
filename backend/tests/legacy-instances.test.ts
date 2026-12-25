@@ -153,7 +153,7 @@ test("local reattachment requires a live supervisor for the exact generation and
   const marker = join(root, "child");
   const spec = { ...sandboxSpec(root), name: "mao-inst-test", localLaunch: { directory, generation: "generation-one" },
     command: [process.execPath, "--no-env-file", "-e", `
-      const child = Bun.spawn([process.execPath, "--no-env-file", "-e", "await Bun.sleep(8000)"]);
+      const child = Bun.spawn([process.execPath, "--no-env-file", "-e", "await Bun.sleep(8000)"], {windowsHide:true});
       await Bun.write(${JSON.stringify(marker)}, String(child.pid));
       await Bun.sleep(10000);`] };
   const first = new LocalProvider();
