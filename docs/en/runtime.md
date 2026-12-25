@@ -42,6 +42,8 @@ Use `instance list` to inspect the last observation. After `instance stop INSTAN
 
 If the state is `reconciling`, keep the instance directory and logs. Check the original host, supervisor, launch configuration and unfinished jobs. Exit is still unconfirmed. MAO will not adopt or duplicate a legacy local process without ownership evidence. Windows uses a Job Object for the resident main command. Other platforms currently confirm only direct process exit.
 
+The default health check timeout and interval are both 30 seconds. Pool reset allows 120 seconds. Restart delays start at 5 seconds and cap at 600 seconds. The default idle lifetime is 600 seconds. Check the failed instance’s check field for the stage and cause.
+
 Omit runtime.lifecycle for the default resident policy. For additional readiness checks, register repeatable read-only probes in runtime.health.probes and place the following configuration under runtime. Each step gives a stage, probe name, next stage and timeout in seconds. Never use a business write as a health probe.
 
 ```yaml

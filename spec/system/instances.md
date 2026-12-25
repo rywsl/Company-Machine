@@ -34,6 +34,8 @@ Registry Runner 通过实例管理器复用工位沙箱。一次性、池化和�
 5. 本机常驻进程由独立监督器持有。每次启动使用随机代次、独立目录和日志，工位状态目录跨重启保留。恢复时比对命令和工作目录摘要，在线挑战成功后再做健康检查。无证据时拒绝按 PID 接管，等待核实。控制面正常退出时只释放常驻实例的控制邮箱。
 6. 健康检查失败时关闭资源并保留计数，按有界退避重启。达到上限标记 crashed。达到稳定窗口或人工重启才清零。配置修订改变后作为新版本计数。
 
+默认与显式秒数统一换算为毫秒。健康检查和重置超时分别默认为 30 和 120 秒，超出定时器范围时拒绝配置。常驻检查失败记录阶段、失败类型及可用的退出码。
+
 7. 常驻启动和退出使用 [MRL 基线](../mrl/machine/resident.mrl)，启动前将来源修订和有效检查图摘要写入实例记录。自定义策略的 baseRef 必须匹配。只允许静态 step 事实引用 runtime.health.probes 中的已声明命令。唯一连通路径从 attached 到 probe，最多 24 个步骤，单步最多 60 秒，总和最多 180 秒。禁止动态表达式、孤立状态、环路、重复和冲突。自定义步骤只增加检查，原有存活、健康检查和当前控制版本复核不可移除。
 8. [Lean 证明](../mrl/machine/Resident.lean) 核对 8 种启动输入、8 种退出输入和任意有限检查结果列表的准入条件。证明不涵盖操作系统回执真实性、命令实际行为和跨进程调度公平性。系统生成的 inspect 或 quarantine 事件记录处理角色与期望期限，事件本身不等于已由厂长领取。
 
@@ -44,6 +46,7 @@ Registry Runner 通过实例管理器复用工位沙箱。一次性、池化和�
 ## 7. 验收测试
 
 - 验收：`backend/tests/legacy-instances.test.ts#resident MRL rejects missing, ambiguous, cyclic and over-budget checks before starting`
+- 验收：`backend/tests/legacy-instances.test.ts#instance default and explicit seconds share one conversion and reject timer overflow`
 - 验收：`backend/tests/legacy-instances.test.ts#custom resident probes run before mandatory health and the policy revision is recorded`
 - 验收：`backend/tests/machine-proof.test.ts#resident startup and stop rules match the Lean table and a stopped restart fails kernel checking`
 

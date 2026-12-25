@@ -47,7 +47,7 @@ export type InstanceRecord = {
   idleSince?: string;
   startedAt?: string;
   updatedAt?: string;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; check?: HealthFailure };
 };
 
 export type InstanceLease = {
@@ -62,7 +62,9 @@ export type InstanceLease = {
   stageOut(attemptRoot: string): void;
 };
 
+type HealthFailure = { stage: string; reason: "main_exited" | "revision_changed" | "timeout" | "exit"; exitCode?: number | null };
 type ManagedInstance = {
+  healthFailure?: HealthFailure;
   record: InstanceRecord;
   config: InstanceConfig;
   root: string;
@@ -103,9 +105,12 @@ function argv(value: unknown, field: string, required: boolean): string[] {
 }
 
 function positive(value: unknown, fallback: number, field: string): number {
-  if (value === undefined) return fallback;
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return invalid(field);
-  return Math.ceil(value * 1000);
+  const seconds = value === undefined ? fallback : value;
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return invalid(field);
+  const ms = Math.ceil(seconds * 1000);
+  // Timers outside the signed 32-bit range can fire immediately.
+  if (!Number.isSafeInteger(ms) || (field.endsWith("timeout_s") && ms > 2_147_483_647)) return invalid(field);
+  return ms;
 }
 
 function boundedInteger(value: unknown, fallback: number, field: string): number {
@@ -177,7 +182,7 @@ export class Instances {
       const section = value?.instances;
       if (!section || typeof section !== "object") return defaults;
       const read = (key: string, fallback: number) => typeof section[key] === "number" && Number.isFinite(section[key]) && section[key] > 0 ? Math.ceil(section[key] * 1000) : fallback;
-      return { healthEveryMs: read("health_every_s", defaults.healthEveryMs / 1000), idleTtlMs: read("idle_ttl_s", defaults.idleTtlMs / 1000), backoffBaseMs: read("backoff_base_s", defaults.backoffBaseMs / 1000), backoffMaxMs: read("backoff_max_s", defaults.backoffMaxMs / 1000) };
+      return { healthEveryMs: read("health_every_s", defaults.healthEveryMs), idleTtlMs: read("idle_ttl_s", defaults.idleTtlMs), backoffBaseMs: read("backoff_base_s", defaults.backoffBaseMs), backoffMaxMs: read("backoff_max_s", defaults.backoffMaxMs) };
     } catch { return defaults; }
   }
 
@@ -231,21 +236,25 @@ export class Instances {
 
   private async healthy(managed: ManagedInstance, runProbe: boolean) {
     const { sandbox, config, root, record } = managed;
-    if (sandbox.alive ? !await sandbox.alive() : record.mode === "resident") return false;
+    managed.healthFailure = undefined;
+    const fail = (check: HealthFailure) => { managed.healthFailure = check; return false; };
+    if (sandbox.alive ? !await sandbox.alive() : record.mode === "resident") return fail({ stage:"attached", reason:"main_exited" });
     if (!runProbe) return true;
     const current = async () => !config.policy || (await this.rows()).some(row => row.id === record.id &&
       row.desired === "running" && Number(row.revision) === record.revision && ["starting","ready","busy","reconciling"].includes(row.state));
     const probe = async (name:string,command:string[],timeoutMs:number) => {
       const result = await sandbox.exec(command, {timeoutMs, stdout:join(root,"logs",name+".stdout"),
         stderr:join(root,"logs",name+".stderr")});
-      return !result.timedOut && result.exitCode === 0;
+      return !result.timedOut && result.exitCode === 0 || fail({ stage:name,
+        reason:result.timedOut ? "timeout" : "exit", exitCode:result.exitCode });
     };
     if (config.policy) {
       const step = await config.policy.run(probe,current);
-      if (step.action!=="probe" || !await current()) return false;
+      if (step.action!=="probe" || !await current()) return fail(managed.healthFailure ?? { stage:"probe", reason:"revision_changed" });
     }
     const passed = (!config.health.length || await probe("health",config.health,config.healthTimeoutMs))
-      && (!sandbox.alive || await sandbox.alive()) && await current();
+      && (!sandbox.alive || await sandbox.alive() || fail({ stage:"admit", reason:"main_exited" }))
+      && (await current() || fail({ stage:"admit", reason:"revision_changed" }));
     return config.policy ? config.policy.outcome("probe",passed?"ok":"failed").action === "admit" : passed;
   }
 
@@ -267,14 +276,14 @@ export class Instances {
     try { await managed.sandbox.close(); }
     catch (error) { return this.hold(record, error); }
     record.failures++;
-    record.error = { code, message: "实例启动或健康检查失败" };
+    record.error = { code, message: "实例启动或健康检查失败", ...(managed.healthFailure && {check:managed.healthFailure}) };
     const decision = config.policy!.disposition(record.desired ?? "running","absent",record.failures>=config.restartMax);
     record.state = decision.action === "backoff" ? "failed" : decision.action === "retire" ? "stopped" : "crashed";
     const delay = Math.min(config.backoffBaseMs * 2 ** Math.min(30, record.failures - 1), config.backoffMaxMs);
     record.nextRestartAt = record.state !== "failed" ? undefined : new Date(this.context.clock.now().getTime() + delay).toISOString();
     await this.save(managed, ["instance." + record.state, { instance: record.id, station: record.station, code, failures: record.failures,
       policy:config.policy!.revision, owner:decision.owner, deadlineSeconds:decision.seconds,
-      receipt: managed.sandbox.stopReceipt?.() ?? null }]);
+      check:managed.healthFailure ?? null, receipt: managed.sandbox.stopReceipt?.() ?? null }]);
   }
 
   private async startResident(station: string, machine: Record<string, any>, config: InstanceConfig, digest: string, previous?: InstanceRecord) {

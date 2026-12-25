@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { FactoryError } from "../src/legacy/errors";
 import { canonicalBytes, digestBytes, randomUuid } from "../src/legacy/foundation";
 import supervisor from "./local-supervisor.mjs" with { type: "text" };
@@ -53,7 +53,11 @@ export class LocalSupervisor {
     for (const key of ["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR"]) {
       if (process.env[key]) env[key] = process.env[key]!;
     }
-    const options = { cwd: directory, env, detached: true, stdin: Buffer.from(JSON.stringify({ ...this.spec, fingerprint: this.fingerprint })),
+    // The supervisor can outlive publication of its final receipt. A working
+    // directory inside the instance would keep that directory locked on Windows.
+    const launch = { ...this.spec, directory: resolve(directory), cwd: resolve(this.spec.cwd),
+      stdout: resolve(this.spec.stdout), stderr: resolve(this.spec.stderr), fingerprint: this.fingerprint };
+    const options = { cwd: dirname(process.execPath), env, detached: true, stdin: Buffer.from(JSON.stringify(launch)),
       stdout: "ignore", stderr: "ignore" } as const;
     const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", "-e", supervisor], options);
     (child as typeof child & { unref(): void }).unref();

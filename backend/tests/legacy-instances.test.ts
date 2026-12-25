@@ -12,6 +12,17 @@ import type { SandboxSpec } from "../runtime/podman";
 
 const registry = "tests/fixtures/registry-m2";
 
+test("instance default and explicit seconds share one conversion and reject timer overflow", () => {
+  const defaults = instanceConfig({});
+  expect(defaults).toMatchObject({ healthTimeoutMs:30_000, resetTimeoutMs:120_000, backoffBaseMs:5_000,
+    backoffMaxMs:600_000, healthEveryMs:30_000, idleTtlMs:600_000 });
+  expect(instanceConfig({runtime:{health:{timeout_s:30,every_s:30}, reset_timeout_s:120,
+    backoff_base_s:5, backoff_max_s:600, idle_ttl_s:600}})).toEqual(defaults);
+  expect(instanceConfig({runtime:{health:{timeout_s:0.0315}}}).healthTimeoutMs).toBe(32);
+  for (const runtime of [{health:{timeout_s:2147484}}, {reset_timeout_s:2147484}, {idle_ttl_s:1e30}])
+    expect(() => instanceConfig({runtime})).toThrow();
+});
+
 function sandboxSpec(root: string) {
   const paths = ["in", "out", "ctl", "workspace"].map((name) => join(root, name));
   for (const path of paths) mkdirSync(path, { recursive: true });
@@ -325,7 +336,7 @@ test("unstable residents retain their retry budget across generations and contro
   const next = new Instances(context, snapshot, new LocalProvider());
   try {
     expect((await first.reconcile()).failed).toEqual([residentStation]);
-    expect(first.list()).toMatchObject([{ state: "failed", failures: 1 }]);
+    expect(first.list()).toMatchObject([{ state: "failed", failures: 1, error:{ check:{stage:"health",reason:"exit",exitCode:1} } }]);
     await first.close();
     expect((await next.reconcile()).started).toEqual([]);
     clock.advance(2);
@@ -387,7 +398,8 @@ test("custom resident probes run before mandatory health and the policy revision
       const row=instances.list()[0];
       const logs=join(root,"instances",row.id,"logs");
       const detail=await Promise.all(["attached","check_tools","health"].map(key=>Bun.file(join(logs,key+".stderr")).text().catch(()=>"absent")));
-      throw Error(JSON.stringify([result,row.error,detail]));
+      const event=context.db.query("SELECT data FROM business_events WHERE type='instance.failed'").get();
+      throw Error(JSON.stringify([result,row.error,detail,event,await Bun.file(marker).text().catch(()=>"absent")]));
     }
     expect(result.started).toEqual([residentStation]);
     expect(await Bun.file(marker).text()).toBe("doc mcp healthy");
