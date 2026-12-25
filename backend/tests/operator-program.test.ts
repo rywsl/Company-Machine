@@ -419,8 +419,9 @@ async function reuseProgram(mode:"sync"|"async", outcome:"submit"|"decline"|"exp
       const send=(op:string,args:Record<string,unknown>)=>request(op,args,{ctl:options.operatorMailbox!,pollIntervalMs:5,timeoutMs:4000});
       if (!index) {
         if (outcome==="revoked") {
-          const table=store instanceof SqliteStore?"operator_binding_snapshots":"async_unit_execution";
-          await db.query("DELETE FROM "+table+" WHERE unit_run_id=?").run(f.scope.unitRunId);
+          const remove=store instanceof SqliteStore ? "DELETE FROM operator_binding_snapshots WHERE unit_run_id=?" :
+            "DELETE FROM async_unit_execution WHERE unit_run_id=?";
+          await db.query(remove).run(f.scope.unitRunId);
         }
         const versionId=adopt ? ((await send("operator.skill.adopt",{versionId:original.versionId})).result as {versionId:string}).versionId : original.versionId;
         const result=await send("operator.script.start",{requestId:"reuse",versionId,input:{seed:99,private:"never-copy-this"}});

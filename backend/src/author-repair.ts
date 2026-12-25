@@ -44,8 +44,9 @@ async function authorBinding(host:Host, origin:ScriptOrigin) {
     if (pinned) ref=await store.getHarnessProfileSecretRef(pinned.id);
     if (ref!==old.credentialRef) unavailable();
   } else {
+    const resourceId=`harness:operator:${unitId}`;
     if (hasTable(store.db,"execution_bindings") &&
-      store.db.query("SELECT 1 FROM execution_bindings WHERE resource_id=?").get("harness:operator:"+unitId)) unavailable();
+      store.db.query("SELECT 1 FROM execution_bindings WHERE resource_id=?").get(resourceId)) unavailable();
     const old=store.db.query<{binding:string}>("SELECT binding FROM operator_binding_snapshots WHERE unit_run_id=? AND attempt=?")
       .get(unitRunId,attempt);
     pinned=old && JSON.parse(old.binding).profile;
