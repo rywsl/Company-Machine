@@ -20,7 +20,8 @@ export type ApplicationRecipe={
 };
 export type ApplicationResolver=(scope:Scope,source:Readonly<Source>)=>ApplicationRecipe|undefined;
 export type ApplicationHost={desktop:Desktop;resolve:ApplicationResolver};
-type Context={remaining:number;reserve:(remaining:number)=>Promise<()=>Promise<void>>;host:ApplicationHost;scope:Scope;active:()=>Promise<void>;record:(data:Obj)=>Promise<void>};
+type Context={remaining:number;pendingChanges:string[];confirmPending:(ids:string[])=>Promise<number>;
+  reserve:(remaining:number)=>Promise<()=>Promise<void>>;host:ApplicationHost;scope:Scope;active:()=>Promise<void>;record:(data:Obj)=>Promise<void>};
 const hash=(v:unknown)=>digestBytes(canonicalBytes(v));
 const offline=(cause:unknown)=>cause instanceof Fault &&
   (["MCP_EOF","TIMEOUT","TRANSPORT_ERROR"].includes(cause.code) || cause.code==="HTTP_ERROR" && ["502","503","504"].includes(cause.detail??""));
@@ -62,6 +63,7 @@ export async function applicationProvider(source:Source,context:Context):Promise
   let closed=false;
   // Persist the slot before input. A lost setting receipt blocks further configuration.
   let remaining=context.remaining;
+  let pendingChanges=[...context.pendingChanges];
   let confirm:(()=>Promise<void>)|undefined;
   async function gate(step:"operate"|"inspect"|"configure"):Promise<AppGate> {
     await active();
@@ -114,6 +116,38 @@ export async function applicationProvider(source:Source,context:Context):Promise
       current=next;
     } catch (error) {await next.close?.();throw error;}
   }
+  async function reconcilePending() {
+    if (!pendingChanges.length) return;
+    const decision=await decide("uncertain","inspect");
+    check(decision.action==="reconcile","APPLICATION_POLICY_INVALID");
+    let revoked=false;
+    const live=async()=>!revoked && await gate("inspect")==="approved";
+    const agent=await desktop.open(original!.sourceGeneration,epoch,live,()=>{revoked=true;});
+    let verified=false;
+    try {
+      const observation=await agent.read();
+      const setting=await timed(recipe!.inspect(observation),decision.seconds*1000);
+      check(!revoked && await live(),"APPLICATION_HELD");
+      if(setting!=="enabled") {
+        await decide("unresolved","inspect");
+        throw new Fault("APPLICATION_REVIEW_REQUIRED");
+      }
+      verified=true;
+    } finally { await agent.close(); }
+    const next=desktop.source();
+    check(next && next.sourceGeneration===original!.sourceGeneration && next.authorityEpoch===epoch+1,"APPLICATION_HELD");
+    epoch=next.authorityEpoch;
+    if (!verified) throw new Fault("APPLICATION_SETTING_UNKNOWN");
+    remaining=await desktop.operate(original!.sourceGeneration,epoch,async()=>{
+      check(await gate("inspect")==="approved","APPLICATION_HELD");
+      await active();
+      check(await gate("inspect")==="approved","APPLICATION_HELD");
+      return context.confirmPending(pendingChanges);
+    });
+    pendingChanges=[];
+    await record({action:"confirm_pending",signal:"uncertain",status:"verified",source:source.id,
+      recipe:plan!.revision,domain:original!.controlDomain,policy:applicationPolicy.revision});
+  }
   async function repair() {
     const decision=await decide("repeated","inspect");
     check(decision.action==="inspect","APPLICATION_POLICY_INVALID");
@@ -142,6 +176,7 @@ export async function applicationProvider(source:Source,context:Context):Promise
     epoch=next.authorityEpoch;
   }
   async function recover() {
+    await reconcilePending();
     const previous=current;
     current=undefined;
     await previous?.close?.();

@@ -14,12 +14,14 @@ import { openOperatorMailbox, writePlatformContract } from "../src/platform-cont
 import { pendingUnitCalls } from "../src/unit-recovery";
 import { demo } from "./capability-fixtures";
 
-async function fixture(synchronous: boolean) {
+async function fixture(synchronous: boolean,persistent=false) {
   const api = demo();
   const root = mkdtempSync(join(tmpdir(), "mao-catalog-test-"));
   mkdirSync(join(root,"capabilities"));
-  const store = synchronous ? new SqliteStore(":memory:",":memory:") :
-    await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"})));
+  const database= persistent?join(root,"control.db"):":memory:";
+  const openStore=()=>synchronous ? new SqliteStore(database,database) :
+    AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://"+database.replaceAll("\\","/")})));
+  let store=await openStore();
   const {id:businessSystemId} = await store.createBusinessSystem({name:"Inside"});
   const project = store instanceof SqliteStore
     ? store.createIntake({business_system_id:businessSystemId,name:"Tools",skip_default_units:true})
@@ -39,7 +41,12 @@ async function fixture(synchronous: boolean) {
   publish();
   const options = {root,store,operator,attempt,primaryMachineId:"producer",native:true,synchronous,active:()=>true};
   const session = (await prepareInside(options))!;
-  return {api, session, options, binding, publish, async close() {
+  return {api, session, options, binding, publish, async restart() {
+      await session.close();
+      await store.close();
+      store=await openStore();
+      options.store=store;
+    }, async close() {
     await session.close(); api.close(); await store.close(); rmSync(root,{recursive:true,force:true,maxRetries:5});
   }};
 }
@@ -149,10 +156,10 @@ import type { AppGate } from "../src/capabilities/application-policy";
 
 import {canonicalBytes,digestBytes} from "../src/legacy/foundation";
 
-async function appFixture(synchronous:boolean, windows=false,write=false) {
-  const f=await fixture(synchronous);
+async function appFixture(synchronous:boolean, windows=false,write=false,persistent=false) {
+  const f=await fixture(synchronous,persistent);
   const counts={probes:0,settings:0,inputs:0,business:0};
-  let enabled=false,epoch=1,frame=0,online=false,identity="doc-A",mismatch=false;
+  let enabled=false,epoch=1,frame=0,online=false,identity="doc-A",mismatch=false,unknownAfterEnable=false;
   let gate:AppGate="approved", drop=0,disabled=false,receipt="applied",queries=0;
   const inputSchema={type:"object",properties:{id:{type:"string"}},required:["id"],additionalProperties:false};
   const tools=["identity","inspect","history",...(write?["lookup"]:[])].map(name=>({name,description:name,inputSchema,annotations:{readOnlyHint:!write || name!=="history"}}));
@@ -208,7 +215,11 @@ async function appFixture(synchronous:boolean, windows=false,write=false) {
       counts.settings++;
       if(disabled)return "disabled";
       const pixel=[...observation.input.rgb.slice(0,3)].join(",");
-      if(pixel==="120,150,34"){online=true;return "enabled";}
+      if(pixel==="120,150,34"){
+        online=true;
+        if(unknownAfterEnable){unknownAfterEnable=false;return "unknown";}
+        return "enabled";
+      }
       return pixel==="18,99,201"?"managed_off":"unknown";
     }};
   const applications={desktop:desktop.applicationBinding(),resolve:()=>recipe};
@@ -218,6 +229,14 @@ async function appFixture(synchronous:boolean, windows=false,write=false) {
   f.publish();
   const sessions:Array<NonNullable<Awaited<ReturnType<typeof prepareInside>>>>=[];
   return {counts,desktop,queries:()=>queries,receipt(value:string){receipt=value;},
+    unknownNextInspection(){unknownAfterEnable=true;},
+    async restart(){
+      for(const session of sessions)await session.close();
+      sessions.length=0;
+      await f.restart();
+    },
+    async changes(){return f.options.store.db.query<{status:string}>(
+      "SELECT status FROM application_changes ORDER BY ordinal").all();},
     approve(preview:any,id="reviewed") {
       f.binding.approvals.length=0;
       const attempt=f.options.attempt;
@@ -310,6 +329,37 @@ test("application repair can switch back from production and the change budget p
       await expect(app.open()).rejects.toMatchObject({code:"APPLICATION_REVIEW_REQUIRED"});
       expect(app.counts.inputs).toBe(2);
     }finally{await app.close();}
+  }
+});
+
+test("a restarted application-MCP supervisor reconciles a pending setting receipt without replay",{timeout:30_000},async()=>{
+  for(const synchronous of [true,false]) for(const desiredState of ["enabled","managed_off","human"] as const) {
+    const app=await appFixture(synchronous,false,false,true);
+    try {
+      await app.desktop.enable();
+      app.connect();
+      const first=await app.open();
+      app.disconnect();
+      app.unknownNextInspection();
+      await expect(first.handle("capability.call",inspectApp)).rejects.toMatchObject({code:"APPLICATION_SETTING_UNKNOWN"});
+      expect(app.counts.inputs).toBe(1);
+      expect(await app.changes()).toEqual([{status:"pending"}]);
+      if(desiredState==="managed_off")app.disconnect();
+      if(desiredState==="human")app.setGate("human");
+      await app.restart();
+      if(desiredState==="enabled") {
+        const resumed=await app.open();
+        expect(app.counts.inputs).toBe(1);
+        expect(await app.changes()).toEqual([{status:"confirmed"}]);
+        await resumed.close();
+      } else {
+        await expect(app.open()).rejects.toMatchObject({
+          code:desiredState==="human"?"APPLICATION_HELD":"APPLICATION_REVIEW_REQUIRED",
+        });
+        expect(app.counts.inputs).toBe(1);
+        expect(await app.changes()).toEqual([{status:"pending"}]);
+      }
+    } finally {await app.close();}
   }
 });
 

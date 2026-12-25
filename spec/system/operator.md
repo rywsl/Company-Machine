@@ -85,7 +85,7 @@
 
 `operator.script.start` 指定版本、可选入口、输入和逻辑请求标识，受理后交回 Harness 控制权。运行中的程序可使用 `checkpoint` 和 `progress` 记录状态。工位通过同一接口组的 `status`、`result`、`logs`、`pause`、`resume` 和 `stop` 检查或控制程序。生产运行的整体暂停、恢复和取消继续走原有运行控制。
 
-应用源可选 [受管 MCP](../mrl/machine/application.mrl)。宿主提供 desktopApplications 和独立审核的配置配方。只有 custom、crossdesk_app_mcp、recipeRef 与修订匹配的 MCP 源使用此路径。配置和运行共享本机桌面控制域。人工申请阻止后续操作，已发送的操作结束后才授予控制。交还后重新发现。应用绑定会校验桌面代次、工具合同和独立只读身份。两次连接失败才可检查设置，仅凭宿主认定的受管关闭证据允许一个已审核的配置输入。按业务、Machine、单元运行、源和配方记录两次变更上限，输入前保留槽位。缺少回执停止自动配置。关闭输入后重新读取设置并核对 MCP 身份和工具。近期决策记录在 application.lifecycle 事件中。
+应用源可选 [受管 MCP](../mrl/machine/application.mrl)。宿主提供 desktopApplications 和独立审核的配置配方。只有 custom、crossdesk_app_mcp、recipeRef 与修订匹配的 MCP 源使用此路径。配置和运行共享本机桌面控制域。人工申请阻止后续操作，已发送的操作结束后才授予控制。交还后重新发现。应用绑定会校验桌面代次、工具合同和独立只读身份。两次连接失败才可检查设置，仅凭宿主认定的受管关闭证据允许一个已审核的配置输入。按业务、Machine、单元运行、源和配方记录两次变更上限，输入前保留槽位。缺少回执停止自动配置。关闭输入后重新读取设置并核对 MCP 身份和工具。重启后先用新桌面授权只读检查未确认的配置槽位。已开启才确认原槽位，关闭或无法判定时保留 pending 并升级，不再次发送配置输入。确认过程与桌面控制互斥。近期决策记录在 application.lifecycle 事件中。
 
 [应用决策证明](../mrl/machine/Application.lean) 对 80 组合法帧证明配置条件、生产条件、未决效果禁重发和期限范围。决策时间为上限参数，外部程序实时时限、宿主证明来源、用户选择及实际业务回执仍须独立验证。带 lookup 配方的写入按业务、目标、动作和效果键原子保留，审批号单独防重。仅匹配原尝试、工具修订、输入摘要、目标身份及已生效回执的只读核对可结束 pending。无证据或明确未生效时保留待核对，当前不自动重试写入。
 
@@ -198,6 +198,7 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 - 验收：`backend/tests/inside-capabilities.test.ts#application MCP refuses human opt-out, missing approval and schema drift without changing settings`
 - 验收：`backend/tests/inside-capabilities.test.ts#a CrossDesk Windows test window gates the real application MCP handshake and direct reads`
 - 验收：`backend/tests/inside-capabilities.test.ts#application repair can switch back from production and the change budget persists across sessions`
+- 验收：`backend/tests/inside-capabilities.test.ts#a restarted application-MCP supervisor reconciles a pending setting receipt without replay`
 - 验收：`backend/tests/inside-capabilities.test.ts#lost application replies can only read a receipt for the same key document and request`
 
 - 验收：`backend/tests/operator-program.test.ts#reused scripts rebuild the exact author context without consumer powers on both stores`

@@ -117,9 +117,23 @@ export async function prepareInside(options: Options) {
       const scope={businessSystemId:operator.businessSystemId,operatorId:operator.id,machineId:binding.machineId,
         unitRunId:attempt.id,attempt:attempt.attempt};
       const budget=digest([operator.businessSystemId,binding.machineId,attempt.id,source.id,source.application.recipeRef]);
-      const history=await store.db.query<{status:string}>("SELECT status FROM application_changes WHERE binding_id=?").all(budget);
+      const history=await store.db.query<{change_id:string;status:string}>(
+        "SELECT change_id,status FROM application_changes WHERE binding_id=? ORDER BY ordinal").all(budget);
       return applicationProvider(source,{host:applications,scope,
+        pendingChanges:history.filter(item=>item.status==="pending").map(item=>item.change_id),
         remaining:history.some(item=>item.status!=="confirmed")?0:Math.max(0,2-history.length),
+        confirmPending:async ids=>{
+          check(ids.length>0 && ids.length<=2 && new Set(ids).size===ids.length,"APPLICATION_SETTING_UNKNOWN");
+          const placeholders=ids.map(()=>"?").join(",");
+          const before=await store.db.query<{change_id:string;status:string}>(
+            `SELECT change_id,status FROM application_changes WHERE binding_id=? AND change_id IN (${placeholders})`).all(budget,...ids);
+          check(before.length===ids.length && before.every(item=>item.status==="pending" || item.status==="confirmed"),
+            "APPLICATION_SETTING_UNKNOWN");
+          await store.db.query(`UPDATE application_changes SET status='confirmed'
+            WHERE binding_id=? AND status='pending' AND change_id IN (${placeholders})`).run(budget,...ids);
+          const latest=await store.db.query<{status:string}>("SELECT status FROM application_changes WHERE binding_id=?").all(budget);
+          return latest.some(item=>item.status!=="confirmed")?0:Math.max(0,2-latest.length);
+        },
         reserve:async remaining=>{
           const ordinal=3-remaining;
           const id=digest([budget,ordinal]);
