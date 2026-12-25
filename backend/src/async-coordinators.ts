@@ -1310,6 +1310,11 @@ export class AsyncOperatorCoordinator {
         redact: value => redactCredentialValues(value, Object.values(credentials)),
       });
       await program?.restore();
+      const machineOutputs = new Set(claimed.outputs);
+      if (program?.escalation) {
+        signalWaiting = await this.reportSignal(unit, claimed, program.escalation, "script", claimId, machineOutputs);
+        return;
+      }
       const resourceBindings = await listBusinessResourceGrants(store.db, unit.id);
       const configured = resolveOfficialHarness(profile.runtime);
       const credentialName = configured && harnessCredentialVariable(configured);
@@ -1423,7 +1428,6 @@ export class AsyncOperatorCoordinator {
         machineWorkspace = mkdtempSync(join(tmpdir(), "mao-machine-workspace-"));
         if (profile.image) chmodSync(machineWorkspace, 0o777);
       }
-      const machineOutputs = new Set(claimed.outputs);
       const perception = this.options.authoredMachines?.perceptionRuntime;
       const taskContext: OperatorTaskContext = { files: mounted?.files, ...(perception && {
         perception: { ...definition.perceptionCapabilities, transport: transport instanceof AcpTransport ? "acp" : "official-cli" },

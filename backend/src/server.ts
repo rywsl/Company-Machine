@@ -1,5 +1,6 @@
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
+import { recoverLocalRepairs } from "./machine-supervision";
 import { readOperatorPrograms } from "./operator-program";
 import { LogOwners, logOwnerQuery, type OwnerRow } from "./log-owners";
 import { cacheLogLookup, logCandidates, logEvent, sqliteLogQuery, type LogRow } from "./sqlite-event-log";
@@ -1279,6 +1280,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     store.expireHumanActionCards(store.timestamp());
     store.recoverAppliedForemanActions();
     store.recoverOperatorNetworkWaits();
+    recoverLocalRepairs(store.db, store.timestamp(), message => store.enqueueForemanTalk(message).envelope.id);
     for (const event of store.recoverScheduledTasks()) events.notifyCommitted(event);
     store.reconcileCapabilityResolutionCards();
     if (hasForeman()) {

@@ -176,6 +176,10 @@ function legacyPins(db:Database,roots:Roots) {
     for(const r of db.query("SELECT digest FROM intake_uploads JOIN project_sources ON file_ref='cas://'||digest WHERE kind='uploaded_file'").all())roots.keep("project",r.digest);
   }
   if(known.has("operator_program_files"))for(const r of db.query("SELECT digest,size FROM operator_program_files").all())roots.keep("program",r.digest,true,r.size);
+  if(known.has("supervised_work"))for(const r of db.query("SELECT evidence FROM supervised_work WHERE kind='script_repair'").all()) {
+    try { roots.keep("program",JSON.parse(r.evidence).snapshot); }
+    catch { roots.issue("invalid_supervised_program"); }
+  }
   if(known.has("operator_programs"))for(const r of db.query("SELECT snapshot FROM operator_programs").all())roots.keep("program",r.snapshot);
   if(known.has("operator_skill_versions"))for(const r of db.query("SELECT document FROM operator_skill_versions").all()) {
     try {for(const file of JSON.parse(r.document).files)roots.keep("skill",file.digest,true,file.size);}

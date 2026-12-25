@@ -216,7 +216,7 @@ export class OperatorSkills {
     if (!active) throw new Error("OPERATOR_SKILL_NOT_ACTIVE");
     const selected = version(active);
     checkVersion(selected);
-    if (selected.document.files.some(f => programEntry(f.path)) && !await this.author(selected)) {
+    if (selected.document.files.some(f => executableFile(f.path)) && !await this.author(selected)) {
       throw new Error("OPERATOR_SKILL_ORIGIN_UNAVAILABLE");
     }
     const result = await this.db.query(insertIgnore(this.db.dialect ?? "sqlite", "operator_skill_publications",
@@ -280,8 +280,8 @@ export class OperatorSkills {
         WHERE p.business_system_id=? AND p.version_id=?`).get(scope.businessSystemId, id);
       if (!found) throw new Error("OPERATOR_SKILL_PUBLICATION_UNAVAILABLE");
       const parent = version(found);
-      checkVersion(parent);
-      if (parent.document.files.some(f => programEntry(f.path)) && !await this.author(parent)) {
+      checkSkillFiles(parent.document.files);
+      if (parent.document.files.some(f => executableFile(f.path)) && !await this.author(parent)) {
         throw new Error("OPERATOR_SKILL_ORIGIN_UNAVAILABLE");
       }
       return this.saveDocument(scope, args.key === undefined ? found.skill_key : skillKey(args.key), parent.document, verifyOwnership, id);

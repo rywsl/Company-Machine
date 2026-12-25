@@ -796,6 +796,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await business.recoverStaleUnitRuns(cutoff);
     await business.recoverAppliedForemanActions();
     await business.recoverOperatorNetworkWaits();
+    await business.recoverScriptRepairs();
     await business.recoverScheduledTasks();
     await business.reconcileCapabilityResolutionCards();
     await business.resumeResourceRuns();

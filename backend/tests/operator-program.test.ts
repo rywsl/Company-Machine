@@ -247,3 +247,132 @@ test("repeated execution faults stop the repair loop and reach the Foreman witho
     } finally { await f.close(); }
   }
 });
+
+test("managed script decisions cover every frame and reject missing, overlapping and unsafe branches", async () => {
+  const { compileScriptBoundary, scriptBoundary, decideScriptExit } = await import("../src/script-boundary");
+  const text = await Bun.file("spec/mrl/machine/script-boundary.mrl").text();
+  expect(scriptBoundary.size).toBe(48);
+  expect(compileScriptBoundary(text.replaceAll("\r\n","\n")).revision).toBe(scriptBoundary.revision);
+  for (const candidate of [
+    text.replace(/decision\("dispatch".+/, ""),
+    text + '\ndecision("repair","author",300).',
+    text.replace('decision("reconcile","author",60)', 'decision("retry","author",0)'),
+    text.replace('decision("foreman","author",60)', 'decision("repair","author",300)'),
+    text.replace('decision("repair","author",300)', 'decision("repair","author",0)'),
+  ]) expect(() => compileScriptBoundary(candidate)).toThrow("SCRIPT_BOUNDARY_COUNTEREXAMPLE");
+  const ctx = { businessSystemId:"business", unitId:"op", runId:"r", unitRunId:"u", attempt:1 };
+  const origin = { context:ctx, entry:"a.ts", codeDigest:"d", entryDigest:"e", contextRef:"c", sourceVersion:"v", originId:"o" };
+  expect(decideScriptExit(ctx,origin,"fault",0,0).action).toBe("repair");
+  expect(decideScriptExit({...ctx, attempt:2},origin,"fault",0,0).action).toBe("dispatch");
+  expect(decideScriptExit({...ctx, unitId:"op-B"},origin,"fault",0,0).action).toBe("dispatch");
+  expect(decideScriptExit(ctx,undefined,"transient",0,0).action).toBe("hold");
+  expect(decideScriptExit(ctx,origin,"unknown",5,3).action).toBe("reconcile");
+  expect(decideScriptExit(ctx,origin,"transient",1,2).action).toBe("escalate");
+  expect(() => decideScriptExit(ctx,origin,"transient",-1,0)).toThrow("SCRIPT_BOUNDARY_INVALID_COUNTER");
+});
+
+test("script supervision persists the author and evidence atomically and escalates once per deadline", {timeout:30000}, async () => {
+  const { recoverLocalRepairs } = await import("../src/machine-supervision");
+  for (const mode of ["sync","async"] as const) {
+    const f=await setup(mode,[
+      'script.finish({status:"needs_agent",reason:"unknown_dialog"});',
+      'script.finish({status:"completed",result:123});',
+    ]);
+    try {
+      await f.dispatch();
+      if (mode==="sync") await f.dispatch();
+      const db=f.store.db;
+      const read = () => db.query("SELECT * FROM supervised_work WHERE unit_run_id=?").get(f.scope.unitRunId);
+      const work = await read();
+      expect(work).toMatchObject({ phase:"verifying", revision:2, owner_role:"operator", owner_ref:f.scope.unitId });
+      expect(JSON.parse(work.evidence)).toMatchObject({ execution:f.scope, origin:{ context:f.scope, entry:"main.ts" }, reason:"unknown_dialog" });
+      expect((await f.row())?.status).toBe("completed");
+      expect(await db.query("SELECT event_type FROM supervision_events WHERE work_id=? ORDER BY revision").all(work.id))
+        .toEqual([{event_type:"boundary_exit"},{event_type:"replacement"}]);
+      const expire = async () => {
+        await db.query("UPDATE supervised_work SET next_wake_at=? WHERE id=?").run("2020-01-01T00:00:00.000Z",work.id);
+        const tick = () => {
+          const store = f.store;
+          if (store instanceof SqliteStore) recoverLocalRepairs(store.db, store.timestamp(), input=>store.enqueueForemanTalk(input).envelope.id);
+          else return store.recoverScriptRepairs();
+        };
+        await tick();
+        await tick();
+      };
+      await expire();
+      expect(await read()).toMatchObject({phase:"escalated",owner_role:"foreman",revision:3});
+      await expire();
+      expect(await read()).toMatchObject({phase:"quarantined",owner_role:"foreman",revision:4});
+      await expire();
+      expect(await read()).toMatchObject({phase:"quarantined",revision:5});
+      const messages = await db.query<{metadata:string}>("SELECT metadata FROM business_talk_messages WHERE role='system'").all();
+      expect(messages.filter(m=>JSON.parse(m.metadata).work_id===work.id)).toHaveLength(2);
+    } finally { await f.close(); }
+  }
+});
+
+test("a managed program cannot replay an unresolved Machine effect or acknowledge a missing exit record", async () => {
+  const f = await setup("sync",[]);
+  const store = f.store as SqliteStore;
+  const {scope,skills} = f;
+  try {
+    const owner = {token:"claim",scope:null,pid:process.pid};
+    store.claimUnitRun(scope.runId,scope.unitId,"session",owner);
+    await skills.select(scope,false);
+    const saved = await skills.mailbox(scope,"operator.skill.save",files("script.finish({status:'completed'});"),async()=>{},v=>v) as {versionId:string};
+    const engine = new OperatorProgram({scope,skills,db:store.db,claim:{owner:owner.token},verify:async()=>{},redact:v=>v,
+      now:()=>store.clock.now(),event:()=>{}});
+    const call = engine.wrap(undefined);
+    await call("operator.script.start",{versionId:saved.versionId,requestId:"start"},"test");
+    store.db.query("INSERT INTO unit_recovery_calls(unit_run_id,attempt,call_id,kind) VALUES(?,1,'lost','native')").run(scope.unitRunId);
+    let calls=0;
+    const execute=async()=>{calls++; return JSON.stringify({status:"completed"});};
+    store.db.exec("CREATE TRIGGER refuse_work BEFORE INSERT ON supervision_events BEGIN SELECT RAISE(ABORT,'refused'); END");
+    await expect(engine.run(execute,new AbortController().signal)).rejects.toThrow();
+    expect((await f.snapshot()).status).toBe("queued");
+    expect(store.db.query("SELECT * FROM supervised_work").all()).toHaveLength(0);
+    store.db.exec("DROP TRIGGER refuse_work");
+    expect(await engine.run(execute,new AbortController().signal)).toBe("needs_agent");
+    expect(calls).toBe(0);
+    expect(store.db.query("SELECT disposition FROM supervised_work").get()).toEqual({disposition:"reconcile"});
+    await expect(call("operator.script.resume",{},"test")).rejects.toThrow("SUPERVISION_REVISION_CONFLICT");
+    expect((await f.snapshot()).status).toBe("needs_agent");
+  } finally { await f.close(); }
+});
+
+test("an independent promoted trial discharges only the matching script repair on both stores", {timeout:30000}, async () => {
+  const { recoverLocalRepairs } = await import("../src/machine-supervision");
+  for (const mode of ["sync","async"] as const) {
+    const f=await setup(mode,[
+      'script.finish({status:"needs_agent",reason:"unknown_dialog"});',
+      'script.finish({status:"completed",result:234});',
+    ]);
+    try {
+      await f.dispatch();
+      if (mode==="sync") await f.dispatch();
+      const db=f.store.db;
+      const revision=(await f.snapshot()).versionId;
+      const independent={...f.scope,runId:"trial",unitRunId:"trial"};
+      const now=f.store.timestamp();
+      await db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,attempt,created_at,updated_at) VALUES(?,?,?,'running',1,?,?)")
+        .run(independent.unitRunId,independent.runId,independent.unitId,now,now);
+      const trial=await f.skills.select(independent,false);
+      expect(trial).toMatchObject([{trial:true,version:{id:revision}}]);
+      await f.skills.recordScriptUse(independent,revision,"main.ts",true);
+      await db.query("INSERT INTO operator_programs(unit_run_id,attempt,revision,status,updated_at,snapshot) VALUES(?,1,1,'completed',?,?)")
+        .run(independent.unitRunId,now,"trial");
+      await db.query("UPDATE unit_runs SET status='completed',outputs=?,accepted_output_contract=? WHERE id=?")
+        .run('["artifact://trial-product"]',"accepted",independent.unitRunId);
+      await f.skills.finish(independent);
+      expect((await f.skills.list(independent)).heads[0].versionId).toBe(revision);
+      await db.query("UPDATE supervised_work SET next_wake_at=? WHERE unit_run_id=?").run(now,f.scope.unitRunId);
+      const store=f.store;
+      if (store instanceof SqliteStore) recoverLocalRepairs(store.db,store.timestamp(),()=>{throw Error("unexpected escalation");});
+      else await store.recoverScriptRepairs();
+      expect(await db.query("SELECT phase,next_wake_at FROM supervised_work WHERE unit_run_id=?").get(f.scope.unitRunId))
+        .toEqual({phase:"resolved",next_wake_at:null});
+      const evidence=await db.query<{evidence:string}>("SELECT evidence FROM supervision_events WHERE event_type='verified'").get();
+      expect(JSON.parse(evidence!.evidence)).toMatchObject({versionId:revision,trial:independent.unitRunId});
+    } finally {await f.close();}
+  }
+});

@@ -1,0 +1,14 @@
+// The host supplies one authenticated frame. No actor ID or grant comes from script output.
+module machine.script_boundary.
+@input rel frame(origin: string, trigger: string, retries: string, repairs: string).
+rel decision(action: string, responsible: string, claim_s: int).
+decision("reconcile","author",60) :- frame(O,"unknown",_,_), O != "missing".
+decision("hold","foreman",60) :- frame("missing",_,_,_).
+decision("escalate","foreman",60) :- frame(O,T,_,"spent"), O != "missing", T != "unknown".
+decision("retry","author",0) :- frame(O,"transient","open","open"), O != "missing".
+rel exit_to(owner: string).
+exit_to(O) :- frame(O,"fault",_,"open"), O != "missing".
+exit_to(O) :- frame(O,"transient","spent","open"), O != "missing".
+decision("repair","author",300) :- exit_to("current").
+decision("dispatch","author",60) :- exit_to("other").
+decision("foreman","author",60) :- exit_to("foreman").

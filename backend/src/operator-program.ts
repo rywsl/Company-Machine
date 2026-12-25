@@ -1,3 +1,6 @@
+import { commitSupervisedWrites, replacementWrites, scriptExitWrites } from "./machine-supervision";
+import { decideScriptExit, scriptBoundary, scriptEffectUnknown } from "./script-boundary";
+import type { ScriptOrigin } from "./operator-skills";
 import { operatorFeedback } from "./prompt-feedback";
 import { randomUuid } from "./legacy/foundation";
 import { createHash } from "node:crypto";
@@ -16,6 +19,8 @@ type State = {
   status: "queued" | "running" | "waiting" | "paused" | "stopped" | "needs_agent" | "completed";
   scriptId: string; requestId: string; versionId: string; entry: string; fingerprint: string;
   codeDigest?: string; originId?: string; failedCode?: string[];
+  boundaryRevision?: string;
+  disposition?: ReturnType<typeof decideScriptExit>["action"];
   lastFault?: { reason: string; count: number };
   activeMs: number; waitingMs: number; agentStarts: number; reused: boolean; trial: boolean;
   input: unknown; checkpoint?: unknown; progress?: unknown; diagnostics?: unknown; result?: unknown;
@@ -84,6 +89,7 @@ export class OperatorProgram {
   get yielding() { return this.launching; }
   // Two repair turns are enough to distinguish a recurring execution fault from a single exception.
   get escalation() {
+    if (this.state?.disposition && this.state.disposition !== "repair") return this.unresolved;
     const fault = this.state?.lastFault;
     if (fault && fault.count >= 3 && (transient.has(fault.reason)
       || ["script_failed", "delivery_incomplete", "retry_exhausted", "machine_call_failed"].includes(fault.reason))) return this.unresolved;
@@ -129,7 +135,7 @@ export class OperatorProgram {
       execution: operatorExecution(this.contract, this.state ?? this.previous, this.delivered(task)) };
   }
 
-  private async persist(next: State, event: string) {
+  private async persist(next: State, event: string, exit?: { decision: ReturnType<typeof decideScriptExit>; origin?: ScriptOrigin }) {
     const { scope, db, skills, now, verify } = this.opts;
     const at = now().toISOString();
     const prior = this.state;
@@ -155,14 +161,21 @@ export class OperatorProgram {
     const fence = `EXISTS (SELECT 1 FROM unit_runs u WHERE u.id=? AND u.attempt=? AND u.status='running'
       AND (u.error IS NULL OR u.error<>'project-secret-updated') AND ${owner})`;
     const identity = [scope.unitRunId, scope.attempt, "owner" in claim ? claim.owner : claim.session];
-    const result = this.revision
-      ? await db.query(`UPDATE operator_programs SET revision=revision+1,status=?,reason=?,updated_at=?,snapshot=?,summary=?
-          WHERE unit_run_id=? AND attempt=? AND revision=? AND ${fence}`)
-        .run(state.status, state.reason ?? null, at, hash, summary, scope.unitRunId, scope.attempt, this.revision, ...identity)
-      : await db.query(`INSERT INTO operator_programs(unit_run_id,attempt,revision,status,reason,updated_at,snapshot,summary)
-          SELECT ?,?,?,?,?,?,?,? WHERE ${fence}`)
-        .run(scope.unitRunId, scope.attempt, 1, state.status, state.reason ?? null, at, hash, summary, ...identity);
-    if (!result.changes) throw error("OPERATOR_SCRIPT_REVISION_CONFLICT");
+    const update = this.revision
+      ? { sql: `UPDATE operator_programs SET revision=revision+1,status=?,reason=?,updated_at=?,snapshot=?,summary=?
+          WHERE unit_run_id=? AND attempt=? AND revision=? AND ${fence}`,
+        params: [state.status, state.reason ?? null, at, hash, summary, scope.unitRunId, scope.attempt, this.revision, ...identity] }
+      : { sql: `INSERT INTO operator_programs(unit_run_id,attempt,revision,status,reason,updated_at,snapshot,summary)
+          SELECT ?,?,?,?,?,?,?,? WHERE ${fence}`,
+        params: [scope.unitRunId, scope.attempt, 1, state.status, state.reason ?? null, at, hash, summary, ...identity] };
+    if (exit) {
+      const writes = scriptExitWrites({ scope, ...exit, snapshot: hash, at, reason: state.reason!,
+        versionId: state.versionId, scriptId: state.scriptId, entry: state.entry, revision: this.revision + 1 });
+      await commitSupervisedWrites(db, "owner" in claim, [update, ...writes]);
+    } else if (prior?.status === "needs_agent" && state.status === "queued" && prior.disposition) {
+      const writes = await replacementWrites(db, scope, prior.scriptId, this.revision, state.versionId, state.entry, at);
+      await commitSupervisedWrites(db, "owner" in claim, [update, ...writes]);
+    } else if (!(await db.query(update.sql).run(...update.params)).changes) throw error("OPERATOR_SCRIPT_REVISION_CONFLICT");
     this.revision++;
     this.state = state;
     await this.opts.event("operator.program." + event, { ...scope, scriptId: state.scriptId, versionId: state.versionId,
@@ -238,6 +251,7 @@ export class OperatorProgram {
       if (repairRequired(prior) && prior?.versionId === args.versionId) throw repairError();
       const bundle = await skills.scriptBundle(scope, args.versionId, args.entry as string | undefined);
       const origin = await skills.scriptOrigin(scope, bundle.versionId, bundle.entry);
+      if (!origin) throw error("OPERATOR_SCRIPT_ORIGIN_REQUIRED");
       const failedCode = prior?.failedCode ?? [];
       if (failedCode.includes(bundle.codeDigest) || repairRequired(prior) && prior?.codeDigest === bundle.codeDigest) throw repairError();
       const input = bounded(args.input ?? null, 128 * 1024);
@@ -253,7 +267,7 @@ export class OperatorProgram {
       const at = now().toISOString();
       const next = { scriptId: randomUuid(), versionId: bundle.versionId, entry: bundle.entry, requestId: args.requestId,
         status: "queued" as const, input, fingerprint, checkpoint: keep ? prior.checkpoint : undefined,
-        codeDigest: bundle.codeDigest, originId: origin?.originId, failedCode: repairRequired(prior) && prior?.codeDigest ? [...failedCode, prior.codeDigest] : failedCode,
+        boundaryRevision: scriptBoundary.revision, codeDigest: bundle.codeDigest, originId: origin?.originId, failedCode: repairRequired(prior) && prior?.codeDigest ? [...failedCode, prior.codeDigest] : failedCode,
         executions: state?.executions ?? 0, waitCount: 0, interventions: state?.interventions ?? 0, lastFault: state?.lastFault,
         activeMs: state?.activeMs ?? 0, waitingMs: state?.waitingMs ?? 0, agentStarts: (state?.agentStarts ?? 0) + 1,
         reused: bundle.trial || !(await this.opts.db.query("SELECT 1 FROM operator_skill_versions WHERE id=? AND source_unit_run_id=? AND source_attempt=?")
@@ -311,7 +325,16 @@ export class OperatorProgram {
       }
       const bundle = await skills.scriptBundle(scope, saved.versionId, saved.entry);
       const origin = await skills.scriptOrigin(scope, saved.versionId, saved.entry);
-      if (saved.originId && saved.originId !== origin?.originId) throw error("OPERATOR_SCRIPT_ORIGIN_CHANGED");
+      const changed = saved.boundaryRevision && saved.boundaryRevision !== scriptBoundary.revision;
+      const unavailable = !origin || saved.originId && saved.originId !== origin.originId;
+      if (changed || unavailable || await scriptEffectUnknown(this.opts.db, scope)) {
+        const trusted = unavailable ? undefined : origin;
+        const decision = decideScriptExit(scope, trusted, "unknown", saved.waitCount, saved.interventions);
+        await this.persist({ ...saved, status: "needs_agent", disposition: decision.action,
+          reason: changed ? "policy_changed" : unavailable ? "origin_missing" : "effect_unknown",
+          interventions: saved.interventions + 1 }, "needs_agent", { decision, origin: trusted });
+        return "needs_agent";
+      }
       await this.persist({ ...saved, status: "running", resumeAt: undefined, reason: undefined,
         executions: saved.executions + 1 }, saved.status === "queued" ? "started" : "resumed");
       const controller = this.running = new AbortController();
@@ -354,7 +377,8 @@ export class OperatorProgram {
       const state = this.state!;
       const next = { ...state, checkpoint: output.checkpoint === undefined ? state.checkpoint : output.checkpoint,
         diagnostics: output.diagnostics };
-      if (output.status === "completed") {
+      const unknown = await scriptEffectUnknown(this.opts.db, scope);
+      if (!unknown && output.status === "completed") {
         await skills.recordScriptUse(scope, saved.versionId, saved.entry, true);
         await this.persist({ ...next, status: "completed", result: output.result }, "completed");
         return "completed";
@@ -362,9 +386,13 @@ export class OperatorProgram {
       const reason = code(output.reason);
       const wait = reason !== "delivery_incomplete" && (output.status === "waiting" || output.status === "retrying"
         || (output.status === "failed" && transient.has(reason)));
-      if (wait && state.waitCount < 5) {
-        const hint = typeof output.resumeAt === "string" ? Date.parse(output.resumeAt) : NaN;
-        const time = now().getTime();
+      const hint = typeof output.resumeAt === "string" ? Date.parse(output.resumeAt) : NaN;
+      const time = wait ? now().getTime() : 0;
+      // Never shorten a caller's requested delay to fit the recovery window.
+      const boundedWait = wait && transient.has(reason) && !(hint > time + 15 * 60_000);
+      const decision = decideScriptExit(scope, origin, unknown ? "unknown" : boundedWait ? "transient" : "fault",
+        state.waitCount, state.interventions);
+      if (decision.action === "retry") {
         const backoff = (reason === "rate_limit" ? 60_000 : 1_000) * 2 ** state.waitCount;
         const wake = hint > time ? hint : time + backoff;
         await this.persist({ ...next, status: "waiting", reason, waitCount: state.waitCount + 1,
@@ -372,10 +400,10 @@ export class OperatorProgram {
         continue;
       }
       await skills.recordScriptUse(scope, saved.versionId, saved.entry, false, reason === "delivery_incomplete");
-      const fault = wait && !transient.has(reason) ? "retry_exhausted" : reason;
+      const fault = unknown ? "effect_unknown" : reason;
       const lastFault = { reason: fault, count: state.lastFault?.reason === fault ? state.lastFault.count + 1 : 1 };
-      await this.persist({ ...next, status: "needs_agent", reason: fault, lastFault,
-        interventions: state.interventions + 1 }, "needs_agent");
+      await this.persist({ ...next, status: "needs_agent", reason: fault, lastFault, disposition: decision.action,
+        interventions: state.interventions + 1 }, "needs_agent", { decision, origin });
       return "needs_agent";
     }
     return this.state?.status;

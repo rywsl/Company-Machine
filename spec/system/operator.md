@@ -34,6 +34,11 @@
 - 实现：`backend/src/legacy/operator.ts#renderBrief`
 
 - 实现：`backend/src/operator-program.ts#OperatorProgram`
+- 实现：`backend/src/script-boundary.ts#compileScriptBoundary`
+- 实现：`backend/src/script-boundary.ts#decideScriptExit`
+- 实现：`backend/src/machine-supervision.ts#scriptExitWrites`
+- 实现：`backend/src/machine-supervision.ts#recoverLocalRepairs`
+- 实现：`backend/src/machine-supervision.ts#recoverProviderRepairs`
 - 实现：`backend/src/operator-program.ts#operatorExecution`
 - 实现：`backend/src/operator-machine-client.mjs#deliver`
 - 实现：`backend/src/production-delivery.ts#freezeProduction`
@@ -124,6 +129,10 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 平台从已固定版本或本次尝试自行保存的草稿加载程序，核验内容摘要。运行时先确认领取权再提交快照，更新时复查版本号和领取权。等待会释放脚本进程，保留定时唤醒与运行领取权。服务重启或暂停后重读原程序、已确认断点和同一尝试的 Machine 回执。相同版本和参数可复用上次进度，修复后的程序用 `resumeFrom` 明确标识兼容的前一个脚本。程序对可能重复的操作须用稳定请求标识核对回执。
 
+托管程序默认边界由 [MRL 规则](../mrl/machine/script-boundary.mrl) 和独立宿主合同共同决定。对来源、触发类型和两类剩余次数的 48 种组合校验唯一结果。来源未确认、策略版本变动或回执未决，均不允许自动继续。运行前和处理结果时复查未决调用。脚本报告的等待原因仅有 rate_limit、timeout、temporary_unavailable 和 dependency_unavailable 可自动退避，单次提示超过 15 分钟则交由责任方处理。累计两次介入后再次越界交厂长复核，变换错误名不会清空同一尝试的介入计数。
+
+程序断点、越界事件和维修义务在同一事务登记。当前编写尝试可在 300 秒内提交修订。其他来源另记原作者及上下文，交厂长协调，不能在采用者会话冒充作者。未决回执只待核对。超期从工位升级厂长，厂长超期后转隔离复查，定时检查不反复发送新消息。业务完成不直接清偿缺陷。核销当前尝试提交的替代修订须在复查时有不同尝试、相同工位和入口、改变的代码、受管程序成功及业务验收产生的独立晋升证据。诊断数据不包含原作者的私有脚本输入或检查点。
+
 暂时性错误按未来的 `resumeAt` 恢复，缺省时采用指数退避。最多连续自动等待五轮，仍需处理时唤醒工位 Agent。明确报告 `needs_agent`、退出异常、缺少有效结果或交付不全也交回工位。无人解决的执行故障由厂长接管。托管进程每次运行上限 24 小时，连续 5 分钟无邮箱活动时由看护定时器中止并交给工位诊断。已有独立脚本模式仍使用原执行约束。
 
 同一尝试内相同暂时性错误、`script_failed`、`delivery_incomplete`、`retry_exhausted` 或 `machine_call_failed` 连续三次需要介入时，平台在两次修复机会后直接登记厂长执行故障。自动等待本身不计入介入次数。登录授权和业务决策维持各自通道。
@@ -152,6 +161,12 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 数值不合格返回 `quality-number-failed`。缺少、拒绝或失效的独立回执分别对应 `independent-review-required`、`independent-review-rejected`、`independent-review-invalid`。创建运行时如质检配置失效，返回 `BUSINESS_RUN_CONTRACT_INVALID`，连线记录配置故障，不要求补充运行参数。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/operator-program.test.ts#an independent promoted trial discharges only the matching script repair on both stores`
+
+- 验收：`backend/tests/operator-program.test.ts#managed script decisions cover every frame and reject missing, overlapping and unsafe branches`
+- 验收：`backend/tests/operator-program.test.ts#script supervision persists the author and evidence atomically and escalates once per deadline`
+- 验收：`backend/tests/operator-program.test.ts#a managed program cannot replay an unresolved Machine effect or acknowledge a missing exit record`
 
 - 验收：`backend/tests/operator-skills.test.ts#script authorship binds the writing attempt and follows published copies across distinct entries`
 

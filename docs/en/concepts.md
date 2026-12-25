@@ -66,6 +66,8 @@ When multiple ports share one product type, the Machine must specify `portId` on
 
 Adopting or renaming a published skill preserves the original script revision and writing context. Saving an edited revision records the current author. Separate attempts can independently save identical bytes without sharing an identity. Review, save and verify older scripts with missing provenance before publishing them again.
 
+When a managed script leaves its permitted flow, the platform saves the checkpoint and repair responsibility together. Reconcile unresolved Machine calls before repeating an action. The original active attempt has five minutes to submit a replacement. The Foreman coordinates other contexts and overdue work. A successful delivery leaves the defect open until an independent trial verifies the replacement.
+
 ## Reviewing older runs after an upgrade
 
 The upgrade restores a pending contract only when the original published snapshot, units, links and inputs agree. An administrator can call `inspectDeliveryHistory(store, systemId)` in `backend/src/production-history.ts` to review historical runs with incomplete evidence. The report lists run IDs, unit run IDs and empty deliveries. It never changes results or restarts completed work.

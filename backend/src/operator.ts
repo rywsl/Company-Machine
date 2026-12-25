@@ -672,6 +672,10 @@ export class OperatorCoordinator {
         redact: value => redactCredentialValues(value, Object.values(credentials)),
       });
       await program?.restore();
+      if (program?.escalation) {
+        foremanActionRequested = this.reportSignal(unit, claimed, program.escalation, "script", owner.token, outputIds);
+        return null;
+      }
       if (!this.options.operatorMailbox) {
         const calls = this.machineCalls(unit, claimed, owner.token, taskContext, machineWorkspace ? {
           root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined,

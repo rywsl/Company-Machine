@@ -68,6 +68,7 @@ import { resolveOperatorBinding, type OperatorBinding, type OperatorBindingFailu
 import { dispatchBindingEvidence } from "./operator-dispatch-evidence";
 import { activeForemanProfileKey } from "./harness-verification";
 import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchema, operatorFaultSignal, operatorFaultSignals, operatorFaultSource, recoverableOperatorFaults, verifiedOperatorFaults, type OperatorFaultDetails } from "./operator-faults";
+import { recoverProviderRepairs } from "./machine-supervision";
 import { operatorSkillSchema } from "./operator-skills";
 import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, duePatrol, experienceReviewStateKey,
   foremanPatrolCancelledEvent, foremanPatrolMessage, foremanPatrolScheduledEvent, foremanPatrolSchema, foremanPatrolSkippedEvent, foremanPatrolWork,
@@ -2697,6 +2698,11 @@ export class AsyncBusinessStore {
         (unit.status='queued' OR (unit.status='waiting_resources' AND unit.error IN (${dispatchWaitClause.sql}))))
       ORDER BY run.created_at,run.id`).all(...(onlyTrigger ? [onlyTrigger] : []), ...dispatchWaitClause.params);
     return rows.map(({ id }) => id);
+  }
+
+  async recoverScriptRepairs() {
+    await recoverProviderRepairs(this.db, this.timestamp(), work => this.atomic(work),
+      async (tx, message) => (await this.insertForemanTalk(tx, message)).envelope.id);
   }
 
   async recoverOperatorNetworkWaits(): Promise<void> {
