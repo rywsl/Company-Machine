@@ -570,6 +570,40 @@ test("authored Machine tools return product drafts through the receipt while the
   }
 });
 
+test("declared Machine writes survive lost replies and aliases cannot replay them on either store",async()=>{
+  for (const mode of ["sync","async"]) {
+    const files=await sourceDirectory();
+    const store=mode==="sync"?new SqliteStore(":memory:",":memory:"):
+      await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({dsn:"sqlite://:memory:"})));
+    const definition={...machine.metadata.authoredMachine as object,tools:[
+      {name:"export",entrypoint:"entry.ts",effects:["write"]},
+      {name:"download",entrypoint:"entry.ts",effects:["export"]},
+    ]};
+    const request={machine:{...machine,metadata:{authoredMachine:definition}},project,caller:caller("a"),
+      requestId:"order-42",tool:"export",input:{note:"orders"}};
+    let calls=0;
+    const runtime=()=>new AuthoredMachineRuntime({
+      provider:()=>fixtureProvider(async()=>{if(++calls===1)throw new Error("lost reply");}),
+      prepareSources:files.prepare,
+      state:store instanceof SqliteStore?syncAuthoredMachineState(store.db):asyncAuthoredMachineState(store.db),
+    });
+    try {
+      await seed(store.db,mode==="async");
+      await expect(runtime().invoke(request)).rejects.toHaveProperty("code","AUTHORED_MACHINE_OUTCOME_UNKNOWN");
+      await expect(runtime().invoke({...request,caller:{...request.caller,attempt:2}})).rejects.toHaveProperty("code","AUTHORED_MACHINE_OUTCOME_UNKNOWN");
+      for(const change of [{input:{note:"changed"}},{tool:"download"},{tool:undefined},
+        {machine:{...machine,metadata:{authoredMachine:{...definition,tools:[{...definition.tools[0],effects:["read"]}]}}}}]) {
+        await expect(runtime().invoke({...request,...change})).rejects.toHaveProperty("code","AUTHORED_MACHINE_CALL_CONFLICT");
+      }
+      expect(calls).toBe(1);
+      const next={...request,requestId:"order-43"};
+      await runtime().invoke(next);
+      expect(await runtime().invokeWithReceipt(next)).toMatchObject({replayed:true});
+      expect(calls).toBe(2);
+    } finally {await store.close();files.close();}
+  }
+});
+
 test("a database call with uncertain output does not execute the same input again", async () => {
   const files = await sourceDirectory();
   const store = new SqliteStore(":memory:", ":memory:");

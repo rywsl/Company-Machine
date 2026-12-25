@@ -395,8 +395,12 @@ export class AuthoredMachineRuntime {
     } : undefined);
     if (!source) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 发布时的源码版本");
     const selectedTool = tool === undefined ? undefined : definition.tools?.find((item) => item.name === tool);
+    const changesExternalState = (item:AuthoredMachineTool) => item.effects?.some(effect => !["none","read","query"].includes(effect));
+    // An unnamed call can still reach the default entrypoint of a write tool.
+    const externalWrite = selectedTool ? changesExternalState(selectedTool) :
+      definition.tools?.some(item => item.entrypoint===definition.entrypoint && changesExternalState(item));
     const eligible = this.options.execution && !definition.usesPostgres && !trial && !review && !programFiles && !reviewFiles?.length
-      && !selectedTool?.effects?.some(effect => !["none", "read", "query"].includes(effect))
+      && !externalWrite
       && this.options.provider().name === "local";
     const requireUnbound = async () => {
       if (this.options.execution && !eligible) await (await this.options.execution()).ledger.requireUnbound(machine.id);
@@ -426,8 +430,10 @@ export class AuthoredMachineRuntime {
       if (review) await this.options.state.assertReview!(invocation, callId);
     };
     const state = this.options.state;
-    const conflict = () => new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "请为不同的 Machine 输入使用新的请求 ID");
-    const uncertain = () => new FactoryError("AUTHORED_MACHINE_DATABASE_OUTCOME_UNKNOWN", "Machine 的数据库操作可能已完成，请核对业务记录");
+    const conflict = () => new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "请求 ID 已绑定其他输入或操作，请先核对原业务记录");
+    const uncertain = () => definition.usesPostgres
+      ? new FactoryError("AUTHORED_MACHINE_DATABASE_OUTCOME_UNKNOWN", "Machine 的数据库操作可能已完成，请核对业务记录",{callId})
+      : new FactoryError("AUTHORED_MACHINE_OUTCOME_UNKNOWN", "Machine 写入结果待核对，请先检查原业务记录，勿重复提交",{callId});
     const capability = this.options.postgres;
     const pg = definition.usesPostgres ? await capability?.grant(machine) : undefined;
     const checkGrant = async () => {
@@ -440,6 +446,13 @@ export class AuthoredMachineRuntime {
     await requireUnbound();
     await checkGrant();
     const binding = callBinding(effective, caller, selectedSourceRef, tool, revisionId ?? caller.revisionId, ownershipDigest, pg);
+    // Changing the tool alias cannot turn a pending write into a new operation.
+    // Keep existing database claim keys and the private trial/review namespaces.
+    const operationId = !trial && !review
+      ? digestBytes(canonicalBytes(["mao.machine-effect/1",machine.id,caller.unitRunId,requestId])) : callId;
+    const effectId = pg ? callId : operationId;
+    const effectDigest = pg || !externalWrite ? digest :
+      digestBytes(canonicalBytes(["mao.machine-effect/1",binding,digest,reviewFilesDigest??null]));
     for (let attempt = 0; attempt < retryLimit; attempt++) {
       await checkActive();
       const replay = await state.replay(callId);
@@ -464,8 +477,8 @@ export class AuthoredMachineRuntime {
         return { ...trialReceipt, output: saved, products: [], state: undefined, callId,
           ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), ...(ownershipDigest && { ownershipDigest }), sourceRef: selectedSourceRef };
       }
-      const previousClaim = await state.databaseClaim(callId);
-      if (previousClaim) throw previousClaim.digest === digest ? uncertain() : conflict();
+      const previousClaim = await state.effectClaim(operationId) ?? (operationId!==callId ? await state.effectClaim(callId) : null);
+      if (previousClaim) throw previousClaim.digest === effectDigest ? uncertain() : conflict();
       const current = await state.read(machine.id, trial);
       const connection = pg ? await capability!.service.connect({ businessSystemId: machine.businessSystemId, machineId: machine.id }, pg) : undefined;
       let started = false;
@@ -495,10 +508,10 @@ export class AuthoredMachineRuntime {
             await requireUnbound();
             await state.trackCall?.(invocation, callId, pg ? "database" : "native");
             await checkActive();
-            if (!pg) return;
+            if (!pg && !externalWrite) return;
             await checkGrant();
-            const previous = await state.claimDatabaseCall(callId, digest);
-            if (previous !== null) throw previous === digest ? uncertain() : conflict();
+            const previous = await state.claimEffect(effectId, effectDigest);
+            if (previous !== null) throw previous === effectDigest ? uncertain() : conflict();
             started = true;
           }, reviewFiles, programFiles, trial?.tree);
         if (review && result.products.length) throw new FactoryError("AUTHORED_MACHINE_REVIEW_PRODUCTS", "质检 Machine 只能返回判定和证据，不能生成业务产物");

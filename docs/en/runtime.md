@@ -439,6 +439,8 @@ For `MACHINE_REVISION_STALE`, use `machine.dev.checkout` to check out the curren
 
 ## Delivery failures
 
+Declare `write` in `effects` for Machine tools that change external state. Keep one `requestId` per operation. On `AUTHORED_MACHINE_OUTCOME_UNKNOWN`, use a read-only lookup to check the original operation before taking any further action. Changing tool names or generating a new request ID can obscure the original outcome.
+
 Check subscribed events, destination, project scope and attempts in the integration panel. A missing secret consumes an attempt. Reconcile by `x-mao-event-id` to avoid processing duplicates. For HMAC, use the shared secret to compute HMAC-SHA256 over the value of `x-mao-timestamp`, a literal period and the raw body, in that order. Compare the hex digest with the value after `sha256=` in `x-mao-signature`. For Bearer authentication check the authorization header.
 
 Subscriptions to `delivery.completed` and `delivery.failed` forward a single level of results for original deliveries. Delivery of the outcome notification does not trigger another notification.

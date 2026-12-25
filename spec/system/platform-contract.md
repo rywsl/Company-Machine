@@ -33,6 +33,7 @@
 - 实现：`backend/src/run-work-log.ts#readOperatorEvidence`
 - 实现：`backend/src/run-work-log.ts#foremanFaultEvidence`
 - 实现：`backend/src/authored-machine.ts#authoredMachineForCaller`
+- 实现：`backend/src/authored-machine.ts#AuthoredMachineRuntime`
 - 实现：`backend/src/authored-machine.ts#stageMachineFiles`
 - 实现：`backend/src/authored-machine.ts#productReviewCallId`
 - 实现：`backend/src/authored-machine-state.ts#reviewAuthorization`
@@ -65,6 +66,8 @@
 - 独立质检 Machine 可在默认导出函数中通过 `reviewFiles` 读取本次送审附件。每项包含原始路径标签 `path`、运行时可读路径 `localPath`、SHA-256 摘要 `digest` 和字节数 `size`。没有附件时省略该字段。普通调用传入的 `input.reviewFiles` 只属于业务输入，不能获得文件访问权。
 
 ## 5. 行为
+
+自编 Machine 将声明了 `none`、`read`、`query` 以外效果的工具视为外部写入。未指定工具而使用同一写入入口时也受约束。非数据库生产写入在执行前独占 Machine、UnitRun、请求号对应的操作，摘要绑定输入、来源、工具和调用合同。使用同一编号改名调用、切换入口或变更声明不能重复发送。只有已提交的匹配回执可直接返回。发出后断线、退出状态不明或状态提交冲突均进入 `AUTHORED_MACHINE_OUTCOME_UNKNOWN`，跨尝试和进程重启保持冻结。私有试验、独立质检和历史数据库调用保留原请求标识规则。不同请求号对应的外部业务效果仍需具体软件提供核对方式。
 
 `platformPromptFiles` 根据角色与提示词语言生成相对路径和文件正文，动态写入该角色的权限说明以及当前支持的浏览器操作名。实际挂载和按需评测共用同一渲染入口。厂长另获 `contract/foreman/` 与邮箱助手，Operator 和脚本使用 `machine.mjs`。脚本接管后沿用工位邮箱的语言设置，原邮箱不再具有交付权。平台提供的文字说明不替代工具授权或业务回执。
 
@@ -132,6 +135,8 @@
 - 验收：`backend/tests/business-runtime.test.ts#operator evidence retains terminal failures and risk stops across streamed replies without mixing projects or attempts`
 - 验收：`backend/tests/foreman.test.ts#a project fault permits only read access to the operator identified by the current fault`
 - 验收：`backend/tests/authored-machine.test.ts#authored Machine pins an archived source and commits shared state and idempotent replies`
+- 验收：`backend/tests/authored-machine.test.ts#declared Machine writes survive lost replies and aliases cannot replay them on either store`
+- 验收：`backend/tests/authored-machine.test.ts#a database call with uncertain output does not execute the same input again`
 - 验收：`backend/tests/authored-machine.test.ts#authored Machine tools return product drafts through the receipt while the public invoke hides them`
 - 验收：`backend/tests/authored-machine.test.ts#local review Machines read verified copies without exposing the blob store or trusting input paths`
 - 验收：`backend/tests/authored-machine.test.ts#container review descriptors point only to verified files in the read-only runner mount`

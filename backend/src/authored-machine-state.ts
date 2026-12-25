@@ -56,8 +56,8 @@ export type AuthoredMachineState = {
   read(machineId: string, trial?: MachineTrial): State | null | Promise<State | null>;
   replay(callId: string): Receipt | null | Promise<Receipt | null>;
   commit(input: Commit): boolean | Promise<boolean>;
-  databaseClaim(callId: string): ReceiptDigest | null | Promise<ReceiptDigest | null>;
-  claimDatabaseCall(callId: string, digest: string): string | null | Promise<string | null>;
+  effectClaim(callId: string): ReceiptDigest | null | Promise<ReceiptDigest | null>;
+  claimEffect(callId: string, digest: string): string | null | Promise<string | null>;
 };
 
 type ReceiptDigest = { digest: string };
@@ -118,8 +118,10 @@ function verifyReview(input: Invocation, callId: string, product: { producer: st
 }
 
 const insertReceipt = "INSERT INTO authored_machine_calls(id,digest,output) VALUES (?,?,?)";
-const readDatabaseClaim = "SELECT digest FROM authored_machine_database_claims WHERE id=?";
-const databaseClaim = (dialect: StateDatabase["dialect"]) => dialect === "mysql"
+// Keep the original SQL table so a PostgreSQL operation pending at upgrade
+// remains fenced. Other declared external writes use a binding-aware digest.
+const readEffectClaim = "SELECT digest FROM authored_machine_database_claims WHERE id=?";
+const effectClaim = (dialect: StateDatabase["dialect"]) => dialect === "mysql"
   ? "INSERT IGNORE INTO authored_machine_database_claims(id,digest) VALUES (?,?)"
   : "INSERT INTO authored_machine_database_claims(id,digest) VALUES (?,?) ON CONFLICT(id) DO NOTHING";
 function writeState(dialect: StateDatabase["dialect"], input: Commit, asyncClaims: boolean): [string, ...Array<string | number>] {
@@ -189,10 +191,10 @@ export function syncAuthoredMachineState(db: StateDatabase): AuthoredMachineStat
     trackCall: (caller, id, kind) => trackUnitCall(db, caller, id, kind),
     read: (id, trial) => trial ? db.query<State>(readTrial).get(id, trial.key) : db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),
-    databaseClaim: (id) => db.query<ReceiptDigest>(readDatabaseClaim).get(id),
-    claimDatabaseCall: (id, digest) => db.transaction(() => {
-      if (db.query(databaseClaim(db.dialect)).run(id, digest).changes) return null;
-      return db.query<{ digest: string }>(readDatabaseClaim).get(id)?.digest ?? digest;
+    effectClaim: (id) => db.query<ReceiptDigest>(readEffectClaim).get(id),
+    claimEffect: (id, digest) => db.transaction(() => {
+      if (db.query(effectClaim(db.dialect)).run(id, digest).changes) return null;
+      return db.query<{ digest: string }>(readEffectClaim).get(id)?.digest ?? digest;
     }).immediate(),
     commit: (input) => input.applyExecution ? input.applyExecution(tx=>writeCall(tx,input,false)).catch(replayOrFail) : db.transaction(() => {
       if (input.trial) assertTrial(input);
@@ -224,10 +226,10 @@ export function asyncAuthoredMachineState(db: AsyncStateDatabase): AuthoredMachi
     trackCall: (caller, id, kind) => trackUnitCall(db, caller, id, kind),
     read: (id, trial) => trial ? db.query<State>(readTrial).get(id, trial.key) : db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),
-    databaseClaim: (id) => db.query<ReceiptDigest>(readDatabaseClaim).get(id),
-    claimDatabaseCall: (id, digest) => db.transaction(async (transaction) => {
-      if ((await transaction.query(databaseClaim(db.dialect)).run(id, digest)).changes) return null;
-      return (await transaction.query<{ digest: string }>(readDatabaseClaim).get(id))?.digest ?? digest;
+    effectClaim: (id) => db.query<ReceiptDigest>(readEffectClaim).get(id),
+    claimEffect: (id, digest) => db.transaction(async (transaction) => {
+      if ((await transaction.query(effectClaim(db.dialect)).run(id, digest)).changes) return null;
+      return (await transaction.query<{ digest: string }>(readEffectClaim).get(id))?.digest ?? digest;
     }),
     commit: (input) => input.applyExecution ? input.applyExecution(tx=>writeCall(tx,input,true)).catch(replayOrFail) : db.transaction(async (transaction) => {
       if (input.trial) await assertTrial(input, transaction, true);
