@@ -170,7 +170,7 @@ test("configuration input needs a unique unchanged unchecked native control even
       return {ok:true,epoch,status:"checked"};
     }
     if (op==="capture")return {ok:true,epoch,width:1,height:1,frame:++frame,format:"bgrx32",
-      pixels:Buffer.from([pixel,0,0,0]).toString("base64"),...(args.checkboxes&&{elements})};
+      pixels:Buffer.from([pixel,0,0,0]).toString("base64"),...(args.checkboxes===true && {elements})};
     return {ok:true,epoch};
   };
   const desktop=new LocalDesktop({enable:async()=>"approved",disable(){}},()=>({
