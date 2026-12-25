@@ -6,6 +6,8 @@
 
 Open **Settings → Runtime environment → Machine app gateway**. Bun listens on the MAO host and forwards requests. Newly started Web Machines use the saved runtime. Changing it leaves running applications in place.
 
+If MAO cannot confirm that a previous instance stopped, it keeps the working directory, pauses new launches for that Machine and asks Foreman to investigate. Restore access to the original host or container engine and keep the records under `machine-web-instances` intact. MAO rechecks cleanup automatically before restoring the approved release. Other applications can continue running.
+
 1. Bind the HTTP service inside the container to `0.0.0.0` and set `internalPort` in `machine.web.json`.
 2. Choose **Port mapping** for a dedicated port serving the app at `/`. Under **Path mapping**, configure a shared port and assign a path such as `/orders` to the management port, shared port or both. The views show the corresponding addresses. Switching views preserves both mappings.
 3. Submit the change for approval by Foreman or an administrator. Published applications switch once the candidate configuration is ready. In an execution turn, Foreman can use `machine.dev.request` and `machine.dev.decide`. Changing the shared port with `machine.gateway.settings.configure` requires a factory-wide execution turn. Use `machine.gateway.settings.get` to confirm the active addresses and status.

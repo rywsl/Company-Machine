@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,8 +14,93 @@ import { createApp, startServer } from "../src/server";
 import { LocalProvider } from "../src/legacy/sandbox";
 import { selectedContainerProvider } from "../runtime/selected";
 import { startMachineWebInstance } from "../src/machine-web-instance";
+import { reapWebInstances, requireWebCleanup } from "../src/machine-web-ownership";
 import { MachinePostgres } from "../src/machine-postgres";
 import { createZip } from "../src/zip";
+
+test("Web Machine controller loss stops owned work and recovery requires the original exit receipt", {timeout:15_000}, async()=>{
+  const root = mkdtempSync(join(tmpdir(),"mao-web-owner-"));
+  const parent = join(root,"machine-web-instances");
+  const provider = () => new LocalProvider();
+  const controller = Bun.spawn([process.execPath,"--no-env-file","--no-install","-e",`
+    import {allocateWebInstance} from "./backend/src/machine-web-ownership";
+    import {startOwnedLocal} from "./backend/runtime/local-supervision";
+    const allocation = allocateWebInstance(${JSON.stringify(root)},{name:"local"},"orders");
+    const marker = allocation.workspace + "/ready";
+    const child = startOwnedLocal({...allocation.launch,cwd:allocation.workspace,env:{SystemRoot:process.env.SystemRoot},
+      command:[process.execPath,"--no-env-file","-e","await Bun.write('ready','ready'); await Bun.sleep(10000)"]});
+    while (child.alive() && !await Bun.file(marker).exists()) await Bun.sleep(20);
+    process.exit(child.alive()?0:1);
+  `],{stdin:"ignore",stdout:"ignore",stderr:"inherit",timeout:8000});
+  try {
+    expect(await controller.exited).toBe(0);
+    const directory = join(parent,readdirSync(parent)[0]);
+    const exit = join(directory,"supervisor","exit");
+    for(let i=0;i<120 && !existsSync(exit);i++) await new Promise(resolve=>setTimeout(resolve,25));
+    const proof = await Bun.file(exit).json() as Record<string,unknown>;
+    expect(proof).toMatchObject({stopped:true,...(process.platform==="win32" && {group:"windows-job",remaining:0})});
+    await writeFile(exit,JSON.stringify({...proof,generation:"stale"}));
+    await expect(requireWebCleanup(root,provider,"orders")).rejects.toHaveProperty("code","INSTANCE_UNCONFIRMED");
+    await requireWebCleanup(root,provider,"unrelated");
+    expect(existsSync(directory)).toBe(true);
+    await writeFile(exit,JSON.stringify(proof));
+    await requireWebCleanup(root,provider,"orders");
+    expect(existsSync(directory)).toBe(false);
+  } finally {
+    await reapWebInstances(root,provider);
+    await rm(root,{recursive:true,force:true,maxRetries:5});
+  }
+});
+
+test("lost container launch replies keep the Web Machine fenced and route a single cleanup incident to Foreman",async()=>{
+  const root = mkdtempSync(join(tmpdir(),"mao-web-uncertain-"));
+  const clock = new FakeClock();
+  const store = new SqliteStore(":memory:",":memory:",{clock});
+  const blob = new LocalBlobProvider(join(root,"cas"));
+  const launches:string[]=[],removals:string[]=[];
+  let offline=true;
+  const engine = Object.assign(new LocalProvider(),{
+    supportsTcpForward:()=>true,
+    open:async ({name}:{name:string})=>{launches.push(name);throw new Error("lost reply");},
+    removeWebInstance:async (name:string)=>{removals.push(name);if(offline)throw new Error("offline");},
+  });
+  Object.defineProperty(engine,"name",{value:"kiri"});
+  const provider=()=>engine;
+  const platform=new MachineWebPlatform({root,store,blob,provider});
+  try {
+    const system=store.createBusinessSystem({name:"Orders"});
+    const record=await platform.development.execute("machine.dev.create",{name:"Orders",systemId:system.id},
+      {role:"foreman",id:"f",businessSystemId:system.id}) as MachineDevelopmentRecord;
+    const start=startMachineWebInstance({root,blob,provider,postgres:platform.postgres});
+    const candidate={sourceRef:"cas://"+await blob.put(await createZip(new Map([["main.ts",Buffer.from("export {}")]]))),
+      machineId:record.machineId,businessSystemId:system.id,commit:"1".repeat(40),
+      scope:{path:"/orders",onManagementPort:true,access:"machine" as const,publishers:[]},
+      runtime:{internalPort:3000,healthPath:"/"}};
+    await expect(start(candidate)).rejects.toHaveProperty("code","INSTANCE_UNCONFIRMED");
+    await expect(start(candidate)).rejects.toHaveProperty("code","INSTANCE_UNCONFIRMED");
+    expect(launches).toHaveLength(1);
+    const directory=join(root,"machine-web-instances");
+    expect(readdirSync(directory)).toHaveLength(1);
+    await platform.attach(3000);
+    await platform.reconcile();
+    clock.advance(65);
+    await platform.reconcile();
+    await platform.close();
+    const alerts=store.db.query("SELECT metadata FROM business_talk_messages WHERE metadata LIKE '%machine_runtime_fault%'").all();
+    expect(alerts).toHaveLength(1);
+    expect(JSON.parse(alerts[0].metadata)).toMatchObject({owner:"foreman",machineId:record.machineId,generations:launches});
+    offline=false;
+    await requireWebCleanup(root,provider,record.machineId);
+    expect(readdirSync(directory)).toHaveLength(0);
+    expect([...new Set(removals)]).toEqual(launches);
+  } finally {
+    offline=false;
+    await platform.close();
+    await reapWebInstances(root,provider);
+    store.close();
+    await rm(root,{recursive:true,force:true,maxRetries:5});
+  }
+});
 
 test("local Web Machines serve pinned Bun and Node sources on distinct loopback ports and stop on close", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-web-local-"));

@@ -1,4 +1,4 @@
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { machineBaseImage } from "../runtime/machine-service-ports";
 import type { ContainerProvider, Sandbox } from "../runtime/podman";
@@ -8,7 +8,7 @@ import { digestBytes } from "./legacy/foundation";
 import { machineBasePath, type MachinePublishCandidate } from "./machine-development-types";
 import type { MachinePostgres } from "./machine-postgres";
 import type { BlobProvider } from "./providers";
-import { allocateWebInstance } from "./machine-web-ownership";
+import { allocateWebInstance, requireWebCleanup } from "./machine-web-ownership";
 import { localMachineDatabase } from "./machine-local";
 import { startLocalWebMachine } from "./machine-web-local";
 
@@ -36,24 +36,29 @@ export function startMachineWebInstance(options: {
     const bytes = await options.blob.get(sourceRef.slice(6));
     if ("cas://" + digestBytes(bytes) !== sourceRef) throw new FactoryError("MACHINE_SOURCE_INVALID", "Machine 源码快照摘要不一致");
     const files = await readAuthoredProjectSourceArchive(bytes);
-    const {directory,workspace,name} = allocateWebInstance(options.root,provider);
+    await requireWebCleanup(options.root,()=>provider,machineId);
+    const {workspace,name,launch,retirement} = allocateWebInstance(options.root,provider,machineId);
     const source = join(workspace, "source");
     let database: Awaited<ReturnType<MachinePostgres["connect"]>> | undefined;
     let sandbox: Pick<Sandbox, "close" | "alive" | "upstreamPort"> | undefined;
-    let stopping: Promise<void> | undefined;
-    const close = () => stopping ??= (async () => {
-      try { await sandbox?.close(); } finally {
-        try { await database?.close(); } finally {
-          if (workspace !== directory) await rm(workspace, {recursive:true, force:true, maxRetries:4});
-          await rm(directory, {recursive:true, force:true, maxRetries:4});
+    let opening = false, stopping = false;
+    const close = retirement(async () => {
+      stopping = true;
+      try {
+        if (sandbox) await sandbox.close();
+        else if (opening) {
+          // An engine can start a container before losing the launch reply.
+          if (!provider.removeWebInstance) throw new FactoryError("INSTANCE_UNCONFIRMED","无法确认容器启动结果");
+          await provider.removeWebInstance(name);
         }
-      }
-    })();
+      } finally { await database?.close(); }
+    });
     const waitForHealth = async (instance: NonNullable<typeof sandbox>, imageDigest: string, authorizeUpstream?: WebInstance["authorizeUpstream"]) => {
       const upstreamPort = instance.upstreamPort;
       if (!upstreamPort) throw new FactoryError("MACHINE_RUNTIME_UNAVAILABLE", "运行时没有提供本地应用端口");
       const health = "http://127.0.0.1:" + upstreamPort + runtime.healthPath;
-      const alive = async () => (!local || await instance.alive?.() === true) && await healthy(health, authorizeUpstream);
+      const alive = async () => !stopping && (!local || await instance.alive?.() === true)
+        && await healthy(health, authorizeUpstream) && !stopping;
       for (let attempt = 0; attempt < 50; attempt++) {
         if (await alive()) return { upstreamPort, imageDigest, close, alive, authorizeUpstream };
         if (attempt % 5 === 0 && instance.alive && !await instance.alive()) break;
@@ -66,7 +71,7 @@ export function startMachineWebInstance(options: {
       await extractAuthoredProjectSource(files, source);
       if (local) {
         if (scope.postgres) database = await options.postgres.connect({ businessSystemId, machineId }, scope.postgres);
-        const worker = await startLocalWebMachine(candidate, workspace, source, files, database && localMachineDatabase(database));
+        const worker = await startLocalWebMachine(candidate, workspace, source, files, launch, database && localMachineDatabase(database));
         sandbox = worker;
         return await waitForHealth(worker, worker.imageDigest, worker.authorizeUpstream);
       }
@@ -87,6 +92,7 @@ export function startMachineWebInstance(options: {
       if (scope.postgres) database = await options.postgres.connect({ businessSystemId, machineId }, scope.postgres,
         runtime.internalPort === 15432 ? 15433 : 15432);
       const hasImageEntry = Boolean(runtime.containerfile || runtime.image);
+      opening = true;
       sandbox = await provider.open({ name, image, network:"none",
         servicePort:runtime.internalPort, useImageCommand:hasImageEntry, cpus:1, memoryMb:384, pids:96,
         mounts:hasImageEntry ? [] : [{source, target:"/app", readonly:true}], workdir:hasImageEntry ? undefined : "/app",

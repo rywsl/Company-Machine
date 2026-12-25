@@ -4132,8 +4132,13 @@ export class SqliteStore {
   }
 
   enqueueOperatorConfigurationTasks(tasks: readonly OperatorConfigurationTask[]) {
+    return this.enqueueSupervisionTasks("operator-configuration",tasks);
+  }
+
+  enqueueSupervisionTasks(kind:"operator-configuration"|"machine-runtime",
+    tasks:readonly {key:string;body:string;metadata:Record<string,unknown>}[]) {
     return this.db.transaction(() => tasks.flatMap(({ key, body, metadata }) => {
-      const recordKey = `operator-configuration:${createHash("sha256").update(key).digest("hex")}`;
+      const recordKey = `${kind}:${createHash("sha256").update(key).digest("hex")}`;
       const inboxId = this.getPlatformRecord(recordKey)?.value.inboxId;
       const prior = typeof inboxId === "string" ? this.getForemanMessage(inboxId) : undefined;
       if (prior?.status === "queued" || prior?.status === "claimed") return [];

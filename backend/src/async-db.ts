@@ -3970,12 +3970,17 @@ export class AsyncBusinessStore {
   }
 
   async enqueueOperatorConfigurationTasks(tasks: readonly OperatorConfigurationTask[], transaction?: AsyncStateDatabase): Promise<ForemanEnvelope[]> {
+    return this.enqueueSupervisionTasks("operator-configuration",tasks,transaction);
+  }
+
+  async enqueueSupervisionTasks(kind:"operator-configuration"|"machine-runtime",
+    tasks:readonly {key:string;body:string;metadata:Record<string,unknown>}[], transaction?:AsyncStateDatabase): Promise<ForemanEnvelope[]> {
     if (!tasks.length) return [];
     const enqueue = async (db: AsyncStateDatabase) => {
       const queued: ForemanEnvelope[] = [];
       const keyColumn = this.dbDialect === "mysql" ? "`key`" : "key";
       for (const { key, body, metadata } of [...tasks].sort((a, b) => a.key.localeCompare(b.key))) {
-        const recordKey = `operator-configuration:${createHash("sha256").update(key).digest("hex")}`;
+        const recordKey = `${kind}:${createHash("sha256").update(key).digest("hex")}`;
         await db.query(insertIgnore(this.dbDialect, "platform_kv", ["key", "value", "updated_at"], ["key"]))
           .run(recordKey, "{}", this.timestamp());
         const row = await db.query<{ value: string }>(`SELECT value FROM platform_kv WHERE ${keyColumn}=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(recordKey);

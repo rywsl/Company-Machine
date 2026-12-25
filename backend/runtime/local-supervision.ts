@@ -17,6 +17,92 @@ function uncertain(): never {
 }
 const pause = () => new Promise(resolve => setTimeout(resolve, 25));
 
+const supervisorCommand = [process.execPath, "--no-env-file", "--no-install", "-e", supervisor];
+function supervisorOptions() {
+  const env: Record<string, string> = {};
+  for (const key of ["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR"]) {
+    if (process.env[key]) env[key] = process.env[key]!;
+  }
+  return { cwd: dirname(process.execPath), env, windowsHide: true, stdout: "ignore", stderr: "ignore" } as const;
+}
+
+function receiptAt(path: string): Receipt | undefined {
+  if (!existsSync(path)) return;
+  try {
+    const info = lstatSync(path);
+    if (!info.isFile() || info.size > 4096 || info.nlink !== 1) return uncertain();
+    const receipt = JSON.parse(readFileSync(path, "utf8")) as Receipt;
+    if (!Number.isSafeInteger(receipt.supervisor) || receipt.supervisor < 1) return uncertain();
+    return receipt;
+  } catch { return uncertain(); }
+}
+
+function checkedExit(receipt: Receipt) {
+  if (!receipt.ended || (receipt.group === "windows-job" && receipt.remaining !== 0)
+    || (receipt.group !== "windows-job" && receipt.group !== "direct")) return uncertain();
+  return receipt;
+}
+
+/** An owner-bound launch can never be adopted. Recovery needs only the
+ * original identity and terminal receipt, never argv, credentials or PID kills. */
+export function ownedLocalExit({directory,generation}: LocalLaunch) {
+  if (!lstatSync(directory).isDirectory()) return uncertain();
+  const launch = receiptAt(join(directory,"launch"));
+  const exit = receiptAt(join(directory,"exit"));
+  if (!launch || launch.generation !== generation || !/^sha256:[0-9a-f]{64}$/.test(launch.fingerprint)
+    || !exit || exit.generation !== generation || exit.fingerprint !== launch.fingerprint || exit.supervisor !== launch.supervisor
+    || (process.platform === "win32" && exit.main !== undefined && exit.group !== "windows-job")) return uncertain();
+  return checkedExit(exit);
+}
+
+export type OwnedProcess = {
+  alive(): boolean;
+  stop(): void;
+  wait(): Promise<Receipt>;
+};
+
+export function startOwnedLocal(spec: LocalLaunch & {
+  command: string[]; cwd: string; env: Record<string,string>; stdout?: string; stderr?: string; stdin?: Uint8Array;
+}): OwnedProcess {
+  const {command, generation, env, stdin} = spec;
+  const directory = resolve(spec.directory), cwd = resolve(spec.cwd);
+  const stdout = spec.stdout ? resolve(spec.stdout) : null, stderr = spec.stderr ? resolve(spec.stderr) : null;
+  const fingerprint = digestBytes(canonicalBytes(["mao.owned-launch/1",generation,command,cwd,stdout,stderr]));
+  const options = supervisorOptions();
+  options.env.MAO_OWNER_PIPE = "1";
+  mkdirSync(directory,{mode:0o700});
+  // Stay alive long enough to dispose the job and publish proof on pipe
+  // loss, including when the Windows controller itself terminates abruptly.
+  const ownedOptions = {...options, stdin:"pipe", detached:true} as const;
+  const child = Bun.spawn(supervisorCommand, ownedOptions);
+  let stopping = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expired!: () => void;
+  const deadline = new Promise<void>(resolve => { expired = resolve; });
+  function stop() {
+    if (stopping) return;
+    stopping = true;
+    if (child.exitCode === null) timer = setTimeout(expired,10_000);
+    try { child.stdin!.end(); } catch { /* Termination still requires a receipt. */ }
+  }
+  const exited = child.exited.finally(() => { stop(); clearTimeout(timer); });
+  try {
+    writeFileSync(join(directory,"launch"),JSON.stringify({generation,fingerprint,supervisor:child.pid}),
+      {flag:"wx",mode:0o600,encoding:"utf8"});
+    child.stdin!.write(JSON.stringify({command,generation,env,directory,cwd,stdout,stderr,fingerprint,truncate:true,
+      ...(stdin && {input:Buffer.from(stdin).toString("base64")})}) + "\n");
+    void Promise.resolve(child.stdin!.flush()).catch(stop);
+  } catch (error) { stop(); throw error; }
+  return {
+    alive:()=>!stopping && child.exitCode===null,
+    stop,
+    async wait() {
+      if (await Promise.race([exited,deadline]) !== 0) return uncertain();
+      return ownedLocalExit({directory,generation});
+    },
+  };
+}
+
 /** Launch once. Reattachment uses an active challenge, never a process name,
  * old heartbeat or a recycled PID. Exit receipts remain after HOME removal. */
 export class LocalSupervisor {
@@ -29,37 +115,25 @@ export class LocalSupervisor {
   private path(name: string) { return join(this.spec.directory, name); }
 
   private receipt(name: string): Receipt | undefined {
-    const path = this.path(name);
-    if (!existsSync(path)) return;
-    const info = lstatSync(path);
-    if (!info.isFile() || info.size > 4096 || info.nlink !== 1) return uncertain();
-    const receipt = JSON.parse(readFileSync(path, "utf8")) as Receipt;
-    if (receipt.generation !== this.spec.generation || receipt.fingerprint !== this.fingerprint
-      || !Number.isSafeInteger(receipt.supervisor) || receipt.supervisor < 1) return uncertain();
+    const receipt = receiptAt(this.path(name));
+    if (receipt && (receipt.generation !== this.spec.generation || receipt.fingerprint !== this.fingerprint)) return uncertain();
     return receipt;
   }
 
   exit(): Receipt | undefined {
     const receipt = this.receipt("exit");
-    if (receipt && (!receipt.ended || (receipt.group === "windows-job" && receipt.remaining !== 0)
-      || (receipt.group !== "windows-job" && receipt.group !== "direct"))) return uncertain();
-    return receipt;
+    return receipt && checkedExit(receipt);
   }
 
   async start() {
     const { directory } = this.spec;
     mkdirSync(directory, { mode: 0o700 });
-    const env: Record<string, string> = {};
-    for (const key of ["PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR"]) {
-      if (process.env[key]) env[key] = process.env[key]!;
-    }
     // The supervisor can outlive publication of its final receipt. A working
     // directory inside the instance would keep that directory locked on Windows.
     const launch = { ...this.spec, directory: resolve(directory), cwd: resolve(this.spec.cwd),
       stdout: resolve(this.spec.stdout), stderr: resolve(this.spec.stderr), fingerprint: this.fingerprint };
-    const options = { cwd: dirname(process.execPath), env, detached: true, stdin: Buffer.from(JSON.stringify(launch)),
-      stdout: "ignore", stderr: "ignore" } as const;
-    const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", "-e", supervisor], options);
+    const options = { ...supervisorOptions(), detached: true, stdin: Buffer.from(JSON.stringify(launch)) };
+    const child = Bun.spawn(supervisorCommand, options);
     (child as typeof child & { unref(): void }).unref();
     for (let i = 0; i < 400; i++) {
       if (this.exit()) throw new FactoryError("INSTANCE_DIED", "本机主进程启动时已退出");

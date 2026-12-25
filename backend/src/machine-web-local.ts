@@ -1,13 +1,13 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { startOwnedLocal, type LocalLaunch } from "../runtime/local-supervision";
 import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { machineBasePath, type MachinePublishCandidate } from "./machine-development-types";
 import { prepareLocalMachine } from "./machine-local";
 import { vaultRandomBytes } from "./vault";
 
-// The child owns the socket. Let the OS allocate its port atomically and
-// report it only after listen succeeds. The parent owns the stdin pipe.
+// The worker owns the socket. The supervisor owns the controller's pipe.
 const preload = `
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -63,7 +63,6 @@ Bun.serve = options => {
   report(server.port);
   return server;
 };
-void Bun.stdin.text().then(() => process.exit(0), () => process.exit(1));
 `;
 
 function localCommand({ runtime }: MachinePublishCandidate, files: ReadonlyMap<string, Uint8Array>) {
@@ -82,7 +81,7 @@ function localCommand({ runtime }: MachinePublishCandidate, files: ReadonlyMap<s
 }
 
 export async function startLocalWebMachine(candidate: MachinePublishCandidate, directory: string, source: string,
-  files: ReadonlyMap<string, Uint8Array>, database?: Record<string, string>) {
+  files: ReadonlyMap<string, Uint8Array>, launch: LocalLaunch, database?: Record<string, string>) {
   const command = localCommand(candidate, files);
   const imageDigest = digestBytes(canonicalBytes(["mao.local-bun/1", candidate.sourceRef, candidate.runtime]));
   if (candidate.expectedImageDigest && candidate.expectedImageDigest !== imageDigest) {
@@ -93,24 +92,19 @@ export async function startLocalWebMachine(candidate: MachinePublishCandidate, d
   const startup = join(directory, "local-start.mjs");
   const portFile = join(directory, "port");
   await writeFile(startup, preload, { encoding: "utf8", mode: 0o600 });
-  const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", "--preload=" + startup, ...command], {
-    cwd: source, stdin: "pipe", stdout: "ignore", stderr: "ignore",
+  const child = startOwnedLocal({ ...launch, cwd:source,
+    command:[process.execPath, "--no-env-file", "--no-install", "--preload=" + startup, ...command],
     env: { ...env, ...database, HOST: "127.0.0.1", HOSTNAME: "127.0.0.1", PORT: "0", MACHINE_BASE_PATH: machineBasePath(candidate.scope), MAO_INSTANCE_PROOF: proof },
   });
-  let active = true;
-  void child.exited.then(() => { active = false; });
-  const alive = () => active && child.exitCode === null;
+  const alive = child.alive;
   const authorizeUpstream = (headers: Headers) => {
     if (!alive()) return false;
     headers.set("x-mao-instance", proof);
     return true;
   };
   const close = async () => {
-    if (alive()) {
-      active = false;
-      try { child.stdin?.end(); } finally { child.kill(9); }
-    }
-    await child.exited;
+    child.stop();
+    await child.wait();
   };
   try {
     for (let attempt = 0; attempt < 100 && alive(); attempt++) {

@@ -11,6 +11,7 @@ import { startMachineWebInstance, type StartWebInstance, type WebInstance } from
 import type { BlobProvider } from "./providers";
 import { vaultRandomBytes } from "./vault";
 import { reapWebInstances } from "./machine-web-ownership";
+import { compileResidentPolicy } from "./machine-lifecycle";
 
 type Store = AsyncBusinessStore | SqliteStore;
 type Deployment = { key: string; instance: WebInstance };
@@ -21,6 +22,8 @@ type Options = {
   env?: NodeJS.ProcessEnv; start?: StartWebInstance;
 };
 const settingsKey = "machine_web_gateway";
+const cleanupPolicy = compileResidentPolicy(undefined);
+const cleanupDecision = cleanupPolicy.disposition("stopped","unknown",false);
 const tokenKey = (id: string) => "machine_web_token_" + createHash("sha256").update(id).digest("hex");
 const keyFor = (c: MachinePublishCandidate) => JSON.stringify([c.commit, c.sourceRef, c.runtime, machineBasePath(c.scope), c.scope.postgres ?? null]);
 
@@ -44,6 +47,8 @@ export class MachineWebPlatform {
   private tail: Promise<void> = Promise.resolve();
   private closing = false;
   private staleCleanup?: Promise<void>;
+  private nextCleanup = 0;
+  private readonly unresolved = new Map<string,string[]>();
   private closed?: Promise<void>;
 
   constructor(private readonly options: Options) {
@@ -99,7 +104,10 @@ export class MachineWebPlatform {
       const key = candidate && keyFor(candidate);
       const reuse = old && key === old.key && await old.instance.alive();
       if (old && key === old.key && !reuse) await old.instance.close();
-      if (candidate && !reuse) created = await this.start(candidate);
+      if (candidate && !reuse) {
+        created = await this.start(candidate);
+        this.unresolved.delete(id);
+      }
       const instance = created ?? (reuse ? old.instance : undefined);
       unlock = await this.lock();
       if (this.running.get(id) !== old) throw new FactoryError("MACHINE_DEVELOPMENT_CONFLICT","Machine 运行状态已变更");
@@ -129,13 +137,14 @@ export class MachineWebPlatform {
       }};
     } catch (error) {
       try { await created?.close(); } finally { release(); }
+      if (error instanceof FactoryError && error.code==="INSTANCE_UNCONFIRMED") this.nextCleanup = 0;
       this.problems.set(id, error instanceof FactoryError ? error.message : "Machine 端口、路径或运行时不可用");
       throw error;
     }
   }
 
   private retire(id: string, instance: WebInstance) {
-    const cleanup = instance.close().catch(() => { this.problems.set(id,"旧实例清理失败"); })
+    const cleanup = instance.close().catch(() => { this.nextCleanup = 0; })
       .finally(() => this.cleanups.delete(cleanup));
     this.cleanups.set(cleanup,id);
   }
@@ -190,12 +199,37 @@ export class MachineWebPlatform {
     this.routes.set(record.machineId, route);
   }
 
+  // Background recovery also covers unpublished candidates and revoked routes.
+  // A slow engine must not hold the gateway lock or block unrelated Machines.
+  private checkRetired() {
+    const {root,provider,store} = this.options;
+    if (this.closing || this.staleCleanup || this.nextCleanup>store.clock.monotonic()) return;
+    this.nextCleanup = store.clock.monotonic()+cleanupDecision.seconds;
+    this.staleCleanup = reapWebInstances(root,provider).then(async remaining=>{
+      if (this.closing) return;
+      this.unresolved.clear();
+      if (!remaining.size) return;
+      const tasks = [];
+      for (const [id,generations] of remaining) {
+        this.unresolved.set(id,generations);
+        const record = await this.development.get(id);
+        if (!record) continue;
+        const {businessSystemId,projectId} = record;
+        tasks.push({
+          key:JSON.stringify(["web-stop",businessSystemId,id,generations.sort()]),
+          body:"Web Machine 的旧实例尚未确认停止。请核对原执行主机的进程退出记录或容器及转发资源。确认前请勿重新启动、删除工作目录或重放业务操作。",
+          metadata:{source:"system",signal_kind:"machine_runtime_fault",business_system_id:businessSystemId,
+            ...(projectId && {project_id:projectId}),machineId:id,generations,policy:cleanupPolicy.revision,
+            owner:cleanupDecision.owner,action:cleanupDecision.action,next_check_seconds:cleanupDecision.seconds,
+            references:[{kind:"machine",id}]},
+        });
+      }
+      if (tasks.length && !this.closing) await store.enqueueSupervisionTasks("machine-runtime",tasks);
+    }).catch(()=>{this.nextCleanup = store.clock.monotonic()+5;}).finally(()=>{this.staleCleanup=undefined;});
+  }
+
   async attach(port: number) {
-    // A stopped engine can leave old candidates behind. The management
-    // listener and its settings must remain available while cleanup is retried.
-    this.staleCleanup ??= reapWebInstances(this.options.root,this.options.provider).catch(() => {
-      this.staleCleanup = undefined;
-    });
+    this.checkRetired();
     const unlock = await this.lock();
     try {
       this.managementPort = port;
@@ -214,6 +248,7 @@ export class MachineWebPlatform {
 
   reconcile(): Promise<void> {
     if (!this.managementPort || this.closing) return Promise.resolve();
+    this.checkRetired();
     return this.recovery ??= this.recover().finally(() => { this.recovery = undefined; });
   }
 
@@ -325,8 +360,11 @@ export class MachineWebPlatform {
         }
         if (route.port) { shared.port = String(route.port); mappingAddresses.port.push(new URL("/",shared).href); }
       }
+      const pending = this.unresolved.get(record.machineId);
       return {...record,addresses:[...mappingAddresses.path, ...mappingAddresses.port], mappingAddresses,
-        serving:Boolean(route?.upstreamPort) && this.running.has(record.machineId),runtimeError:this.problems.get(record.machineId)};
+        serving:Boolean(route?.upstreamPort) && this.running.has(record.machineId),
+        runtimeError:pending ? "旧实例尚未确认停止，需厂长核对" : this.problems.get(record.machineId),
+        ...(pending && {retirement:{state:"reconciling",generations:pending,owner:cleanupDecision.owner}})};
     };
     return {sharedPort:this.configuredSharedPort ?? null, sharedPortError:this.sharedPortError,
       items:(await this.development.list()).filter(r => visible(r.businessSystemId) && (!projectId || r.projectId === projectId)).map(result)};

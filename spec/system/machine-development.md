@@ -16,6 +16,10 @@
 - 实现：`backend/src/authored-machine.ts#AuthoredMachineRuntime`
 - 实现：`backend/src/machine-local.ts#prepareLocalMachine`
 - 实现：`backend/src/machine-web-local.ts#startLocalWebMachine`
+- 实现：`backend/runtime/local-supervision.ts#startOwnedLocal`
+- 实现：`backend/src/machine-web-instance.ts#startMachineWebInstance`
+- 实现：`backend/src/machine-web-ownership.ts#reapWebInstances`
+- 实现：`backend/src/machine-web-platform.ts#MachineWebPlatform`
 - 实现：`backend/src/machine-git-local.ts#LocalMachineGit`
 - 实现：`backend/src/machine-git-store.ts#MachineRevisionStore`
 - 实现：`backend/src/machine-git-store.ts#machineRevisionObjects`
@@ -112,6 +116,10 @@ Git 网关导入普通文件时保留 `100644` 和 `100755`，导出修订及生
 6. `machine.call` 指定私有 `revisionId` 时，在执行前、读取回执和提交时核对当前开发者身份、工位领取权、编辑授权、修订所有者、归属与发布基线。试运行的状态按 Machine、所有者和修订隔离。回执带有 `trial=true`、`revisionId`、`ownershipDigest`、`sourceRef` 和 `publishedSourceRef`。试运行不能连接生产数据库或登记正式产物。相同请求复用试运行回执，授权、版本和提交异常不得自动重跑。
 7. 本机模式使用 Bun 子进程执行可信 Machine。每次调用在单独的临时目录和用户目录中使用源码副本，运行依赖安装在副本内，禁用安装脚本，有 Bun 锁文件时冻结版本。执行前仍需核验来源、调用者、授权和共享范围。终端工作目录限定在源码内。已批准的数据库连接须使用平台分配的本机回环中继。
 8. 本机 Web Machine 在工厂目录外使用发布源码中的 Bun 或兼容 JavaScript 入口，分配独立回环端口。网关转发和 `healthPath` 检查使用每个实例独立的内部凭据，直接访问该端口或使用其他实例的凭据均被拒绝。发布摘要绑定源码和运行配置。关闭实例或控制面退出时回收服务进程。仅有容器镜像、依赖容器构建且缺少本机入口的服务返回 `MACHINE_LOCAL_ENTRY_REQUIRED`。
+
+   Web 候选在启动前记录主机、执行后端、Machine 和随机目录派生的实例代次。本机监督器持有控制面管道，管道断开时停止程序。退出回执须匹配代次、启动指纹和监督器身份。Windows 还须确认 Job Object 中无进程。其他平台当前只证明直接子进程退出。启动凭据只经管道传入，回执不含凭据。
+
+   容器丢失启动响应时按本次实例名回收容器和转发资源。任一后端无法确认停止时保留原目录和证据，并用 `INSTANCE_UNCONFIRMED` 拒绝同一 Machine 再次启动。网关独立检查待回收实例，按照常驻 MRL 的 `inspect` 期限复查，向所属业务 Foreman 派单。同组代次已排队或已领取时不重复派单。清理成功后才释放目录。旧格式无 Machine 标识的记录无法按 Machine 阻断启动。
 9. Machine 开发使用内置实现。每次提交先写文件、目录和 Git 原始对象，随后在同一个 SQL 版本检查中写入 `versions.objectRoot`、`versions.refs` 和对应审批或草稿记录。SQL 提交后更新本机裸仓库投影。其他管理节点可从 SQL 与 CAS 读取所有历史。共享基线与草稿头分别保存，后续私有提交仍按完整逻辑差异核验归属。常规提交不创建 ZIP，试用时按树物化源码，发布时为现有运行时保留 ZIP。
 10. 迁移已有 Machine 前须备份每个裸仓库。在具备原目录的管理端使用 `migrateVersions`，导入分支、竞争草稿和可达对象。已迁移的记录不会重复导入。业务归档仍使用 Git bundle，恢复核对摘要、引用和对象关系。内置读取器支持自包含的 SHA-1 包，单包展开数据与增量累计上限为 512 MiB。备份完成前应按 `machineRevisionObjects` 枚举并核验所有引用。
 11. 其他控制面首次提交时，本机裸仓库可能没有父提交。此时只提交 SQL 与 CAS，暂缓更新缺少父对象的本地引用。维护时对已迁移记录调用 `migrateVersions` 会从权威历史显式重建镜像。文件差异比较跳过 Git 树编号相同的子树，路径清单不读取文件正文，正文差异只读取发生变化的文件。
@@ -160,6 +168,8 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs real tools and terminals with isolated state, stdin and a private environment`
 - 验收：`backend/tests/authored-machine.test.ts#local Bun Machine runs package scripts with Bun even when they name node`
 - 验收：`backend/tests/machine-web-runtime.test.ts#local Web Machines serve pinned Bun and Node sources on distinct loopback ports and stop on close`
+- 验收：`backend/tests/machine-web-runtime.test.ts#Web Machine controller loss stops owned work and recovery requires the original exit receipt`
+- 验收：`backend/tests/machine-web-runtime.test.ts#lost container launch replies keep the Web Machine fenced and route a single cleanup incident to Foreman`
 - 验收：`backend/tests/machine-web-runtime.test.ts#published local Bun revisions install dependencies and survive remapping, restart and rollback`
 - 验收：`backend/tests/machine-development.test.ts#Bun-only Machine Git preserves history, conflicting drafts and interoperable bundles without git`
 - 验收：`backend/tests/machine-development-trial.test.ts#private Machine revisions pin the published baseline and isolate trial state and products`
