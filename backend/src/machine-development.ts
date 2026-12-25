@@ -25,10 +25,12 @@ type Row = { machine_id: string; business_system_id: string; revision: number; s
 export type MachineDevelopmentRecord = { machineId: string; businessSystemId: string; projectId?: string; name: string; state: MachineDevelopmentState };
 
 const readOperations = new Set(["machine.dev.list", "machine.dev.status", "machine.dev.history", "machine.dev.diff",
+  "machine.instance.inspect",
   "machine.policy.validate","machine.policy.simulate","machine.policy.diff","machine.policy.explain"]);
 const optionsRead = [...readOperations, "machine.dev.checkout"];
 const optionsWrite = ["machine.dev.create", "machine.dev.invite", "machine.dev.commit", "machine.dev.branch", "machine.dev.request", "machine.dev.decide", "machine.dev.publish", "machine.dev.rollback",
-  "machine.policy.draft","machine.policy.publish","machine.policy.rollback"];
+  "machine.policy.draft","machine.policy.publish","machine.policy.rollback",
+  "machine.instance.stop","machine.instance.start","machine.instance.restart"];
 export const machineDevelopmentOperations = new Set([...optionsRead, ...optionsWrite]);
 export const isMachineDevelopmentRead = (op: string) => readOperations.has(op);
 
@@ -41,6 +43,7 @@ export class MachineDevelopment {
     publish?: (candidate: MachinePublishCandidate,current:()=>Promise<boolean>) => Promise<MachinePublishPrepared>;
     prepareApproval?: (record: MachineDevelopmentRecord, audit: MachineDecision) => Promise<{ activate(): void; discard(): Promise<void> }>;
     onChange?: (machineId: string) => void | Promise<void>;
+    instance?: (record:MachineDevelopmentRecord,apply:boolean)=>Promise<unknown>;
     notifyForeman?: (record: MachineDevelopmentRecord, request: MachineRequest, actor: MachineActor) => void | Promise<void>;
   }) {}
 
@@ -211,6 +214,31 @@ export class MachineDevelopment {
       if (!canDevelop(actor, state)) machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "该 Machine 尚未授予当前 Operator 开发权限");
     }
     if (op === "machine.dev.status") return record;
+    if (op.startsWith("machine.instance.")) {
+      this.requireForeman(actor);
+      if (!this.options.instance || !state.approval || !state.active)
+        machineFailure("MACHINE_RUNTIME_UNAVAILABLE","需要已批准且已发布的 Web Machine");
+      if (op==="machine.instance.inspect") return this.options.instance(record,false);
+      const command=op.slice("machine.instance.".length);
+      const {requestId,expectedGeneration}=args;
+      if (!machineIdentifier(requestId) || !machineIdentifier(expectedGeneration) ||
+          (command!=="stop" && command!=="start" && command!=="restart"))
+        machineFailure("MACHINE_DEVELOPMENT_INVALID","需要请求编号和核对过的实例代次");
+      const prior=state.webIntent;
+      if (prior?.requestId===requestId) {
+        if (prior.command!==command || prior.previous!==expectedGeneration)
+          machineFailure("MACHINE_DEVELOPMENT_CONFLICT","该请求编号已用于其他实例操作");
+        return this.options.instance(record,false);
+      }
+      if (expectedGeneration!==(prior?.generation??state.active.id))
+        machineFailure("MACHINE_DEVELOPMENT_CONFLICT","实例已变更，请重新读取当前代次");
+      const desired=command==="stop"?"stopped":"running";
+      if (command!=="restart" && (prior?.desired??"running")===desired) return this.options.instance(record,false);
+      state.webIntent={command,requestId,desired,previous:expectedGeneration,generation:randomUuid(),
+        author:actor.id,requestedAt:this.store.timestamp()};
+      await this.update(machineId,row,state,actor,unit.projectId);
+      return this.options.instance(record,true);
+    }
     if (op === "machine.dev.invite") {
       this.requireForeman(actor);
       const id = args.operatorId;
@@ -421,6 +449,8 @@ export class MachineDevelopment {
     if (decision === "revoke") {
       state.approval = undefined;
       state.active = undefined;
+      delete state.webIntent;
+      delete state.policyDraft;
     }
     try { await this.update(record.machineId, row, state, actor, record.projectId); }
     catch (error) { await prepared?.discard(); throw error; }
@@ -475,6 +505,7 @@ export class MachineDevelopment {
       machineFailure("MACHINE_PUBLISH_APPROVAL", "需要厂长批准对外入口、资源访问和发布者");
     }
     if (!this.options.publish) machineFailure("MACHINE_RUNTIME_UNAVAILABLE", "Machine Web 运行时不可用");
+    if (state.webIntent?.desired==="stopped") machineFailure("MACHINE_STOPPED","实例已人工停止，请明确启动后再发布");
     const previous = op === "machine.dev.rollback" ? state.releases.find(item => item.id === args.releaseId) : undefined;
     if (op === "machine.dev.rollback" && !previous) machineFailure("MACHINE_DEVELOPMENT_INVALID", "找不到可回滚的 Machine 版本");
     if (args.scope !== undefined && JSON.stringify(parseMachineScope(args.scope)) !== JSON.stringify(approval.scope)) {
@@ -532,6 +563,7 @@ export class MachineDevelopment {
       }
       state.active = release;
       delete state.policyDraft;
+      delete state.webIntent;
       state.releases.push(release);
       state.error = undefined;
       await this.saveVersions(git, record, row, actor);

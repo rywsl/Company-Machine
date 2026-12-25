@@ -67,6 +67,8 @@
 
 ## 3. 接口
 
+厂长使用 `machine.instance.inspect` 查看已批准 Web Machine 的发布版本、控制代次、期望状态、观测状态、实例标识、运行后端和策略摘要。操作 `machine.instance.stop`、`machine.instance.start`、`machine.instance.restart` 都需要 `requestId` 和读取到的 `expectedGeneration`，由现有业务与项目权限、管理写入权和状态版本检查共同约束。
+
 Web Machine 的厂长使用 `machine.policy.validate` 读取基线和候选检查图。`simulate` 只求值一个 `frame{stage,outcome}`，`diff` 返回当前版、候选版和差异。`draft` 绑定提交、作者、当前审批和活动版本。`publish` 核对提交和摘要后按普通发布流程启动候选。`explain` 读取已发布策略的有效图和决策。`rollback` 同时恢复原代码和策略。以上操作使用 `machine.policy.` 前缀，受业务、项目和厂长回合约束。
 
 厂长使用受信邮箱，开发型 Operator 通过 `machine.mjs` 和 `MAO_MACHINE_WORKSPACE` 工作。操作使用 `machine.dev.` 前缀，按 `systemId` 和目标 `machineId` 定位。
@@ -113,6 +115,9 @@ Git 网关导入普通文件时保留 `100644` 和 `100755`，导出修订及生
 
 ## 5. 行为
 
+1. 先提交实例期望状态再调整网关。停止时保留已审批的入口并撤下上游，清理未确认时报告 `reconciling`。人工停止跨管理进程重启保持，普通发布、路由调整及恢复轮询不能解除停用。明确启动或重启才会恢复。
+2. 每次控制变更换代。最后一次请求的相同重放返回现状，过期代次不能操作替代实例。重启先关闭原实例，确认回收后才允许新实例启动。撤销发布审批时移除控制意图，业务导出不携带运行中的实例和控制权。
+
 本机、Podman 和 Kiri 共用启动准入图。按 [常驻规则](instances.md) 顺序向该实例的环回端口发 GET，不跟随重定向。额外检查通过后仍须通过 `healthPath`、存活和当前发布权核验。新策略不得复用旧策略下的就绪结论。启动失败保留原活动版本。无策略字段的历史版本按默认流程启动。
 
 本机终端的 `bun run` 包脚本由 Bun 执行，包括脚本中的 `node` 兼容命令。本机 Web Machine 直接用 Bun 启动已校验的源码文件，兼容声明为 `node` 的 JavaScript 入口。用户明确指定的外部终端程序仍按原命令调用。
@@ -146,6 +151,8 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 无效请求、范围和清单分别报 `MACHINE_DEVELOPMENT_INVALID`、`MACHINE_SCOPE_INVALID`、`MACHINE_MANIFEST_INVALID`。共享头或审批变化报 `MACHINE_DEVELOPMENT_CONFLICT`，无权发布报 `MACHINE_PUBLISH_APPROVAL`，数据库不兼容报 `MACHINE_DATABASE_SCHEMA_INCOMPATIBLE`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/machine-web-runtime.test.ts#Web Machine manual stops survive controller restart and stale requests cannot restart the replacement`
 
 - 验收：`backend/tests/machine-web-runtime.test.ts#Foreman validates, simulates and publishes pinned Web Machine probes before admission and rollback`
 

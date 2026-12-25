@@ -14,6 +14,12 @@
 
 例如，管理端为 3000、共享端口为 8080，Machine 子路径为 /orders，独立端口为 9101 时，三个入口分别为 http://127.0.0.1:3000/orders/、http://127.0.0.1:8080/orders/ 和 http://127.0.0.1:9101/。本机 Bun 网关直接监听这些端口。
 
+## 控制已发布的实例
+
+厂长通过 `machine.instance.inspect` 读取 `generation`、`desired` 和 `observed`。调 `machine.instance.stop`、`machine.instance.start` 或 `machine.instance.restart` 时传入同一业务和 Machine 标识，以及唯一的 `requestId` 和上次读取的 `expectedGeneration`。响应丢失时沿用原请求编号和代次。核对 `observed` 确认操作完成。
+
+手动停止后，已审批的地址保留并返回 503。重启 MAO 后仍保持停止。明确启动或重启该实例后才能继续发布。看到 `reconciling` 时请保留原主机的退出记录。
+
 ## 自定义启动检查
 
 默认检查 `healthPath`。如果还要等待文档或插件就绪，在 `machine.web.json` 加入 `"healthProbes":{"document":"/ready/document","tools":"/ready/tools"}`。这些端点应只读，就绪时返回 2xx。

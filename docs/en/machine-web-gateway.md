@@ -20,6 +20,12 @@ http://127.0.0.1:8080/orders/
 http://127.0.0.1:9101/
 ~~~
 
+## Control a published instance
+
+As Foreman, read `generation`, `desired` and `observed` through `machine.instance.inspect`. Call `machine.instance.stop`, `machine.instance.start` or `machine.instance.restart` with the same system and Machine IDs, a unique `requestId` and the last generation as `expectedGeneration`. Reuse those values if the reply is lost. Check `observed` to confirm completion.
+
+After a manual stop, the approved address stays reserved and returns 503 across MAO restarts. Explicitly start or restart the instance before publishing again. Keep the original host's exit records intact while the status is `reconciling`.
+
 ## Custom readiness checks
 
 Use `healthPath` for the final health check. If a document and its tools must be ready first, add `"healthProbes":{"document":"/ready/document","tools":"/ready/tools"}` to `machine.web.json`. Each path should be read-only and return 2xx when ready.

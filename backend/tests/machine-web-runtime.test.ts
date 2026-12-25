@@ -18,6 +18,58 @@ import { reapWebInstances, requireWebCleanup } from "../src/machine-web-ownershi
 import { MachinePostgres } from "../src/machine-postgres";
 import { createZip } from "../src/zip";
 
+test("Web Machine manual stops survive controller restart and stale requests cannot restart the replacement",{timeout:30_000},async()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-web-intent-"));
+  const workspace={root:join(root,"workspace"),container:false};
+  const options={storageRoot:root,dbPath:join(root,"state.db"),legacyPath:join(root,"legacy.db"),
+    runtime:new LocalProvider(),port:0,dispatchWork:false};
+  let app=startServer(options);
+  try {
+    const system=app.store.createBusinessSystem({name:"Intent"});
+    const actor={role:"foreman" as const,id:"foreman",businessSystemId:system.id};
+    const {machineId}=await app.machineWeb.development.execute("machine.dev.create",{name:"Orders"},actor) as MachineDevelopmentRecord;
+    const run=(op:string,args:Record<string,unknown>={})=>app.machineWeb.development.execute("machine."+op,{machineId,...args},actor,workspace);
+    const inspect=()=>run("instance.inspect") as Promise<{generation:string;instanceId?:string;observed:string}>;
+    const status=()=>fetch(new URL("/orders/test",app.server.url),{headers:{accept:"application/json"}}).then(async r=>{
+      await r.body?.cancel();return r.status;
+    });
+    await mkdir(workspace.root);
+    await writeFile(join(workspace.root,"main.ts"),'Bun.serve({port:3000,fetch:()=>new Response("ok")})');
+    await run("dev.commit",{workspaceDir:".",expectedHead:null,message:"Serve orders"});
+    const request=await run("dev.request",{reason:"Orders",scope:{path:"/orders",onManagementPort:true,access:"machine",publishers:[]}}) as MachineDevelopmentRecord;
+    await run("dev.decide",{decision:"approve",requestId:request.state.pending!.id,reason:"Approved"});
+    await run("dev.publish");
+    const first=await inspect();
+    expect(first).toMatchObject({desired:"running",observed:"ready",provider:"local"});
+    expect(await status()).toBe(200);
+    const stop={requestId:"stop",expectedGeneration:first.generation};
+    const stopped=await run("instance.stop",stop) as Awaited<ReturnType<typeof inspect>>;
+    expect(stopped).toMatchObject({desired:"stopped",observed:"stopped"});
+    expect(await status()).toBe(503);
+    await expect(run("dev.publish")).rejects.toHaveProperty("code","MACHINE_STOPPED");
+    await app.shutdown();
+    app=startServer(options);
+    await app.machineWeb.reconcile();
+    expect(await run("instance.stop",stop)).toEqual(stopped);
+    expect(await status()).toBe(503);
+    const start={requestId:"start",expectedGeneration:stopped.generation};
+    const next=await run("instance.start",start) as Awaited<ReturnType<typeof inspect>>;
+    expect(next.observed).toBe("ready");
+    expect(next.instanceId).not.toBe(first.instanceId);
+    const restart={requestId:"restart",expectedGeneration:next.generation};
+    const replacement=await run("instance.restart",restart) as Awaited<ReturnType<typeof inspect>>;
+    expect(replacement.observed).toBe("ready");
+    expect(replacement.instanceId).not.toBe(next.instanceId);
+    expect(await run("instance.restart",restart)).toEqual(replacement);
+    await expect(run("instance.stop",stop)).rejects.toHaveProperty("code","MACHINE_DEVELOPMENT_CONFLICT");
+    expect(await status()).toBe(200);
+    expect(readdirSync(join(root,"machine-web-instances"))).toHaveLength(1);
+  } finally {
+    await app.shutdown();
+    await rm(root,{recursive:true,force:true,maxRetries:5});
+  }
+});
+
 test("Foreman validates, simulates and publishes pinned Web Machine probes before admission and rollback",{timeout:30_000},async()=>{
   const root=mkdtempSync(join(tmpdir(),"mao-web-policy-"));
   const workspace={root:join(root,"workspace"),container:false};

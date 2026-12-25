@@ -135,6 +135,10 @@ export type MachineDevelopmentState = {
   decision?: MachineDecision;
   decisions: MachineDecision[];
   active?: MachineRelease;
+  webIntent?: {
+    generation:string; previous:string; requestId:string; command:"start"|"stop"|"restart";
+    desired:"running"|"stopped"; author:string; requestedAt:string;
+  };
   policyDraft?: {
     commit:string; lifecycle:import("./machine-web-policy").WebLifecycle;
     approvalId?:string; releaseId?:string; author:string; createdAt:string;

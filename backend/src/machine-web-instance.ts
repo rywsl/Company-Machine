@@ -13,7 +13,7 @@ import { localMachineDatabase } from "./machine-local";
 import { startLocalWebMachine } from "./machine-web-local";
 import { webLifecycle } from "./machine-web-policy";
 
-export type WebInstance = { upstreamPort: number; imageDigest: string; authorizeUpstream?: (headers: Headers) => boolean; alive(): Promise<boolean>; close(): Promise<void> };
+export type WebInstance = { instanceId?:string; provider?:string; upstreamPort: number; imageDigest: string; authorizeUpstream?: (headers: Headers) => boolean; alive(): Promise<boolean>; close(): Promise<void> };
 export type StartWebInstance = (candidate: MachinePublishCandidate,current?:()=>Promise<boolean>) => Promise<WebInstance>;
 
 async function healthy(url: string, authorize?: WebInstance["authorizeUpstream"], timeoutMs=1500): Promise<boolean> {
@@ -81,7 +81,7 @@ export function startMachineWebInstance(options: {
       const decision=await policy.run(probe,valid);
       if (decision.action==="probe" && await probe("probe",[runtime.healthPath],decision.seconds*1000)
         && (!instance.alive || await instance.alive()) && await valid() && policy.outcome("probe","ok").action==="admit") {
-        return { upstreamPort, imageDigest, close, alive, authorizeUpstream };
+        return { instanceId:name,provider:provider.name,upstreamPort,imageDigest,close,alive,authorizeUpstream };
       }
       throw new FactoryError("MACHINE_HEALTH_FAILED", "候选 Machine 未通过健康检查",{stage,policy:candidate.lifecycle?.revision});
     };

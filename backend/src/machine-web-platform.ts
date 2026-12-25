@@ -14,7 +14,7 @@ import { reapWebInstances } from "./machine-web-ownership";
 import { compileResidentPolicy } from "./machine-lifecycle";
 
 type Store = AsyncBusinessStore | SqliteStore;
-type Deployment = { key: string; instance: WebInstance };
+type Deployment = { key: string; instance: WebInstance; intent?:string };
 type Retry = { at: number; delay: number };
 type Options = {
   authority?:()=>Promise<CommandLedger>;
@@ -59,7 +59,8 @@ export class MachineWebPlatform {
     this.postgres = new MachinePostgres(options);
     this.start = options.start ?? startMachineWebInstance({...options, postgres:this.postgres});
     this.development = new MachineDevelopment({...options, publish: (candidate,current) => this.prepare(candidate.machineId, candidate.scope, candidate,current),
-      prepareApproval: (record, audit) => this.prepare(record.machineId, audit.scope, record.state.active && {
+      instance:(record,apply)=>this.instance(record,apply),
+      prepareApproval: (record, audit) => this.prepare(record.machineId, audit.scope, record.state.webIntent?.desired==="stopped"?undefined:record.state.active && {
         ...record.state.active, scope:audit.scope, expectedImageDigest:record.state.active.imageDigest }),
       onChange: id => this.remove(id),
       notifyForeman: async (record, request) => {
@@ -90,6 +91,49 @@ export class MachineWebPlatform {
     return { sharedPort:this.sharedPort, routes:[...routes.values()] };
   }
 
+  private async instance(record:MachineDevelopmentRecord,apply:boolean) {
+    const id=record.machineId;
+    if (apply) {
+      this.restoreRetries.delete(id);
+      await this.drainPrior(record);
+      if (record.state.webIntent?.desired==="running") await this.reconcile();
+    }
+    const latest=await this.development.get(id);
+    if (!latest?.state.active || !latest.state.approval) throw new FactoryError("MACHINE_UNAVAILABLE","Machine 已停用");
+    const {active,webIntent}=latest.state;
+    const desired=webIntent?.desired??"running";
+    const running=this.running.get(id);
+    const ready=running && running.intent===webIntent?.generation && running.key===keyFor(active)
+      && this.routes.get(id)?.upstreamPort===running.instance.upstreamPort && await running.instance.alive();
+    const draining=[...this.cleanups.values()].includes(id);
+    const observed=this.unresolved.has(id) || this.staleCleanup ? "reconciling" :
+      desired==="stopped" ? (running || draining || this.preparations.has(id) ? "stopping" : "stopped") :
+      ready ? "ready" : draining ? "stopping" : this.restoreRetries.has(id) ? "failed" : "starting";
+    return {machineId:id,releaseId:active.id,generation:webIntent?.generation??active.id,desired,observed,
+      ...(running && {instanceId:running.instance.instanceId,provider:running.instance.provider}),
+      policy:active.lifecycle?.revision,requestId:webIntent?.requestId,runtimeError:this.problems.get(id)};
+  }
+
+  private async drainPrior(record:MachineDevelopmentRecord) {
+    const id=record.machineId;
+    const release=await this.lock();
+    let draining:Promise<void>|undefined;
+    try {
+      const latest=await this.development.get(id);
+      if (!latest?.state.approval || latest.state.active?.id!==record.state.active?.id ||
+        latest.state.webIntent?.generation!==record.state.webIntent?.generation) return;
+      const old=this.running.get(id);
+      if (!old || old.intent===latest.state.webIntent?.generation && latest.state.webIntent?.desired!=="stopped") return;
+      // Keep the approved route reserved, but withdraw the upstream before
+      // closing the process. An explicit restart cannot overlap generations.
+      const route=this.routes.get(id);
+      if (route) this.reserveRecoveryRoute(latest,latest.state.approval.scope,route.port);
+      this.running.delete(id);
+      draining=this.retire(id,old.instance);
+    } finally { release(); }
+    await draining;
+  }
+
   private async prepare(id: string, scope: MachineScope, candidate?: MachinePublishCandidate,current?:()=>Promise<boolean>) {
     if (this.closing || this.preparations.has(id)) throw new FactoryError("MACHINE_DEVELOPMENT_CONFLICT","Machine 正在切换版本");
     let finished!: () => void;
@@ -102,6 +146,7 @@ export class MachineWebPlatform {
       await Promise.all([...this.cleanups].filter(([, machineId]) => machineId === id).map(([done]) => done));
       const record = await this.development.get(id);
       if (!record) throw new FactoryError("MACHINE_UNAVAILABLE", "Machine 已停用");
+      if (candidate && record.state.webIntent?.desired==="stopped") throw new FactoryError("MACHINE_STOPPED","实例已人工停止");
       const key = candidate && keyFor(candidate);
       const reuse = old && key === old.key && await old.instance.alive();
       if (old && key === old.key && !reuse) await old.instance.close();
@@ -129,7 +174,7 @@ export class MachineWebPlatform {
         complete = true;
         prepared.activate();
         this.routes.set(id, route);
-        if (instance && key) this.running.set(id, {key,instance});
+        if (instance && key) this.running.set(id, {key,instance,intent:current?undefined:record.state.webIntent?.generation});
         else this.running.delete(id);
         this.problems.delete(id);
         void this.postgres.retain(id,scope.postgres).catch(() => this.problems.set(id,"旧数据库绑定清理失败"));
@@ -145,9 +190,13 @@ export class MachineWebPlatform {
   }
 
   private retire(id: string, instance: WebInstance) {
-    const cleanup = instance.close().catch(() => { this.nextCleanup = 0; })
+    const cleanup = instance.close().catch(() => {
+      this.unresolved.set(id,instance.instanceId?[instance.instanceId]:[]);
+      this.nextCleanup = 0;
+    })
       .finally(() => this.cleanups.delete(cleanup));
     this.cleanups.set(cleanup,id);
+    return cleanup;
   }
 
   private prepareListeners(config: Parameters<MachineWebGateway["prepare"]>[0]) {
@@ -267,6 +316,14 @@ export class MachineWebPlatform {
       if (this.closing || !record.state.approval) continue;
       const id = record.machineId;
       if (this.preparations.has(id)) continue;
+      const desired=record.state.webIntent;
+      if (this.running.has(id) && (desired?.desired==="stopped" || this.running.get(id)?.intent!==desired?.generation)) {
+        await this.drainPrior(record);
+      }
+      if (desired?.desired==="stopped") {
+        this.restoreRetries.delete(id);
+        continue;
+      }
       const active = record.state.active;
       const scope = active?.scope ?? record.state.approval.scope;
       const existing = this.running.get(id);
@@ -299,7 +356,8 @@ export class MachineWebPlatform {
         const prepared = await this.prepare(id, scope, candidate);
         try {
           const latest = await this.development.get(id);
-          if (latest?.state.approval?.id === record.state.approval.id && latest?.state.active?.id === active?.id) prepared.activate();
+          if (latest?.state.approval?.id === record.state.approval.id && latest?.state.active?.id === active?.id &&
+              latest?.state.webIntent?.generation===desired?.generation) prepared.activate();
         } finally {
           await prepared.discard();
         }
