@@ -23,14 +23,14 @@ export async function mcp(s:Source):Promise<Provider>{
   let serial=0,session:string|undefined,stale=false;
   const close=async()=>{
     if(child){
-      try{await child.stdin!.end()}catch{}
+      try { child.stdin!.end(); } catch { /* The provider may already have closed stdin. Exit is checked below. */ }
       try{await timed(child.exited,500)}catch{child.kill();await timed(child.exited,1500).catch(()=>{})}
       if(home && child.exitCode!==null) rmSync(home,{recursive:true,force:true,maxRetries:3});
     } else if(session){
       try{
         const r=await http(s,address(s.url!),"DELETE",undefined,{"mcp-session-id":session,"mcp-protocol-version":v});
         await r.body?.cancel();
-      }catch{} // The server may rely on session expiry.
+      } catch { /* An offline MCP server releases the session on its own expiry timer. */ }
     }
   };
   function result(msg:Obj,id:number){
