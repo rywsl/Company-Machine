@@ -87,3 +87,40 @@ test("resident startup and stop rules match the Lean table and a stopped restart
   expect(rejected.exitCode).not.toBe(0);
   expect(new TextDecoder().decode(rejected.stdout)).toContain("Intent.stopped");
 });
+
+import { applicationPolicy,compileApplicationPolicy } from "../src/capabilities/application-policy";
+
+test("Lean and runtime agree on all application guards and reject an unsafe recovery",{timeout:60000},async()=>{
+  const path="spec/mrl/machine/Application.lean";
+  const text=readFileSync("spec/mrl/machine/application.mrl","utf8");
+  const program=buildRuleProgram([{name:"machine/application.mrl",source:text}]);
+  const rows:string[]=[];
+  for(const gate of ["approved","human","revoked","disabled","unavailable"] as const) {
+    for(const signal of ["offline","repeated","managed_off","online","verified","mismatch","uncertain","unresolved"] as const)
+      for(const budget of ["available","spent"]) {
+        const frame=[gate,signal,budget];
+        const {action,owner,seconds}=applicationPolicy.decide(gate,signal,budget==="spent"?0:1);
+        expect(program.evaluate({observed:[frame]},256).rowsOf("decision")).toEqual([[action,owner,seconds]]);
+        rows.push("  | "+frame.map(s=>"."+s).join(", ")+" => ⟨."+action+", ."+owner+", "+seconds+"⟩");
+      }
+  }
+  expect(rows).toHaveLength(applicationPolicy.size);
+  const proof=readFileSync(path,"utf8").replaceAll("\r\n","\n");
+  expect(proof.split("-- BEGIN APP TABLE\n")[1].split("\n-- END APP TABLE")[0]).toBe(rows.join("\n"));
+  expect(proof).not.toMatch(/\b(sorry|admit|axiom|native_decide|unsafe|partial|skipKernelTC)\b/);
+  expect(()=>compileApplicationPolicy(text.replace('decision("reconcile"','decision("operate"'))).toThrow("APPLICATION_POLICY_COUNTEREXAMPLE");
+  expect(()=>compileApplicationPolicy(text.replace(/decision\("hold".+G != "approved"\./,""))).toThrow();
+  expect(()=>applicationPolicy.decide("approved","managed_off",-1)).toThrow();
+  const lean=process.env.LEAN_EXE;
+  if(!lean)return;
+  const result=Bun.spawnSync([lean,"--trust=0",path],{stdout:"pipe",stderr:"pipe"});
+  expect(result.exitCode).toBe(0);
+  for(const theorem of ["configure_iff","production_iff","no_replay","bounded"]){
+    expect(new TextDecoder().decode(result.stdout)).toContain("'MAO.Application."+theorem+"' does not depend on any axioms");
+  }
+  const changed=proof.replace("⟨.reconcile, .operator, 15⟩","⟨.operate, .operator, 15⟩");
+  expect(changed).not.toBe(proof);
+  const rejected=Bun.spawnSync([lean,"--trust=0","--stdin"],{stdin:new TextEncoder().encode(changed),stdout:"pipe",stderr:"pipe"});
+  expect(rejected.exitCode).not.toBe(0);
+  expect(new TextDecoder().decode(rejected.stdout)).toContain("Signal.uncertain");
+});

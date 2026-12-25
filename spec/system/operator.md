@@ -65,6 +65,10 @@
 - 实现：`backend/src/legacy/operator.ts#buildInvocation`
 - 实现：`backend/src/legacy/operator.ts#parseTranscript`
 
+- 实现：`backend/src/capabilities/application.ts#applicationProvider`
+- 实现：`backend/src/capabilities/application.ts#applicationContract`
+- 实现：`backend/src/capabilities/application-policy.ts#compileApplicationPolicy`
+- 实现：`backend/src/crossdesk-local.ts#LocalDesktop`
 - 实现：`backend/src/capabilities/inside.ts#prepareInside`
 - 实现：`backend/src/capabilities/inside.ts#foremanProjection`
 - 实现：`backend/src/capabilities/inside.ts#InsideSession`
@@ -80,6 +84,10 @@
 内置方法见 `skills/mao-operator/SKILL.md`。工位在本机或容器内通过 `operator.skill.save` 保存私有技能，使用 `operator.skill.list` 和 `operator.skill.read` 查看自己的版本和文件。可执行版本包括 Bun 程序与可选模块。独立试用同时验证程序执行和实际业务收货，失败草稿、未完成程序和仅阅读说明不能晋升为可执行版本。
 
 `operator.script.start` 指定版本、可选入口、输入和逻辑请求标识，受理后交回 Harness 控制权。运行中的程序可使用 `checkpoint` 和 `progress` 记录状态。工位通过同一接口组的 `status`、`result`、`logs`、`pause`、`resume` 和 `stop` 检查或控制程序。生产运行的整体暂停、恢复和取消继续走原有运行控制。
+
+应用源可选 [受管 MCP](../mrl/machine/application.mrl)。宿主提供 desktopApplications 和独立审核的配置配方。只有 custom、crossdesk_app_mcp、recipeRef 与修订匹配的 MCP 源使用此路径。配置和运行共享本机桌面控制域。人工申请阻止后续操作，已发送的操作结束后才授予控制。交还后重新发现。应用绑定会校验桌面代次、工具合同和独立只读身份。两次连接失败才可检查设置，仅凭宿主认定的受管关闭证据允许一个已审核的配置输入。按业务、Machine、单元运行、源和配方记录两次变更上限，输入前保留槽位。缺少回执停止自动配置。关闭输入后重新读取设置并核对 MCP 身份和工具。近期决策记录在 application.lifecycle 事件中。
+
+[应用决策证明](../mrl/machine/Application.lean) 对 80 组合法帧证明配置条件、生产条件、未决效果禁重发和期限范围。决策时间为上限参数，外部程序实时时限、宿主证明来源、用户选择及实际业务回执仍须独立验证。带 lookup 配方的写入按业务、目标、动作和效果键原子保留，审批号单独防重。仅匹配原尝试、工具修订、输入摘要、目标身份及已生效回执的只读核对可结束 pending。无证据或明确未生效时保留待核对，当前不自动重试写入。
 
 Inside 能力独立于 MCU。宿主的 `capabilities/inside.json` 绑定业务、Operator、主 Machine 和源码修订，声明批准的工具及效果。Operator 元数据 `capabilityPlan` 可按名称分配 native 或 cli，或提供只产生 `proposal(provider,tool,route)` 的 MRL 规则。未列出的工具不可用。外部接口不能声明系统命名空间。服务启动参数和地址留在宿主。缺少已要求的原生入口时拒绝派发，受限远端 Harness 暂不装配。
 
@@ -184,6 +192,13 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 数值不合格返回 `quality-number-failed`。缺少、拒绝或失效的独立回执分别对应 `independent-review-required`、`independent-review-rejected`、`independent-review-invalid`。创建运行时如质检配置失效，返回 `BUSINESS_RUN_CONTRACT_INVALID`，连线记录配置故障，不要求补充运行参数。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/machine-proof.test.ts#Lean and runtime agree on all application guards and reject an unsafe recovery`
+- 验收：`backend/tests/inside-capabilities.test.ts#managed application MCP reconnects, repairs only reviewed drift and blocks after human takeover`
+- 验收：`backend/tests/inside-capabilities.test.ts#application MCP refuses human opt-out, missing approval and schema drift without changing settings`
+- 验收：`backend/tests/inside-capabilities.test.ts#a CrossDesk Windows test window gates the real application MCP handshake and direct reads`
+- 验收：`backend/tests/inside-capabilities.test.ts#application repair can switch back from production and the change budget persists across sessions`
+- 验收：`backend/tests/inside-capabilities.test.ts#lost application replies can only read a receipt for the same key document and request`
 
 - 验收：`backend/tests/operator-program.test.ts#reused scripts rebuild the exact author context without consumer powers on both stores`
 - 验收：`backend/tests/operator-program.test.ts#a declined, expired or unprovable author escalates once and cannot publish a late repair`

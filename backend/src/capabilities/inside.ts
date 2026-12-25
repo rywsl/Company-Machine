@@ -9,13 +9,14 @@ import type { AsyncBusinessStore } from "../async-db";
 import { insertIgnore } from "../sql";
 import { commitSupervisedWrites } from "../machine-supervision";
 import { nativePerceptionTools, type perceptionTools } from "../operator-perception";
-import { Catalog } from "./catalog";
+import { Catalog, loadSource } from "./catalog";
+import { applicationProvider,type ApplicationHost } from "./application";
 import { check, Fault, MAX, obj, own, parse, validate, type Source, type Obj } from "./common";
 
-type Store = Pick<SqliteStore | AsyncBusinessStore,"db" | "getBusinessUnit">;
+type Store = Pick<SqliteStore | AsyncBusinessStore,"db" | "getBusinessUnit"> & Partial<Pick<SqliteStore | AsyncBusinessStore,"appendEvent">>;
 type Options = {
   root?: string; store: Store; operator: BusinessUnit; attempt: UnitRun; primaryMachineId?: string;
-  synchronous: boolean; native: boolean; script?: boolean; active: () => Promise<boolean> | boolean;
+  synchronous: boolean; native: boolean; script?: boolean; applications?:ApplicationHost; active: () => Promise<boolean> | boolean;
 };
 type Permit = { id: string; operation: string; unitRunId: string; attempt: number; inputDigest: string; revision: string };
 type Binding = { machineId: string; machineRef: string; operatorId: string; businessSystemId: string; sources: Source[]; approvals?: Permit[] };
@@ -109,7 +110,32 @@ export async function prepareInside(options: Options) {
     const revision = bindingDigest(binding, plan);
     await verify(options, revision);
     const sources = projection(binding, foremanProjection(plan, options.operator.id), options.native && !options.script);
-    const catalog = await new Catalog(sources).open();
+    const catalog = await new Catalog(sources,async source=>{
+      if (!source.application) return loadSource(source);
+      const {applications,store,attempt,operator}=options;
+      check(applications && "appendEvent" in store && typeof store.appendEvent==="function","APPLICATION_NOT_APPROVED");
+      const scope={businessSystemId:operator.businessSystemId,operatorId:operator.id,machineId:binding.machineId,
+        unitRunId:attempt.id,attempt:attempt.attempt};
+      const budget=digest([operator.businessSystemId,binding.machineId,attempt.id,source.id,source.application.recipeRef]);
+      const history=await store.db.query<{status:string}>("SELECT status FROM application_changes WHERE binding_id=?").all(budget);
+      return applicationProvider(source,{host:applications,scope,
+        remaining:history.some(item=>item.status!=="confirmed")?0:Math.max(0,2-history.length),
+        reserve:async remaining=>{
+          const ordinal=3-remaining;
+          const id=digest([budget,ordinal]);
+          const change=await store.db.query(`INSERT INTO application_changes(change_id,unit_run_id,binding_id,ordinal,status)
+            SELECT ?,id,?,?,'pending' FROM unit_runs WHERE id=? AND attempt=? AND status='running'
+              AND (error IS NULL OR error<>'project-secret-updated')`).run(id,budget,ordinal,attempt.id,attempt.attempt);
+          check(change.changes===1,"APPLICATION_CLAIM_ENDED");
+          return async()=>{
+            const updated=await store.db.query("UPDATE application_changes SET status='confirmed' WHERE change_id=? AND status='pending'").run(id);
+            check(updated.changes===1,"APPLICATION_SETTING_UNKNOWN");
+          };
+        },
+        active:async()=>{await verify(options,revision);},
+        record:async data=>{await store.appendEvent!("application.lifecycle",{...scope,...data});},
+      });
+    }).open();
     try {
       await verify(options, revision);
       return new InsideSession(options, revision, catalog);
@@ -151,16 +177,22 @@ export class InsideSession {
     if (args.dry === true) return { revision:item.revision, effect:item.effect, dispatched:false, inputDigest:digest(args.input) };
     const { store, attempt, operator } = this.options;
     let permit: string | undefined;
+    let lookup:(()=>Promise<unknown>)|undefined;
+    let approval:string|undefined;
     if (item.effect === "write") {
       const inputDigest = digest(args.input);
       const approvals = binding.approvals?.filter(entry => entry.unitRunId === attempt.id && entry.attempt === attempt.attempt
         && entry.operation === item.id && entry.inputDigest === inputDigest && entry.revision === item.revision);
       check(approvals?.length === 1 && /^[a-zA-Z0-9_.:-]{1,96}$/.test(approvals[0].id), "WRITE_REQUIRES_APPROVAL");
-      permit = digest(["mao.inside/1", operator.businessSystemId, binding.machineId, approvals[0].id]);
+      approval = digest(["mao.inside/1", operator.businessSystemId, binding.machineId, approvals[0].id]);
+      permit=approval;
+      const effectId=this.catalog.effectId(item.id,surface,args.input,item.revision);
       const columns = ["call_id","unit_run_id","operation_digest","state"];
       const current = await verify(this.options, this.revision);
       check(current.approvals?.some(value => digest(value) === digest(approvals[0])), "WRITE_REQUIRES_APPROVAL");
       const writes = [
+        ...(effectId ? [{sql:insertIgnore(store.db.dialect??"sqlite","application_effect_keys",
+          ["effect_id","call_id","unit_run_id"]),params:[effectId,approval,attempt.id]}] : []),
         { sql: insertIgnore(store.db.dialect ?? "sqlite", "capability_effects", columns, ["call_id"]),
           params:[permit, attempt.id, digest([item.id,item.revision,inputDigest]), "pending"] },
         { sql: `INSERT INTO unit_recovery_calls(unit_run_id,attempt,call_id,kind)
@@ -169,8 +201,17 @@ export class InsideSession {
       ];
       try { await commitSupervisedWrites(store.db, this.options.synchronous, writes); }
       catch (error) {
-        if (error instanceof Error && error.message === "SUPERVISION_REVISION_CONFLICT") throw denied("CAPABILITY_ALREADY_RESERVED");
-        throw error;
+        if (!(error instanceof Error) || error.message!=="SUPERVISION_REVISION_CONFLICT") throw error;
+        if (effectId) {
+          const previous=await store.db.query<{call_id:string}>("SELECT call_id FROM application_effect_keys WHERE effect_id=? AND unit_run_id=?")
+            .get(effectId,attempt.id);
+          check(previous,"CAPABILITY_ALREADY_RESERVED");
+          permit=previous.call_id;
+        }
+        const previous=await store.db.query(`SELECT 1 FROM capability_effects e JOIN unit_recovery_calls c ON c.call_id=e.call_id
+          AND c.unit_run_id=e.unit_run_id WHERE e.call_id=? AND e.unit_run_id=? AND c.attempt=? AND c.kind='capability'
+          AND e.operation_digest=? AND e.state='pending'`).get(permit,attempt.id,attempt.attempt,digest([item.id,item.revision,inputDigest]));
+        if (!previous || !(lookup=this.catalog.recovery(item.id,surface,args.input,item.revision))) throw denied("CAPABILITY_ALREADY_RESERVED");
       }
     }
     check(!this.closed && await this.options.active(), "CAPABILITY_CLAIM_ENDED");
@@ -178,11 +219,11 @@ export class InsideSession {
       const current = await verify(this.options, this.revision);
       check(current.approvals?.some(value => value.unitRunId === attempt.id && value.attempt === attempt.attempt
         && value.operation === item.id && value.revision === item.revision && value.inputDigest === digest(args.input)
-        && digest(["mao.inside/1", operator.businessSystemId, binding.machineId, value.id]) === permit), "WRITE_REQUIRES_APPROVAL");
+        && digest(["mao.inside/1", operator.businessSystemId, binding.machineId, value.id]) === approval), "WRITE_REQUIRES_APPROVAL");
     }
     let data: unknown;
     try {
-      data = await this.catalog.invoke(item.id, surface, args.input, item.revision, permit);
+      data = lookup ? await lookup() : await this.catalog.invoke(item.id, surface, args.input, item.revision, permit);
       if (permit) {
         const saved = await store.db.query("UPDATE capability_effects SET state='returned',result_digest=? WHERE call_id=? AND state='pending'")
           .run(digest(data), permit);

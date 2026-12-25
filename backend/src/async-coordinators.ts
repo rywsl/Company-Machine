@@ -82,6 +82,7 @@ import type { ResearchBrowserRuntime } from "./research-browser";
 import type { A2AClient } from "./a2a-client";
 
 export interface AsyncCoordinatorOptions extends RemoteHarnessOptions {
+  applications?:import("./capabilities/application").ApplicationHost;
   authoredMachines?: AuthoredMachineRuntime;
   machineDevelopment?: MachineDevelopment;
   machineGateway?: Pick<MachineWebPlatform, "settings" | "configure">;
@@ -1175,7 +1176,7 @@ export class AsyncOperatorCoordinator {
       const machineOutputs = new Set(claimed.outputs);
       const taskContext: OperatorTaskContext = { files: mounted?.files, script:true };
       const assignment = await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, taskContext);
-      inside = taskContext.inside = await prepareInside({ synchronous:false, root:this.options.factoryRoot,store,operator:unit,
+      inside = taskContext.inside = await prepareInside({ applications:this.options.applications, synchronous:false, root:this.options.factoryRoot,store,operator:unit,
         attempt:claimed,primaryMachineId:assignment.primaryMachineId,native:false,script:true,
         active: async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id,claimId)});
       const calls = operatorMachines(this.options.authoredMachines, store, unit, claimed, claimId,
@@ -1477,7 +1478,7 @@ export class AsyncOperatorCoordinator {
         await skills.stage(platformContractRoot, selectedSkills, Boolean(profile.image));
       }
       const assigned = await operatorDispatchTask(this.options.authoredMachines, store, unit, claimed, taskContext);
-      inside = taskContext.inside = await prepareInside({ synchronous: false, root: this.options.factoryRoot, store, operator: unit, attempt: claimed,
+      inside = taskContext.inside = await prepareInside({ applications:this.options.applications, synchronous: false, root: this.options.factoryRoot, store, operator: unit, attempt: claimed,
         primaryMachineId: assigned.primaryMachineId, native: transport instanceof AcpTransport && !!platformContractRoot,
         active: async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId) });
       const assignment = { ...assigned, ...(inside && { capabilities: inside.summary() }) };

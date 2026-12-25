@@ -6,6 +6,13 @@ import { randomUuid } from "./legacy/foundation";
 // Legacy Machine receipts are keyed by the digest of a call. Persist the
 // reverse edge before crossing the execution boundary, never the account or input.
 export const unitRecoverySchema = `
+  CREATE TABLE IF NOT EXISTS application_effect_keys (
+    effect_id VARCHAR(71) PRIMARY KEY, call_id VARCHAR(71) NOT NULL UNIQUE, unit_run_id VARCHAR(191) NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS application_changes (
+    change_id VARCHAR(71) PRIMARY KEY, unit_run_id VARCHAR(191) NOT NULL, binding_id VARCHAR(71) NOT NULL,
+    ordinal INTEGER NOT NULL, status VARCHAR(24) NOT NULL, UNIQUE(binding_id,ordinal)
+  );
   CREATE TABLE IF NOT EXISTS capability_effects (
     call_id VARCHAR(71) PRIMARY KEY, unit_run_id VARCHAR(191) NOT NULL, operation_digest VARCHAR(71) NOT NULL,
     state VARCHAR(20) NOT NULL, result_digest VARCHAR(71)

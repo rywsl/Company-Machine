@@ -1,0 +1,15 @@
+// The host supplies the live authorization, setting provenance and remaining budget.
+// A failed request is not proof that the user disabled an application.
+module machine.application.
+@input rel observed(gate: string, signal: string, budget: string).
+rel decision(action: string, owner: string, seconds: int).
+decision("hold","foreman",120) :- observed(G,_,_), G != "approved".
+decision("retry","supervisor",10) :- observed("approved","offline",_).
+decision("inspect","operator",15) :- observed("approved","repeated",_).
+decision("configure","operator",30) :- observed("approved","managed_off","available").
+decision("escalate","foreman",60) :- observed("approved","managed_off","spent").
+decision("verify","operator",15) :- observed("approved","online",_).
+decision("operate","operator",20) :- observed("approved","verified",_).
+decision("hold","foreman",120) :- observed("approved","mismatch",_).
+decision("reconcile","operator",15) :- observed("approved","uncertain",_).
+decision("escalate","foreman",60) :- observed("approved","unresolved",_).

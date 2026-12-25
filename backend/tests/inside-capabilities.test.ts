@@ -142,3 +142,199 @@ test("Foreman MRL projects only the assigned unit and rejects ambiguous, unbound
   expect(()=>foremanProjection({mrl:source.repeat(300)},"a")).toThrow();
   expect(()=>foremanProjection({mrl:source+'invalid('},"a")).toThrow();
 });
+
+import { applicationContract, type ApplicationRecipe } from "../src/capabilities/application";
+import { LocalDesktop,startCrossDesk } from "../src/crossdesk-local";
+import type { AppGate } from "../src/capabilities/application-policy";
+
+import {canonicalBytes,digestBytes} from "../src/legacy/foundation";
+
+async function appFixture(synchronous:boolean, windows=false,write=false) {
+  const f=await fixture(synchronous);
+  const counts={probes:0,settings:0,inputs:0,business:0};
+  let enabled=false,epoch=1,frame=0,online=false,identity="doc-A",mismatch=false;
+  let gate:AppGate="approved", drop=0,disabled=false,receipt="applied",queries=0;
+  const inputSchema={type:"object",properties:{id:{type:"string"}},required:["id"],additionalProperties:false};
+  const tools=["identity","inspect","history",...(write?["lookup"]:[])].map(name=>({name,description:name,inputSchema,annotations:{readOnlyHint:!write || name!=="history"}}));
+  const expected=applicationContract(tools.map(t=>({name:t.name,description:t.name,input:inputSchema,
+    binding:{version:"2025-11-25",readOnly:t.annotations.readOnlyHint},invoke:async()=>({})})));
+  const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+    if(req.method==="DELETE")return new Response(null,{status:204});
+    const q=await req.json() as any;
+    if(q.method==="initialize") counts.probes++;
+    if (!online || drop>0) {drop=Math.max(0,drop-1);return new Response(null,{status:503});}
+    const ok=(result:unknown)=>Response.json({id:q.id,jsonrpc:"2.0",result});
+    if(q.method==="initialize")return ok({protocolVersion:"2025-11-25",capabilities:{tools:{}}});
+    if(q.method==="notifications/initialized")return new Response(null,{status:202});
+    if(q.method==="tools/list")return ok({tools:mismatch?tools.slice(0,2):tools});
+    if(q.method==="tools/call"){
+      if (q.params.name==="lookup") {
+        queries++;
+        return ok({content:[],structuredContent:{
+          state:receipt==="unknown"?"unknown":"applied",key:q.params.arguments.id,
+          identity:{document:receipt==="wrong"?"doc-B":identity},
+          requestDigest:digestBytes(canonicalBytes(["history",q.params.arguments])),
+          result:{content:[],structuredContent:{order:q.params.arguments.id}},
+        }});
+      }
+      if (q.params.name!=="identity")counts.business++;
+      if (write && q.params.name==="history")return new Response(null,{status:503});
+      return ok({content:[],structuredContent:{document:identity}});
+    }
+    return new Response(null,{status:400});
+  }});
+  const child=windows ? Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW!],{stdin:"ignore",stdout:"pipe",stderr:"inherit"}) : undefined;
+  const [hwnd,pid,created]=child?new TextDecoder().decode((await child.stdout.getReader().read()).value).trim().split(" "):[];
+  const desktop=new LocalDesktop({enable:async()=>process.env.MAO_CROSSDESK_TEST_HOST ?? "approved",disable(){}},path=>{
+    if(child) {
+      const pipe=startCrossDesk(path);
+      return {...pipe,send:(op,args)=>{
+        if(op==="input")counts.inputs++;
+        return pipe.send(op,op==="bind"?{...args,window:{hwnd:Number(hwnd),pid:Number(pid),created}}:args);
+      }};
+    }
+    return {exited:new Promise(()=>{}),close:async()=>{},send:async op=>{
+      if(op==="grant"||op==="pause")epoch++;
+      if(op==="input"){enabled=true;counts.inputs++;}
+      if(op==="capture")return {ok:true,epoch,width:1,height:1,frame:++frame,format:"bgrx32",pixels:Buffer.from(enabled?[34,150,120,0]:[201,99,18,0]).toString("base64")};
+      return {ok:true,epoch};
+    }};
+  });
+  const recipe:ApplicationRecipe={revision:"sha256:"+"c".repeat(64),contract:expected,
+    identity:{name:"identity",input:{id:"current"},expected:{document:"doc-A"}},
+    ...(write && {lookup:{name:"lookup",key:"id"}}),
+    authorize:async()=>gate,enable:{type:"text",text:"enable"},
+    inspect:async observation=>{
+      counts.settings++;
+      if(disabled)return "disabled";
+      const pixel=[...observation.input.rgb.slice(0,3)].join(",");
+      if(pixel==="120,150,34"){online=true;return "enabled";}
+      return pixel==="18,99,201"?"managed_off":"unknown";
+    }};
+  const applications={desktop:desktop.applicationBinding(),resolve:()=>recipe};
+  if(write) f.binding.sources[0].allow.history.effect="write";
+  f.binding.sources[0]={...f.binding.sources[0],url:"http://127.0.0.1:"+server.port,argv:undefined,
+    application:{mode:"custom",template:"crossdesk_app_mcp",recipeRef:"test",revision:recipe.revision}};
+  f.publish();
+  const sessions:Array<NonNullable<Awaited<ReturnType<typeof prepareInside>>>>=[];
+  return {counts,desktop,queries:()=>queries,receipt(value:string){receipt=value;},
+    approve(preview:any,id="reviewed") {
+      f.binding.approvals.length=0;
+      const attempt=f.options.attempt;
+      f.binding.approvals.push({id,operation:"inside.history",inputDigest:preview.inputDigest,
+        revision:preview.revision,unitRunId:attempt.id,attempt:attempt.attempt});
+      f.publish();
+    },async open(){
+    const session=(await prepareInside({...f.options,applications}))!;
+    sessions.push(session);
+    return session;
+  },setGate(value:AppGate){gate=value;},userOff(){disabled=true;},connect(){online=true;},
+    drift(){mismatch=true;},switchDocument(){identity="doc-B";},disconnect(){online=false;enabled=false;},transient(){drop=1;},
+    async close(){
+      for(const session of sessions)await session.close();
+      await desktop.disable();
+      if(child && child.exitCode===null)child.kill();
+      if(child)await child.exited;
+      server.stop(true);await f.close();
+    }};
+}
+
+const inspectApp={surface:"cli",id:"inside.history",input:{id:"current"}};
+test("managed application MCP reconnects, repairs only reviewed drift and blocks after human takeover",{timeout:30_000},async()=>{
+  for(const synchronous of [true,false]){
+    const app=await appFixture(synchronous);
+    try {
+      await app.desktop.enable();
+      const session=await app.open();
+      expect(app.counts).toMatchObject({settings:2,inputs:1,probes:3});
+      expect(await session.handle("capability.call",inspectApp)).toMatchObject({data:{structuredContent:{document:"doc-A"}}});
+      app.transient();
+      expect(await session.handle("capability.call",inspectApp)).toMatchObject({status:"returned"});
+      expect(app.counts.inputs).toBe(1);
+      const tab=app.desktop.tab()!;
+      const current=async()=>true;
+      const {token}=await app.desktop.claim(tab.accountId,tab.id,current);
+      await expect(session.handle("capability.call",inspectApp)).rejects.toMatchObject({code:"CROSSDESK_UNAVAILABLE"});
+      await app.desktop.finishControl(tab.accountId,tab.id,token,"handback",current);
+      await expect(session.handle("capability.call",inspectApp)).rejects.toMatchObject({code:"CROSSDESK_UNAVAILABLE"});
+      const revalidated=await app.open();
+      app.switchDocument();
+      await expect(revalidated.handle("capability.call",inspectApp)).rejects.toMatchObject({code:"APPLICATION_HELD"});
+      expect(app.counts.business).toBe(2);
+    } finally {await app.close();}
+  }
+});
+
+test("application MCP refuses human opt-out, missing approval and schema drift without changing settings",{timeout:30_000},async()=>{
+  const app=await appFixture(true);
+  try{
+    await app.desktop.enable();
+    for(const gate of ["revoked","disabled","human","unavailable"] as const) {
+      app.setGate(gate);
+      await expect(app.open()).rejects.toMatchObject({code:"APPLICATION_HELD"});
+    }
+    app.setGate("approved");
+    app.userOff();
+    await expect(app.open()).rejects.toMatchObject({code:"APPLICATION_DISABLED"});
+    app.connect();
+    app.drift();
+    await expect(app.open()).rejects.toMatchObject({code:"APPLICATION_SCHEMA_CHANGED"});
+    expect(app.counts.inputs).toBe(0);
+    expect(app.counts.business).toBe(0);
+  }finally{await app.close();}
+});
+
+if(process.platform==="win32" && process.env.MAO_CROSSDESK_TEST_WINDOW && process.env.MAO_CROSSDESK_TEST_HOST){
+  test("a CrossDesk Windows test window gates the real application MCP handshake and direct reads",{timeout:25_000},async()=>{
+    const app=await appFixture(true,true);
+    try{
+      await app.desktop.enable();
+      const session=await app.open();
+      expect(await session.handle("capability.call",inspectApp)).toMatchObject({status:"returned"});
+      expect(app.counts).toEqual({probes:3,settings:2,inputs:1,business:1});
+    }finally{await app.close();}
+  });
+}
+
+test("application repair can switch back from production and the change budget persists across sessions",{timeout:30000},async()=>{
+  for(const synchronous of [true,false]) {
+    const app=await appFixture(synchronous);
+    try {
+      await app.desktop.enable();
+      const session=await app.open();
+      expect(app.counts.inputs).toBe(1);
+      app.disconnect();
+      expect(await session.handle("capability.call",inspectApp)).toMatchObject({status:"returned"});
+      expect(app.counts.inputs).toBe(2);
+      app.disconnect();
+      await expect(app.open()).rejects.toMatchObject({code:"APPLICATION_REVIEW_REQUIRED"});
+      expect(app.counts.inputs).toBe(2);
+    }finally{await app.close();}
+  }
+});
+
+test("lost application replies can only read a receipt for the same key document and request",{timeout:30000},async()=>{
+  for(const synchronous of [true,false]){
+    const app=await appFixture(synchronous,false,true);
+    try {
+      await app.desktop.enable();
+      app.connect();
+      const session=await app.open();
+      const preview=await session.handle("capability.call",{...inspectApp,dry:true});
+      app.approve(preview);
+      app.receipt("unknown");
+      await expect(session.handle("capability.call",inspectApp)).rejects.toMatchObject({code:"EFFECT_UNKNOWN"});
+      expect(app.counts.business).toBe(1);
+      app.approve(preview,"new-approval-for-same-order");
+      app.receipt("wrong");
+      const restored=await app.open();
+      await expect(restored.handle("capability.call",inspectApp)).rejects.toMatchObject({code:"EFFECT_UNKNOWN"});
+      app.receipt("applied");
+      expect(await restored.handle("capability.call",inspectApp)).toMatchObject({data:{structuredContent:{order:"current"}}});
+      await expect(restored.handle("capability.call",inspectApp)).rejects.toMatchObject({code:"CAPABILITY_ALREADY_RESERVED"});
+      expect(app.counts.business).toBe(1);
+      expect(app.queries()).toBe(3);
+      expect(app.counts.inputs).toBe(0);
+    }finally{await app.close();}
+  }
+});

@@ -5,13 +5,15 @@ import {openapi,graphql} from "./api";
 type Entry={id:string;source:Source;grant:Grant;action:Action;revision:string};
 const digest=(x:unknown)=>digestBytes(new TextEncoder().encode(JSON.stringify(x)));
 type Surface=Grant["surface"];
-type Loader=(s:Source)=>Promise<Provider>;
+export type Loader=(s:Source)=>Promise<Provider>;
 const loaders:Record<Source["protocol"],Loader>={mcp,openapi,graphql};
+
+export const loadSource:Loader=s=>loaders[s.protocol](s);
 
 export class Catalog{
   private entries=new Map<string,Entry>();
   private active:Provider[]=[];
-  constructor(private readonly sources:Source[],private load:Loader=s=>loaders[s.protocol](s)){
+  constructor(private readonly sources:Source[],private load:Loader=loadSource){
     validateSources(sources);
   }
   async open(only?:Surface){
@@ -63,6 +65,18 @@ export class Catalog{
     validate(args,e.action.input);
     check(e.grant.effect==="read"||!!permit,"WRITE_REQUIRES_APPROVAL");
     return e.action.invoke(args,permit);
+  }
+  effectId(id:string,surface:Surface,args:Obj,revision:string) {
+    const entry=this.lookup(id,surface);
+    check(entry.grant.effect==="write" && entry.revision===revision,"STALE_REVISION");
+    return entry.action.effectId?.(args);
+  }
+  recovery(id:string,surface:Surface,args:Obj,revision:string) {
+    const entry=this.lookup(id,surface);
+    check(entry.grant.effect==="write" && entry.revision===revision,"STALE_REVISION");
+    validate(args,entry.action.input);
+    const query=entry.action.reconcile;
+    return query && (()=>query(args));
   }
   async close(){
     await Promise.allSettled(this.active.splice(0).map(p=>p.close?.()));this.entries.clear();

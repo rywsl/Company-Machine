@@ -4,11 +4,14 @@ export type Obj = Record<string,any>;
 export type Grant = {effect:"read"|"write"; surface:"native"|"cli"; fields?:string[]};
 export type Source = {
   id:string; machine:string; protocol:"mcp"|"openapi"|"graphql";
+  application?:{mode:"custom";template:"crossdesk_app_mcp";recipeRef:string;revision:string};
   url?:string; spec?:string|Obj; argv?:string[]; authorization?:()=>Promise<string>;
   version?:"2025-11-25"|"2026-07-28"; allow:Record<string,Grant>;
 };
 export type Action = {
   name:string; description:string; input:Obj; binding?:unknown;
+  effectId?:(params:Obj)=>string;
+  reconcile?:(params:Obj)=>Promise<unknown>;
   invoke:(params:Obj,requestId?:string)=>Promise<unknown>
 };
 export type Provider = {actions:Action[]; close?:()=>Promise<void>};
@@ -50,6 +53,9 @@ export function validateSources(list:Source[]){
     for(const [name,g] of Object.entries(s.allow)){
       check(safeName(name)&&obj(g)&&["read","write"].includes(g.effect)&&["native","cli"].includes(g.surface),"BAD_GRANT");
     }
+    if(s.application!==undefined) check(s.protocol==="mcp" && obj(s.application) && s.application.mode==="custom" &&
+      s.application.template==="crossdesk_app_mcp" && safeName(s.application.recipeRef) &&
+      /^sha256:[0-9a-f]{64}$/.test(s.application.revision) && Object.keys(s.application).length===4,"BAD_APPLICATION_BINDING");
     if(s.argv) check(s.protocol==="mcp"&&!s.url&&!s.authorization&&Array.isArray(s.argv)&&s.argv.length>0&&s.argv.every(v=>typeof v==="string")&&isAbsolute(s.argv[0]),"BAD_STDIO");
     else address(s.url!);
     if(s.authorization) check(typeof s.authorization==="function","BAD_AUTH_REF");

@@ -56,6 +56,12 @@ Foreman 在该 Operator 的 `metadata.capabilityPlan` 中配置 `{"editor.inspec
 
 写入前用 `--dry-run` 核对 inputDigest 和 revision。由管理员在相应绑定的 approvals 数组中单独登记唯一 id、operation、unitRunId、attempt、inputDigest、revision。超时或 EFFECT_UNKNOWN 时先核对实际业务结果，不能通过更换操作号补发。当前只支持管理员提供的受信任服务，stdio 程序以本机用户权限运行。
 
+### 通过 CrossDesk 维护应用 MCP
+
+只有集成了 `desktopApplications` 的宿主支持此配置。先确认受控窗口并登记应用专用的只读身份检查、允许的工具合同、受管设置识别和已批准的启用动作。在 MCP 源中加入 `application` 字段，包含 `mode=custom`、`template=crossdesk_app_mcp`、`recipeRef` 和宿主审核的 `revision`。普通 MCP 源无需此字段。禁止把用户关闭或无法解释的变化判成受管漂移。
+
+首次连接失败时，MAO 会先尝试重连。需要维护时才使用已授权的窗口。每次设置输入后复查画面、身份和工具。人工接管后要明确交还并重新建立绑定。写操作丢失回执时，可通过已登记的只读查询核对原效果键。无法证明已生效时保持挂起。查看 `application.lifecycle` 事件了解原因，避免更换审批号重复提交。
+
 ## Registry 常驻进程
 
 `instance list` 查看最近一次观测。使用 `instance stop INSTANCE_OR_STATION` 停用后，常驻工位在服务重启后仍保持停用。`instance restart INSTANCE_OR_STATION` 请求下一轮调度重新启动。工位的 `/factory/state` 在换代时保留。停用前请先确认作业状态。

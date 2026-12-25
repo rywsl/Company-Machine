@@ -36,6 +36,12 @@ From the platform contract directory, run `bun --no-env-file mcp2cli.mjs list`, 
 
 Use `--dry-run` to check inputDigest and revision. An administrator must authorize each write in the binding’s approvals array with a unique id, operation, unitRunId, attempt, inputDigest and revision. On timeout or EFFECT_UNKNOWN verify the business outcome before proceeding. Never change the ID to resend an uncertain operation. Only register trusted services. Stdio programs run with the local user's permissions.
 
+### Maintain an application MCP server with CrossDesk
+
+This requires a host integration with `desktopApplications`. Confirm the window and register a reviewed identity probe, tool contract, setting inspector and enable action for the application. Add an `application` object to the MCP source with `mode=custom`, `template=crossdesk_app_mcp`, `recipeRef` and the approved `revision`. Omit it for direct MCP. Never treat user choice or unexplained drift as a managed change.
+
+MAO tries a reconnect before using the authorized window. It checks the new frame, application identity and tools after a change. Hand control back explicitly and reopen the binding after a takeover. A registered read-only lookup can verify a missing write receipt under the original operation key. Unproven results stay pending. Inspect `application.lifecycle` events and avoid resubmitting under a new approval.
+
 ## Resident Registry processes
 
 Use `instance list` to inspect the last observation. After `instance stop INSTANCE_OR_STATION`, a resident station stays disabled across service restarts. Request a new generation with `instance restart INSTANCE_OR_STATION` and let the scheduler reconcile it. The station keeps its `/factory/state` directory. Check active jobs before stopping a station.

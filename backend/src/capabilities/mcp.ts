@@ -98,7 +98,7 @@ export async function mcp(s:Source):Promise<Provider>{
         if(!own(s.allow,name))continue;
         check(obj(tool.inputSchema)&&tool.inputSchema.type==="object","MCP_BAD_TOOLS");
         check(tool.annotations?.readOnlyHint!==false||s.allow[name].effect==="write","EFFECT_MISMATCH");
-        actions.push({name,description:String(tool.description??""),input:tool.inputSchema,binding:{version:v,outputSchema:tool.outputSchema},
+        actions.push({name,description:String(tool.description??""),input:tool.inputSchema,binding:{version:v,outputSchema:tool.outputSchema,...(s.application && {readOnly:tool.annotations?.readOnlyHint===true})},
           async invoke(args){
             const reply=await timed(rpc("tools/call",{name,arguments:args})).catch(error=>{stale=true;throw error});
             check(!reply.isError&&Array.isArray(reply.content),"MCP_TOOL_ERROR");

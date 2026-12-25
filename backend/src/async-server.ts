@@ -325,6 +325,7 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveR
   desktopPerception?: import("./desktop-perception").DesktopPerceptionHost;
   perceptionRuntime?: import("./perception-runtime").PerceptionRuntime;
   desktopRuntime?: import("./crossdesk-local").DesktopRuntimeFactory;
+  desktopApplications?: import("./capabilities/application").ApplicationResolver;
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
   stopArchiveRun?: (runId: string) => Promise<void>;
   dispatchers?: AsyncDispatchers;
@@ -420,6 +421,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const desktop = new LocalDesktop(hostRelease(asyncRoot,env));
+  const applications=options.desktopApplications ? {desktop:desktop.applicationBinding(),resolve:options.desktopApplications} : undefined;
   const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
   const managedBrowser = options.browserOwner?.managedBrowser ?? new ManagedBrowser({ root: join(asyncRoot, "browser"), ...options.browser });
   const researchBrowser = options.browserOwner?.researchBrowser ?? new ResearchBrowserRuntime({ root: join(asyncRoot, "research-browser"), executable: options.browser?.executable, browser: managedBrowser });
@@ -578,6 +580,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     void Promise.all([storePromise, dispatchersPromise]).then(([store, d]) => dispatch("foreman", id, store, d)).catch(() => undefined);
   });
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise, machineWeb]).then(([store, kernel, web]) => options.dispatchers ?? createAsyncDispatchers({
+    applications,
     a2a: a2a.client,
     skills: new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString()),
     machineDevelopment:web.development,

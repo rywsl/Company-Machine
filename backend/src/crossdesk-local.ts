@@ -120,13 +120,28 @@ export class LocalDesktop {
     private launch = startCrossDesk, private clock: Clock = new SystemClock()) {}
 
   bindRuntime(factory:DesktopRuntimeFactory) {
+    return factory(this.applicationBinding());
+  }
+
+  applicationBinding():DesktopBinding & {
+    operate<T>(generation:string, authority:number, action:()=>Promise<T>):Promise<T>;
+  } {
     this.agentAllowed = true;
-    return factory({
+    return {
       source: () => this.mode === "watch" && !this.handoff && this.tab() ? {
         surfaceId:"desktop.local", sourceGeneration:this.generation, controlDomain:"desktop.local", authorityEpoch:this.authority,
       } : undefined,
       open: (generation,epoch,live,revoke)=>this.agentSession(generation,epoch,live,revoke),
-    });
+      // Drain a dispatched application call before granting human or MCU input.
+      // A pending takeover prevents new calls, including calls queued earlier.
+      operate: (generation,epoch,action)=>this.serial(async()=>{
+        if (this.mode!=="watch" || this.handoff || this.agent || this.token ||
+            generation!==this.generation || epoch!==this.authority) throw unavailable();
+        const result=await action();
+        if (generation!==this.generation || epoch!==this.authority) throw unavailable();
+        return result;
+      }),
+    };
   }
 
   private detachAgent() {

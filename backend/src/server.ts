@@ -471,6 +471,7 @@ interface BackendAppOptions {
   desktopPerception?: import("./desktop-perception").DesktopPerceptionHost;
   perceptionRuntime?: import("./perception-runtime").PerceptionRuntime;
   desktopRuntime?: import("./crossdesk-local").DesktopRuntimeFactory;
+  desktopApplications?: import("./capabilities/application").ApplicationResolver;
   dbPath?: string;
   legacyPath?: string;
   runtime?: RuntimeProbe | ContainerProvider;
@@ -533,6 +534,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     ownsDatabase:true,database:async()=>managementDatabase(unfencedStore),notify:id=>dispatchForemanIfConfigured(id)
   });
   const desktop = new LocalDesktop(hostRelease(storageRoot,process.env));
+  const applications=options.desktopApplications ? {desktop:desktop.applicationBinding(),resolve:options.desktopApplications} : undefined;
   const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
   const managedBrowser = new ManagedBrowser({ root: join(storageRoot, "browser"), ...options.browser });
   const researchBrowser = new ResearchBrowserRuntime({ root: join(storageRoot, "research-browser"), executable: options.browser?.executable, browser: managedBrowser });
@@ -813,6 +815,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   };
   const operator = new OperatorCoordinator({
+    applications,
     a2a: a2a.client,
     ...delegatedHarness(()=>management.execution()),
     factoryRoot: storageRoot,
