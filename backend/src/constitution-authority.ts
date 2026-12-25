@@ -3,7 +3,7 @@ import { linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSyn
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { FactoryError } from "./legacy/errors";
-import { builtinConstitutionSource, validateConstitutionMrl } from "./mrl-governance-api";
+import { builtinConstitutionSource, validateArchivedConstitution, validateConstitutionMrl } from "./mrl-governance-api";
 
 type Trust = { id: string; publicKey: string; baseline: string };
 type Revision = {
@@ -30,7 +30,7 @@ function trustAt(directory: string): Trust {
   if (!isAbsolute(directory)) throw authorityError();
   const trust = JSON.parse(readFileSync(join(directory, manifestName), "utf8")) as Trust;
   if (typeof trust.id !== "string" || !trust.id || typeof trust.baseline !== "string"
-    || !validateConstitutionMrl(trust.baseline).ok || createPublicKey(trust.publicKey).asymmetricKeyType !== "ed25519") {
+    || !validateArchivedConstitution(trust.baseline).ok || createPublicKey(trust.publicKey).asymmetricKeyType !== "ed25519") {
     throw authorityError();
   }
   return trust;
@@ -47,7 +47,7 @@ function ledgerAt(directory: string) {
   for (const name of readdirSync(directory).filter(name => revisionPattern.test(name)).sort()) {
     const version = entries.length + 1;
     const entry = JSON.parse(readFileSync(join(directory, name), "utf8")) as Revision;
-    const checked = typeof entry.source === "string" ? validateConstitutionMrl(entry.source) : undefined;
+    const checked = typeof entry.source === "string" ? validateArchivedConstitution(entry.source) : undefined;
     if (name !== revisionName(version) || entry.version !== version || entry.previous !== previous || typeof entry.proposalId !== "string"
       || !entry.proposalId || proposals.has(entry.proposalId) || !checked?.ok || checked.digest !== entry.digest
       || !Number.isFinite(Date.parse(entry.signedAt)) || typeof entry.signature !== "string"

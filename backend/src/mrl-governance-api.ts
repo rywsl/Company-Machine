@@ -18,6 +18,7 @@ import {
   compileTemplate,
   type MrlValue,
 } from "../mrl";
+import { constitutionLimits } from "../mrl/factory/constitution-limits";
 import { resolutionFunctions } from "../mrl/factory/resolve";
 import { mrlJsonReplacer } from "../mrl/numbers";
 import { readGovernedRegistry } from "./legacy/registry-config";
@@ -58,20 +59,20 @@ function digestSource(source: string): string {
   return `sha256:${createHash("sha256").update(source).digest("hex")}`;
 }
 
-function extractLimits(source: string): Array<{ name: string; value: number | string }> {
-  const limits: Array<{ name: string; value: number | string }> = [];
-  for (const match of source.matchAll(/^\s*limit\(\s*"([^"]+)"\s*,\s*([0-9]+(?:\.[0-9]+)?|"[^"]*")\s*\)\s*\./gm)) {
-    const raw = match[2];
-    const value = raw.startsWith('"') ? raw.slice(1, -1) : Number(raw);
-    limits.push({ name: match[1], value });
-  }
-  return limits;
+export function validateConstitutionMrl(source: string): ConstitutionValidationResult {
+  return checkConstitution(source, true);
 }
 
-export function validateConstitutionMrl(source: string): ConstitutionValidationResult {
+// A newly introduced admission rule cannot invalidate the historical signatures
+// needed to read the ledger and sign a replacement for an obsolete policy.
+export function validateArchivedConstitution(source: string): ConstitutionValidationResult {
+  return checkConstitution(source, false);
+}
+
+function checkConstitution(source: string, admission: boolean): ConstitutionValidationResult {
   const trimmed = source.trim();
   const digest = digestSource(source);
-  const limits = extractLimits(source);
+  const limits: ConstitutionValidationResult["limits"] = [];
   if (!trimmed) {
     return {
       ok: false,
@@ -93,7 +94,7 @@ export function validateConstitutionMrl(source: string): ConstitutionValidationR
       digest,
       relations: program.relations.size,
       rules: program.rules.length,
-      limits,
+      limits: admission ? constitutionLimits(program.rules) : [],
       warnings: program.warnings.map((warning) => ({
         code: warning.code,
         message: warning.message,

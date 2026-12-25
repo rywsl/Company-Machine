@@ -55,8 +55,8 @@ export async function describedConstitution(db: StateDatabase | AsyncStateDataba
   }
   const rules = view.source.trim().startsWith(builtinConstitutionSource().trim()) ? [basicConstitutionText] : [];
   for (const limit of view.limits) {
-    if (limit.name === "station_budget_usd") rules.push(`每个工位的预算不得超过 ${limit.value} 美元。`);
-    if (limit.name === "line_budget_usd") rules.push(`每条产线的预算不得超过 ${limit.value} 美元。`);
+    if (limit.name === "station_budget_usd") rules.push(`工位声明的预算不得超过 ${limit.value} 美元。`);
+    if (limit.name === "line_budget_usd") rules.push(`产线声明的预算不得超过 ${limit.value} 美元。`);
   }
   return { ...view, naturalText: rules.join("\n") || "工厂遵循已签署的自定义宪法。" };
 }

@@ -8,6 +8,7 @@ import hostRules from "../../../spec/mrl/kernel/host.mrl" with { type: "text" };
 import type { MrlValue } from "../evaluator";
 import { MrlRuleError, buildRuleProgram, type RuleLocation } from "../rules";
 import { documentKey, documentKind, documentPosition, type HostDiagnostic, type Registry, type SpecDocument } from "./registry";
+import { budgetViolations, constitutionLimits, type ConstitutionLimit } from "./constitution-limits";
 import { resolutionFunctions } from "./resolve";
 import { checkExpressionSites, type CompiledSite, type ExpressionSite } from "./sites";
 
@@ -33,7 +34,7 @@ const modules = [
   { name: "spec/mrl/kernel/host.mrl", source: hostRules },
 ];
 let program: ReturnType<typeof buildRuleProgram> | undefined;
-let constitutionProgram: { key: string; program: ReturnType<typeof buildRuleProgram> } | undefined;
+let constitutionProgram: { key: string; limits: ConstitutionLimit[]; program: ReturnType<typeof buildRuleProgram> } | undefined;
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -430,18 +431,18 @@ export function checkFactoryKernel(
   const errors = [...input.errors];
   input.facts.host_diag = [...host, ...input.errors].map((item) => [item.code, item.subject, item.message]);
   let executable = program;
+  let limits: ConstitutionLimit[] = [];
   if (!constitution.length) {
     errors.push({ code: "E-CONSTITUTION", subject: "Registry", message: "constitution directory has no MRL source", severity: "error" });
   } else {
     try {
       const key = JSON.stringify(constitution);
       if (constitutionProgram?.key !== key) {
-        constitutionProgram = {
-          key,
-          program: buildRuleProgram([...modules, ...constitution.map(({ file, source }) => ({ name: file, source }))], resolutionFunctions),
-        };
+        const compiled = buildRuleProgram([...modules, ...constitution.map(({ file, source }) => ({ name: file, source }))], resolutionFunctions);
+        constitutionProgram = { key, program: compiled, limits: constitutionLimits(compiled.rules) };
       }
       executable = constitutionProgram.program;
+      limits = constitutionProgram.limits;
     } catch (error) {
       errors.push(constitutionError(error));
     }
@@ -477,6 +478,12 @@ export function checkFactoryKernel(
     if (!severity) return input.diagnostic("E-CONSTITUTION", "error", String(subject), "未登记的诊断码 " + String(code) + "：" + String(message));
     return input.diagnostic(String(code), severity, String(subject), String(message));
   });
+  // Keep a constitution's more specific error when it already rejects the same subject.
+  for (const { subject, message } of budgetViolations(input.validDocuments, limits)) {
+    if (!diagnostics.some(item => item.subject === subject && item.code === "E-INVARIANT" && item.severity === "error")) {
+      diagnostics.push(input.diagnostic("E-INVARIANT", "error", subject, message));
+    }
+  }
   const edges = new Map(result.rowsOf("edge").map(([line, step, port, from, guarantees, to, requires]) =>
     [JSON.stringify([line, step, port]), { from, guarantees, to, requires }]));
   const resolutions = result.rowsOf("resolution").map(([line, step, port, value]) => ({

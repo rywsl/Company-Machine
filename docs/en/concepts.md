@@ -74,6 +74,8 @@ Business run states are `queued`, `running`, `paused`, `completed`, `failed` and
 
 ## When to look at the Registry
 
+The constitution enforces `station_budget_usd` and `line_budget_usd` on declared Registry budgets, including at snapshot recovery. Equality passes. An overage fails even without a custom diagnostic. Each cap takes a single unconditional numeric value. Move conditional caps to separate relations and diagnostics before upgrading. Check actual spending in the budget ledger.
+
 The Web factory uses persisted business graphs. Use the Registry for versioned recipes, type and rule checks, or release governance. A Line orchestrates Stations, a Job records execution, a Bean represents typed material and MRL expresses rules. A Registry binding can route a business through this execution path. Start diagnosis with the business run ID, then follow linked Line and Job records.
 
 [Guides](README.md) · [First run](getting-started.md) · [Architecture and source map in Chinese](../architecture.md)

@@ -6,6 +6,9 @@
 
 ## 2. 依赖
 
+- 实现：`backend/mrl/factory/constitution-limits.ts#constitutionLimits`
+- 实现：`backend/mrl/factory/constitution-limits.ts#budgetViolations`
+
 - 实现：`backend/src/legacy/snapshot.ts#readRegistryTree`
 - 实现：`backend/src/legacy/snapshot.ts#freezeRegistrySnapshot`
 - 实现：`backend/src/legacy/snapshot.ts#restoreRegistrySnapshot`
@@ -27,11 +30,15 @@
 2. 恢复时核对完整摘要，从已保存的定义、类型关系、解析结果及表达式站点重建查询能力。名义类型按主版本解析到有效的非退役次版本。
 3. 只有找不到冻结记录且提供了候选目录时，同步存储才尝试从目录恢复。候选 epoch 必须匹配。已有 Run 不能交给绑定其他 epoch 的 LineRunner 推进。
 
+4. 宪法的工位和产线声明预算上限从已解析规则提取。即使没有附加诊断，超额也不得进入运行。恢复旧快照时只检查其自身冻结的上限，不能借用新规则。历史签名仍按原文校验，旧版中有冲突的上限需要先修订再启用。
+
 ## 6. 错误
 
 无效定义为 `REGISTRY_INVALID`，附静态诊断。无法找到版本为 `EPOCH_NOT_FOUND`，绑定不符为 `EPOCH_MISMATCH`，载荷摘要或格式损坏为 `EPOCH_CORRUPT`。未知表达式站点返回 `SUBJECT_UNKNOWN`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/constitution-governance.test.ts#budget declarations use one compiled meaning for proposals, admission and frozen recovery`
 
 - 验收：`backend/tests/legacy-snapshot.test.ts#matches an independent tree hash across directories and includes non-Spec files`
 - 验收：`backend/tests/legacy-snapshot.test.ts#reopens the original documents, constitution and resolutions after the source Registry changes`

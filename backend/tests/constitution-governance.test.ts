@@ -193,3 +193,34 @@ diag("E-INVARIANT", S + "/limits", "Station budget exceeds the factory limit") :
 
 test("sync constitution compiles drafts and applies a current proposal only after administrator signoff", { timeout: 20_000 }, checkConstitution("sync"));
 test("async constitution compiles drafts and applies a current proposal only after administrator signoff", { timeout: 20_000 }, checkConstitution("async"));
+
+test("budget declarations use one compiled meaning for proposals, admission and frozen recovery", async () => {
+  const { validateConstitutionMrl, builtinConstitutionSource } = await import("../src/mrl-governance-api");
+  const { readRegistryTree, loadRegistryTree, freezeRegistrySnapshot, restoreRegistrySnapshot } = await import("../src/legacy/snapshot");
+  const base = builtinConstitutionSource();
+  const declaration = 'limit("station_budget_usd", 4.0).';
+  const source = base + '\nlimit("custom", 5.0). ' + declaration + '\n// limit("line_budget_usd", 2.0).\n' + declaration;
+  const check = validateConstitutionMrl(source);
+  expect(check.ok).toBe(true);
+  expect(check.limits).toEqual([{ name: "custom", value: 5 }, { name: "station_budget_usd", value: 4 }]);
+  for (const rule of [
+    'limit("station_budget_usd", 5.0).',
+    'limit("station_budget_usd", 0.0) :- station(_, _).',
+    'limit("line_budget_usd", -1.0).',
+    'limit("line_budget_usd", 2.0 + 1.0).',
+  ]) {
+    expect(validateConstitutionMrl(source + "\n" + rule)).toMatchObject({ ok: false, limits: [], diagnostics: [{ code: "E-CONSTITUTION" }] });
+  }
+  const tree = await readRegistryTree("tests/fixtures/registry-m1");
+  const original = tree.sources["stations/writer.yaml"];
+  const at = (value: number) => loadRegistryTree({ ...tree, sources: { ...tree.sources,
+    "constitution/invariants.mrl": source, "stations/writer.yaml": original.replace("budget_usd: 1.0", "budget_usd: " + value + ".0") } });
+  const allowed = at(4);
+  expect(allowed.spec("Station:writer@1").limits.budget_usd).toBe(4);
+  expect(() => at(5)).toThrow("不能作为运行快照");
+  // Simulate a pre-upgrade capture that was accepted with a declaration but no effective guard.
+  const writer = allowed.result.registry.docs.find(doc => doc.file === "stations/writer.yaml")!;
+  (writer.data as { spec: { limits: { budget_usd: number } } }).spec.limits.budget_usd = 5;
+  const old = freezeRegistrySnapshot(allowed, tree.digest);
+  expect(() => restoreRegistrySnapshot(tree.epoch, old)).toThrow("冻结快照超过其宪法预算上限");
+});

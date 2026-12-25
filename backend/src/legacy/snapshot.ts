@@ -2,6 +2,9 @@ import type { StateDatabase } from "../state-database";
 import { readConfiguredConstitutionAuthority } from "../constitution-authority";
 import { existsSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
+import { budgetViolations, constitutionLimits } from "../../mrl/factory/constitution-limits";
+import { parseRuleModules } from "../../mrl/rules";
+import { resolutionFunctions } from "../../mrl/factory/resolve";
 import { checkRegistry, type RegistryCheckResult } from "../../mrl/factory/check";
 import { listFiles } from "../../mrl/factory/paths";
 import { documentKey, isConstitution, layoutKind, registryFromTexts, type Registry } from "../../mrl/factory/registry";
@@ -221,12 +224,19 @@ export function restoreRegistrySnapshot(epoch: string, row: FrozenRegistryRow, e
       const stored = JSON.parse(row.payload) as { version: number; result: FrozenResult };
       if (stored.version !== 1 || stored.result.ok !== true) throw new Error("Invalid frozen Registry payload");
       const registry = { ...stored.result.registry, root };
+      const modules = parseRuleModules(registry.constitution.map(({file, source}) => ({ name: file, source })),
+        new Set(Object.keys(resolutionFunctions.signatures)));
+      const violations = budgetViolations(registry.docs, constitutionLimits(modules.flatMap(module => module.rules)));
+      if (violations.length) throw new FactoryError("REGISTRY_INVALID", "冻结快照超过其宪法预算上限", {
+        diags: violations.map(item => ({ ...item, code: "E-INVARIANT", severity: "error" })),
+      });
       const fresh = stored.result.typeRelations && stored.result.expressionSites ? undefined : checkRegistry(registry);
       const typeRelations = stored.result.typeRelations ?? fresh!.typeRelations;
       const expressionSites = stored.result.expressionSites ?? fresh!.expressionSites;
       const compiledSites = stored.result.expressionSites ? restoreCompiledSites(expressionSites) : fresh!.compiledSites;
       return snapshotFromResult(epoch, { ...stored.result, root, registry, typeRelations, expressionSites, compiledSites });
-    } catch {
+    } catch (error) {
+      if (error instanceof FactoryError && error.code === "REGISTRY_INVALID") throw error;
       throw new FactoryError("EPOCH_CORRUPT", "Registry 快照的格式无法读取", { epoch });
     }
 }

@@ -6,6 +6,45 @@ description: >-
   参考宪法检查 I6 出网与角色、I7 Sink 的幂等与回执、I8 validator 的正反样例。
   工厂可以在自定义宪法中追加预算规则。
 cases:
+  - id: station-limit-without-custom-diagnostic
+    patch:
+      - file: constitution/invariants.mrl
+        content: |
+          module constitution.invariants.
+          rel limit(name: string, value: float).
+          limit("other", 99.0). limit("station_budget_usd", 4.0).
+    expect:
+      codes: [E-INVARIANT]
+      diags: [{code: E-INVARIANT, subject: "Station:explainer@3/limits", message: "station_budget_usd"}]
+  - id: zero-line-limit-without-custom-diagnostic
+    patch:
+      - file: constitution/invariants.mrl
+        content: |
+          module constitution.invariants.
+          rel limit(name: string, value: float).
+          limit("line_budget_usd", 0.0).
+    expect:
+      codes: [E-INVARIANT]
+      diags: [{code: E-INVARIANT, subject: "Line:explainer-multilang@5/budget", message: "line_budget_usd"}]
+  - id: conflicting-station-limits
+    patch:
+      - file: constitution/invariants.mrl
+        content: |
+          module constitution.invariants.
+          rel limit(name: string, value: float).
+          limit("station_budget_usd", 4.0).
+          limit("station_budget_usd", 5.0).
+    expect:
+      codes: [E-CONSTITUTION]
+  - id: equal-station-limit-and-repeated-fact
+    patch:
+      - {file: stations/explainer.yaml, set: {spec.limits.budget_usd: 5.0}}
+      - file: constitution/invariants.mrl
+        content: |
+          module constitution.invariants.
+          rel limit(name: string, value: float).
+          limit("station_budget_usd", 5.0). limit("station_budget_usd", 5.0).
+    expect: {clean: true}
   - id: reference-constitution-allows-station-and-line-budgets
     patch:
       - {file: stations/explainer.yaml, set: {spec.limits.budget_usd: 25.0}}
