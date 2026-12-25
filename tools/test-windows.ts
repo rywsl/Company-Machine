@@ -15,9 +15,10 @@ function isVisibleDesktopFixture(command: TestCommand): boolean {
 }
 
 function hideUnlessVisibleFixture(command: TestCommand, options?: TestProcessOptions): boolean {
+  const commandWindowsHide = Array.isArray(command) ? undefined : command.windowsHide;
   return process.platform === "win32"
     && options?.windowsHide === undefined
-    && command.windowsHide === undefined
+    && commandWindowsHide === undefined
     && !isVisibleDesktopFixture(command);
 }
 
