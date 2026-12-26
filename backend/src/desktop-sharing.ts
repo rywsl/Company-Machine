@@ -45,6 +45,7 @@ export class DesktopSharingHub implements DesktopControl {
       surfaceId:registration.surfaceId??registration.id,
       title:registration.title??desktopPlatformTitle(registration.platform??"unknown"),
       platform:registration.platform??"unknown",
+      desktopId:registration.id,
     });
     this.add({...registration,desktop});
     return desktop;
@@ -160,7 +161,10 @@ export class RemoteDesktop implements DesktopControl {
   private token?:string;
   private changed=()=>{};
   private frameCache?:DesktopFrame;
-  constructor(private readonly call:RemoteDesktopCall, private readonly descriptor:{accountId:string;surfaceId:string;title:string;platform:string}) {}
+  constructor(private readonly call:RemoteDesktopCall, private readonly descriptor:{accountId:string;surfaceId:string;title:string;platform:string;desktopId?:string}) {}
+  private request(request:Record<string,unknown>) {
+    return this.call({...request,...(this.descriptor.desktopId ? {desktopId:this.descriptor.desktopId} : {})});
+  }
   private fail() {
     this.token=undefined; this.generation=""; this.mode="failed"; this.frameCache=undefined; this.changed();
   }
@@ -177,7 +181,7 @@ export class RemoteDesktop implements DesktopControl {
     if (this.tab() || this.mode==="connecting") return;
     this.mode="connecting"; this.changed();
     try {
-      const result=await this.call({op:"bind",surfaceId:this.descriptor.surfaceId,platform:this.descriptor.platform});
+      const result=await this.request({op:"bind",surfaceId:this.descriptor.surfaceId,platform:this.descriptor.platform});
       if (typeof result.generation!=="string" || !result.generation) throw new Error("远端桌面没有返回代次");
       this.generation=result.generation; this.mode="watch"; await this.frame(); this.changed();
     } catch(error) { this.mode="failed"; this.generation=""; this.changed(); throw error; }
@@ -185,12 +189,12 @@ export class RemoteDesktop implements DesktopControl {
   async disable() {
     const generation=this.generation;
     this.token=undefined; this.generation=""; this.mode="off"; this.frameCache=undefined; this.changed();
-    if (generation) await this.call({op:"close",generation}).catch(()=>undefined);
+    if (generation) await this.request({op:"close",generation}).catch(()=>undefined);
   }
   async frame() {
     if (!this.generation) throw new Error("远端桌面未启用");
     let result:Record<string,unknown>;
-    try { result=await this.call({op:"capture",generation:this.generation}); }
+    try { result=await this.request({op:"capture",generation:this.generation}); }
     catch(error) { return this.unavailable(error); }
     const width=Number(result.width),height=Number(result.height),frame=Number(result.frame);
     if (!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||!Number.isSafeInteger(frame)||width<1||height<1||frame<1||typeof result.pixels!=="string") throw new Error("远端桌面画面无效");
@@ -205,18 +209,18 @@ export class RemoteDesktop implements DesktopControl {
   async claim(account:string,tab:string,current:()=>Promise<boolean>) {
     if (!this.matches(account,tab)||this.token||!await current()) throw new Error("远端桌面无法接管");
     let result:Record<string,unknown>;
-    try { result=await this.call({op:"takeover",generation:this.generation}); }
+    try { result=await this.request({op:"takeover",generation:this.generation}); }
     catch(error) { return this.unavailable(error); }
     if (typeof result.token!=="string"||!result.token) throw new Error("远端桌面未确认接管");
     this.token=result.token; this.mode="paused"; this.changed(); return {token:result.token};
   }
   renew(account:string,tab:string,token:string) {
     this.checkHumanControl(account,tab,token);
-    void this.call({op:"heartbeat",generation:this.generation,token}).catch(()=>{this.fail();});
+    void this.request({op:"heartbeat",generation:this.generation,token}).catch(()=>{this.fail();});
   }
   async finishControl(account:string,tab:string,token:string,mode:"pause"|"clear"|"handback",current?:()=>Promise<boolean>) {
     this.checkHumanControl(account,tab,token);
-    try { await this.call({op:mode,generation:this.generation,token}); }
+    try { await this.request({op:mode,generation:this.generation,token}); }
     catch(error) { return this.unavailable(error); }
     this.token=undefined; this.mode="paused";
     if (mode==="handback" && current && await current()) { await this.frame(); this.mode="watch"; }
@@ -225,7 +229,7 @@ export class RemoteDesktop implements DesktopControl {
   async input(account:string,tab:string,token:string,value:BrowserInput,current:()=>Promise<boolean>) {
     this.checkHumanControl(account,tab,token);
     if (!this.frameCache || !await current()) throw new Error("远端桌面缺少当前画面确认");
-    try { return await this.call({op:"input",generation:this.generation,token,value,frame:this.frameCache.frame}); }
+    try { return await this.request({op:"input",generation:this.generation,token,value,frame:this.frameCache.frame}); }
     catch(error) { return this.unavailable(error); }
   }
 }
