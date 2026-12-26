@@ -16,7 +16,13 @@ export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDes
     if (match[1]==="register") {
       const value=body as Record<string,unknown>;
       const registration=registry.register(String(value.token??""),{platform:String(value.platform??""),arch:String(value.arch??"")});
-      return json({...registration.device,authToken:registration.authToken},201);
+      // Return a complete host receipt so the native CrossDesk client can start
+      // its lease without reconstructing the API route or guessing /v1 vs /async.
+      const heartbeatEndpoint = new URL(url.href);
+      heartbeatEndpoint.pathname = heartbeatEndpoint.pathname.replace(/\/register$/, "/heartbeat");
+      heartbeatEndpoint.search = "";
+      heartbeatEndpoint.hash = "";
+      return json({...registration.device,authToken:registration.authToken,endpoint:heartbeatEndpoint.href},201);
     }
     if (match[1]==="heartbeat") {
       const value=body as Record<string,unknown>;

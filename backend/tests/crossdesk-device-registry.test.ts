@@ -48,8 +48,9 @@ test("device HTTP registration consumes a one-time token without pre-authenticat
     const invite=await issued.json() as {token:string};
     const registered=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/register",{method:"POST",body:JSON.stringify({token:invite.token,platform:"linux",arch:"x64"}),headers:{"content-type":"application/json"}}),registry,false);
     expect(registered.status).toBe(201);
-    const registeredBody=await registered.json() as {deviceId:string;authToken:string};
+    const registeredBody=await registered.json() as {deviceId:string;authToken:string;endpoint:string};
     expect(typeof registeredBody.authToken).toBe("string");
+    expect(registeredBody.endpoint).toBe("http://localhost/api/v1/crossdesk/devices/heartbeat");
     const heartbeat=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/heartbeat",{method:"POST",body:JSON.stringify({deviceId:registeredBody.deviceId,authToken:registeredBody.authToken}),headers:{"content-type":"application/json"}}),registry,false);
     expect(heartbeat.status).toBe(200);
     expect(await heartbeat.json()).not.toHaveProperty("authToken");
