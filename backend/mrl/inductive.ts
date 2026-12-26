@@ -200,7 +200,8 @@ export class InductiveKernel {
     if (term.kind === "ctor") return { kind: "ctor", name: term.name, args: term.args.map(arg => this.normalize(arg, fuel - 1)) };
     const scrutinee = this.normalize(term.kind === "match" ? term.scrutinee : term.value, fuel - 1);
     if (scrutinee.kind !== "ctor") return term.kind === "match" ? { ...term, scrutinee } : { ...term, value: scrutinee };
-    const branch = term.cases.find(item => item.pattern.constructor === scrutinee.name);
+    const branch = term.cases.find(item => item.pattern.constructor === scrutinee.name
+      && this.matchesSubpatterns(scrutinee, item.pattern.subpatterns));
     if (!branch) return error("MRL-IND-COVERAGE", `missing eliminator branch for ${scrutinee.name}`);
     const bindings = new Map<string, InductiveTerm>();
     branch.pattern.binders.forEach((name, index) => bindings.set(name, scrutinee.args[index]));
@@ -252,6 +253,18 @@ export class InductiveKernel {
       name: item.pattern.constructor,
       args: item.pattern.subpatterns ?? item.pattern.binders.map(() => ({ kind: "wild" as const })),
     };
+  }
+
+  private matchesSubpatterns(value: InductiveTerm, patterns: CoveragePattern[] | undefined): boolean {
+    if (!patterns) return true;
+    if (value.kind !== "ctor" || value.args.length !== patterns.length) return false;
+    return patterns.every((pattern, index) => this.matchesCoveragePattern(value.args[index], pattern));
+  }
+
+  private matchesCoveragePattern(value: InductiveTerm, pattern: CoveragePattern): boolean {
+    if (pattern.kind === "wild" || pattern.kind === "var") return true;
+    if (value.kind !== "ctor" || value.name !== pattern.name || value.args.length !== pattern.args.length) return false;
+    return pattern.args.every((child, index) => this.matchesCoveragePattern(value.args[index], child));
   }
 
   private inferMatch(declaration: InductiveDeclaration, cases: InductiveCase[], context: InductiveContext): DTerm {

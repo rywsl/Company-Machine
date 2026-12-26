@@ -110,6 +110,7 @@ test("match and induction use nested bounded pattern coverage", () => {
     { pattern: { constructor: "some", binders: ["value"], subpatterns: [{ kind: "ctor", name: "false", args: [] }] }, body: { kind: "ctor", name: "false", args: [] } as InductiveTerm },
   ];
   expect(kernel.infer({ kind: "match", scrutinee: { kind: "ctor", name: "none", args: [] }, cases: complete })).toEqual({ kind: "var", name: "Bool" });
+  expect(kernel.normalize({ kind: "match", scrutinee: { kind: "ctor", name: "some", args: [{ kind: "ctor", name: "false", args: [] }] }, cases: complete })).toEqual({ kind: "ctor", name: "false", args: [] });
   expect(() => kernel.infer({
     kind: "induction",
     value: { kind: "ctor", name: "some", args: [{ kind: "ctor", name: "true", args: [] }] },
