@@ -102,6 +102,7 @@
 | `backend/tests/async-db.test.ts` | Promise-only AsyncBusinessStore 的业务系统、项目、业务单元、物料、Run、密钥申请、对话、Foreman 队列和事件事务。覆盖厂长开单的可信来源、终态事件绑定和两个连接恢复同一封结果 |
 | `backend/tests/secret-validator.test.ts` | 两个入口按领取与失败代次重试厂长消息，项目密钥首次提交的多入口竞争、撤销、回滚、Vault 回读、验证摘要、失败重开与成功后请求可用 |
 | `backend/tests/crossdesk-local.test.ts` | 桌面组件按需获取、签名和缓存、工作台交接、旧代次拒绝。Windows 可选 MAO_CROSSDESK_TEST_HOST 和 MAO_CROSSDESK_TEST_WINDOW 运行 fork 实际 IPC 验收。再指定 MAO_MCU_TEST_MODULE、MAO_MCU_TEST_LIBRARY 和 MAO_MCU_TEST_ORT 验证模型、控件和单次获准输入。MAO_CROSSDESK_PREFLIGHT_HOST 指向发行构建，验证离线体检。设置 MAO_CROSSDESK_CANDIDATE_MANIFEST 后用临时测试签名验证本地候选的完整安装 |
+| `backend/tests/crossdesk-lifecycle-registration.test.ts` | 同步与异步服务在缺少 `MAO_DESKTOP_MACHINE_ID` 时拒绝启用本机 CrossDesk，验证桌面不会绕过统一 Machine 生命周期监管器 |
 | `backend/tests/crossdesk-device-registry.test.ts` | CrossDesk 一次性设备引导凭据、平台范围、持久登记、撤销和重启恢复、设备令牌一次性回执、心跳续租、投影租约、确定性冲突仲裁与令牌不泄漏 |
 | `backend/tests/crossdesk-device-lease.test.ts` | 宿主持有注册回执的内存心跳客户端、首个心跳失败阻止 LocalDesktop ready、撤销停止续租、传输重试和桌面停用清理 |
 | `backend/tests/desktop-sharing.test.ts` | 多桌面目录登记与按目标路由、远端桌面只读观看、显式接管、输入和交还、投影 reconcile、坏节点隔离 |

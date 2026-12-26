@@ -506,10 +506,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   desktop.setRuntimeLifecycleHook(async (type, details) => {
     const web = await machineWeb;
     const machineId = (options.env ?? process.env).MAO_DESKTOP_MACHINE_ID;
-    if (!machineId) return;
+    // A LocalDesktop must never run outside the durable Machine supervisor.
+    // Returning here would make the hook look installed while silently
+    // dropping every lifecycle transition, leaving CrossDesk unmanaged.
+    if (!machineId) throw new FactoryError("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机桌面缺少 MAO_DESKTOP_MACHINE_ID，无法绑定 Machine 生命周期监管器");
     const lifecycle = await web.development.get(machineId);
     const runtime = lifecycle?.state.runtimeLifecycle;
-    if (!runtime || runtime.kind !== "desktop") return;
+    if (!runtime || runtime.kind !== "desktop") throw new FactoryError("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机桌面未登记 desktop Machine 运行生命周期");
     const configurationRef = details?.configurationRef ?? runtime.configurationRef
       ?? (lifecycle.state.configurationTask && configurationTaskRef(lifecycle.state.configurationTask));
     if (type === "ready" && !configurationRef) throw new Error("desktop runtime lifecycle has no configuration reference");
