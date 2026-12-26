@@ -22,7 +22,7 @@ rel candidate(action: string, stage: string, seconds: int).
 candidate("wait", "waiting", 0) :- state("job-1").`;
   const result = proveClosedLoop(buildRuleProgram([{ name: "broken", source: broken }]), { state: [["job-1"]] });
   expect(result.ok).toBe(false);
-  expect(result.obligations.map(item => item.code)).toEqual(expect.arrayContaining([
-    "MRL-PROOF-OWNER-MISSING", "MRL-PROOF-TERMINATION",
-  ]));
+  const codes = result.obligations.map(item => item.code);
+  expect(codes.includes("MRL-PROOF-OWNER-MISSING")).toBe(true);
+  expect(codes.includes("MRL-PROOF-TERMINATION")).toBe(true);
 });
