@@ -122,3 +122,18 @@ test("event sequence preserves causal order when timestamps are identical", asyn
     expect((await ledger.events("req-order")).map(item => item.kind)).toEqual(["created", "claimed", "returned"]);
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("mcp2cli recovery sweeps provisional leases atomically", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    await ledger.begin({ requestId: "req-recover", sourceId: "inside", actionId: "inside.write", surface: "native", revision: "rev-1", input: { id: "A" } });
+    await db.query("INSERT INTO mcp2cli_leases(lease_id,request_id,owner,epoch,status,expires_at,heartbeat_at,created_at) VALUES (?,?,?,?,?,?,?,?)")
+      .run("lease-provisional", "req-recover", "worker-a", 1, "provisional", "2026-12-26T12:01:00.000Z", "2026-12-26T12:00:00.000Z", "2026-12-26T12:00:00.000Z");
+    await db.query("UPDATE mcp2cli_operations SET state='leased',lease_id='lease-provisional',lease_epoch=1 WHERE request_id='req-recover'").run();
+    expect(await ledger.recover("2026-12-26T12:00:05.000Z")).toEqual(["req-recover"]);
+    expect((await ledger.get("req-recover"))?.state).toBe("unknown");
+    expect((await ledger.events("req-recover")).map(event => event.kind)).toEqual(["created", "recovered"]);
+    expect(await ledger.recover("2026-12-26T12:00:06.000Z")).toEqual([]);
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});

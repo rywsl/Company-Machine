@@ -118,7 +118,11 @@ export async function ensureMcp2CliLedgerSchema(db: Database): Promise<void> {
   // ordering contract. SQLite and provider backends expose the same ALTER TABLE
   // boundary. Existing rows are backfilled on first read by their timestamp.
   try { await promise(db.exec("ALTER TABLE mcp2cli_events ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0")); } catch (error) { if (!/duplicate|already exists|exists/i.test(String(error))) throw error; }
-  await promise(db.exec("INSERT INTO mcp2cli_schema(id,version) VALUES (1,2) ON CONFLICT(id) DO UPDATE SET version=CASE WHEN version<2 THEN 2 ELSE version END"));
+  if (db.dialect === "mysql") {
+    await run(db, "INSERT INTO mcp2cli_schema(id,version) VALUES (1,2) ON DUPLICATE KEY UPDATE version=GREATEST(version,2)");
+  } else {
+    await run(db, "INSERT INTO mcp2cli_schema(id,version) VALUES (1,2) ON CONFLICT(id) DO UPDATE SET version=CASE WHEN version<2 THEN 2 ELSE version END");
+  }
 }
 
 export class Mcp2CliLedger {
@@ -132,8 +136,10 @@ export class Mcp2CliLedger {
     if (!sequence) {
       const max = await one<{ max_seq: number | null }>(db, "SELECT MAX(event_seq) AS max_seq FROM mcp2cli_events WHERE request_id=?", requestId);
       const initial = Number(max?.max_seq ?? 0) + 1;
-      try { await run(db, "INSERT INTO mcp2cli_event_counters(request_id,next_seq) VALUES (?,?)", requestId, initial); }
-      catch (error) { if (!/unique|constraint/i.test(String(error))) throw error; }
+      const insertCounter = db.dialect === "mysql"
+        ? "INSERT IGNORE INTO mcp2cli_event_counters(request_id,next_seq) VALUES (?,?)"
+        : "INSERT INTO mcp2cli_event_counters(request_id,next_seq) VALUES (?,?) ON CONFLICT(request_id) DO NOTHING";
+      await run(db, insertCounter, requestId, initial);
       sequence = await one<{ next_seq: number }>(db, "SELECT next_seq FROM mcp2cli_event_counters WHERE request_id=?", requestId);
     }
     const eventSeq = Number(sequence?.next_seq ?? 1);
@@ -252,23 +258,45 @@ export class Mcp2CliLedger {
   }
 
   async reconcile(requestId: string, outcome: { state: "returned" | "failed"; result?: unknown; errorCode?: string; evidence: unknown }, now?: string): Promise<OperationReceipt> {
-    const at = this.now(now), op = await this.operation(requestId);
-    if (!op) throw new FactoryError("MCP2CLI_OPERATION_NOT_FOUND", "操作台账不存在", { requestId });
-    if (op.state !== "unknown") throw new FactoryError("MCP2CLI_RECONCILE_INVALID", "只有未知效果可以对账", { requestId, state: op.state });
-    const state = outcome.state, receipt: OperationReceipt = { requestId: op.request_id, sourceId: op.source_id, actionId: op.action_id, surface: op.surface as "native" | "cli", revision: op.revision, inputDigest: op.input_digest, state, ...(state === "returned" ? { result: outcome.result } : { errorCode: outcome.errorCode ?? "EFFECT_FAILED" }), reconciled: true, at };
-    await run(this.db, "UPDATE mcp2cli_operations SET state=?,result_json=?,receipt_json=?,error_code=?,updated_at=? WHERE request_id=? AND state='unknown'", state, state === "returned" ? json(outcome.result) : null, json(receipt), state === "failed" ? identifier(outcome.errorCode ?? "EFFECT_FAILED", "errorCode") : null, at, requestId);
-    await this.event(requestId, "reconciled", { receipt, evidence: outcome.evidence }, at);
-    return receipt;
+    return withTransaction(this.db, async tx => {
+      const at = this.now(now), op = await this.operation(requestId, tx);
+      if (!op) throw new FactoryError("MCP2CLI_OPERATION_NOT_FOUND", "操作台账不存在", { requestId });
+      if (op.state !== "unknown") throw new FactoryError("MCP2CLI_RECONCILE_INVALID", "只有未知效果可以对账", { requestId, state: op.state });
+      const state = outcome.state, receipt: OperationReceipt = { requestId: op.request_id, sourceId: op.source_id, actionId: op.action_id, surface: op.surface as "native" | "cli", revision: op.revision, inputDigest: op.input_digest, state, ...(state === "returned" ? { result: outcome.result } : { errorCode: outcome.errorCode ?? "EFFECT_FAILED" }), reconciled: true, at };
+      await run(tx, "UPDATE mcp2cli_operations SET state=?,result_json=?,receipt_json=?,error_code=?,updated_at=? WHERE request_id=? AND state='unknown'", state, state === "returned" ? json(outcome.result) : null, json(receipt), state === "failed" ? identifier(outcome.errorCode ?? "EFFECT_FAILED", "errorCode") : null, at, requestId);
+      await this.event(requestId, "reconciled", { receipt, evidence: outcome.evidence }, at, tx);
+      return receipt;
+    });
   }
 
   async expire(now?: string): Promise<string[]> {
-    const at = this.now(now), leases = await query<LeaseRow>(this.db, "SELECT * FROM mcp2cli_leases WHERE status='active' AND expires_at<=?", at), expired: string[] = [];
-    for (const lease of leases) {
-      if (!await run(this.db, "UPDATE mcp2cli_leases SET status='expired',heartbeat_at=? WHERE lease_id=? AND status='active'", at, lease.lease_id)) continue;
-      await run(this.db, "UPDATE mcp2cli_operations SET state='unknown',lease_id=NULL,updated_at=?,error_code='LEASE_EXPIRED' WHERE request_id=? AND state='leased' AND lease_epoch=?", at, lease.request_id, lease.epoch);
-      await this.event(lease.request_id, "expired", { leaseId: lease.lease_id, epoch: lease.epoch }, at); expired.push(lease.request_id);
-    }
-    return expired;
+    return withTransaction(this.db, async tx => {
+      const at = this.now(now), leases = await query<LeaseRow>(tx, "SELECT * FROM mcp2cli_leases WHERE status='active' AND expires_at<=?", at), expired: string[] = [];
+      for (const lease of leases) {
+        if (!await run(tx, "UPDATE mcp2cli_leases SET status='expired',heartbeat_at=? WHERE lease_id=? AND status='active'", at, lease.lease_id)) continue;
+        await run(tx, "UPDATE mcp2cli_operations SET state='unknown',lease_id=NULL,updated_at=?,error_code='LEASE_EXPIRED' WHERE request_id=? AND state='leased' AND lease_epoch=?", at, lease.request_id, lease.epoch);
+        await this.event(lease.request_id, "expired", { leaseId: lease.lease_id, epoch: lease.epoch }, at, tx); expired.push(lease.request_id);
+      }
+      return expired;
+    });
+  }
+
+  /** Repair rows left by a process crash before a provisional lease was
+   * promoted. The sweep is idempotent and never re-dispatches an effect. */
+  async recover(now?: string): Promise<string[]> {
+    return withTransaction(this.db, async tx => {
+      const at = this.now(now), rows = await query<LeaseRow>(tx, "SELECT * FROM mcp2cli_leases WHERE status='provisional'"), repaired: string[] = [];
+      for (const lease of rows) {
+        await run(tx, "UPDATE mcp2cli_leases SET status='revoked',heartbeat_at=? WHERE lease_id=? AND status='provisional'", at, lease.lease_id);
+        const op = await this.operation(lease.request_id, tx);
+        if (op?.state === "leased" && op.lease_id === lease.lease_id) {
+          await run(tx, "UPDATE mcp2cli_operations SET state='unknown',lease_id=NULL,error_code='LEASE_RECOVERY',updated_at=? WHERE request_id=? AND state='leased' AND lease_epoch=?", at, lease.request_id, lease.epoch);
+          await this.event(lease.request_id, "recovered", { leaseId: lease.lease_id, epoch: lease.epoch }, at, tx);
+        }
+        repaired.push(lease.request_id);
+      }
+      return repaired;
+    });
   }
 
   async get(requestId: string): Promise<Mcp2CliOperationRow | null> { identifier(requestId, "requestId"); return this.operation(requestId); }
