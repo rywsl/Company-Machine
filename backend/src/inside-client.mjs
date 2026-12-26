@@ -13,6 +13,27 @@ const code = error => /^[A-Z0-9_]+$/.test(error?.code ?? "") ? error.code : "CAP
 
 async function cli() {
   const command = args.shift();
+  if (command === "resource") {
+    const sub = args.shift() ?? "list";
+    if (sub === "list") return call("resource.list");
+    const uri = args.shift();
+    if (!uri) throw Error("Missing resource URI");
+    if (sub === "read") return call("resource.read", { uri });
+    if (sub === "subscribe") return call("resource.subscribe", { uri });
+    if (sub === "unsubscribe") return call("resource.unsubscribe", { uri });
+    throw Error("Unknown resource command");
+  }
+  if (command === "prompt") {
+    const sub = args.shift() ?? "list";
+    if (sub === "list") return call("prompt.list");
+    const name = args.shift();
+    if (!name) throw Error("Missing prompt name");
+    let input = {};
+    if (args.length === 2 && args[0] === "--input") input = JSON.parse(args[1]);
+    else if (args.length) throw Error("Invalid prompt options");
+    if (sub === "get") return call("prompt.get", { name, arguments: input });
+    throw Error("Unknown prompt command");
+  }
   if (command === "list") {
     const search = args.shift() ?? "";
     return (await call("list")).filter(item => item.id.includes(search));
