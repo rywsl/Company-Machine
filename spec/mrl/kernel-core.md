@@ -26,14 +26,13 @@ definition that cannot satisfy this boundary is rejected with
 
 ## Current boundary
 
-This core does not claim Lean4 compatibility. It does not yet implement
-dependent types, universe levels, implicit arguments, type classes, tactics,
-general theorem induction or complete termination inference. A bounded
-persistent module resolver is implemented as a stage-2 vertical slice, while
-dependent typing and proof elaboration remain future stages. Those are
-explicit follow-up stages. The existing rule MRL
-runtime remains the production compatibility path until those stages are
-implemented and proven against the MAO policy corpus.
+This core does not claim Lean4 compatibility. Persistent module resolution,
+dependent typing and explicit proof terms are implemented as bounded Stage 2,
+Stage 3 and Stage 4 vertical slices. Implicit arguments, type classes, tactics,
+general theorem induction, complete termination and coverage inference,
+inductive elimination and soundness/completeness proofs remain future stages.
+The existing rule MRL runtime remains the production compatibility path until
+the remaining stages are implemented and proven against the MAO policy corpus.
 
 ## Stage 3 dependent-type vertical slice
 
