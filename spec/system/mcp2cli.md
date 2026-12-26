@@ -24,7 +24,7 @@
 2. 并发 claim 只有一个执行者可以进入 leased 状态，竞争失败返回可分类的租约错误。
 3. invoke 失败会进入 unknown 并保留恢复边界。结果产生但回执提交失败时返回 `MCP2CLI_COMMIT_FAILED`，不得伪装成传输失败。
 4. 过期租约进入 unknown。重复执行未知效果前必须先 reconcile。
-5. 本阶段已验证 request 幂等、租约 fencing、事件顺序和 CrossDesk 配置到应用 MCP 的 localhost 闭环。状态转换尚未宣称为完整事务闭环，证据身份绑定、完整 schema migration 和独立外部进程验收仍是后续工作。
+5. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序和 CrossDesk 配置到应用 MCP 的 localhost 闭环。证据身份绑定和独立外部进程验收仍是后续工作。
 
 ## 6. 错误
 
@@ -42,4 +42,4 @@
 
 ## 9. 风险与注意事项
 
-当前 hardening 已覆盖并发竞争和事件因果序号，仍需要把每个状态转换、事件写入和 schema migration 收拢到统一事务边界，并补充独立外部应用进程的断连对账验收。
+当前 hardening 已覆盖并发竞争、状态转换事务、事件因果序号和基础 schema version。仍需要补充证据身份绑定和独立外部应用进程的断连对账验收。

@@ -33,6 +33,26 @@ const json = (value: unknown) => canonicalJson(value);
 const digest = (value: unknown) => digestBytes(canonicalBytes(value));
 const promise = <T>(value: T | Promise<T>) => Promise.resolve(value);
 const changed = async (result: { changes?: number } | Promise<{ changes?: number }>) => (await result).changes ?? 0;
+const isPromise = (value: unknown): value is Promise<unknown> => Boolean(value && typeof (value as Promise<unknown>).then === "function");
+
+/** Run one ledger state transition inside a real database transaction. Bun's
+ * synchronous SQLite surface cannot await inside transaction(callback), so it
+ * uses an explicit writer transaction. Promise-only providers use their
+ * transaction callback and pass the transactional connection through. */
+async function withTransaction<T>(db: Database, work: (tx: Database) => Promise<T>): Promise<T> {
+  const probe = (db.query("SELECT 1") as unknown as Statement<unknown>).get();
+  if (isPromise(probe)) return (db as AsyncStateDatabase).transaction(tx => work(tx));
+  const sync = db as StateDatabase;
+  sync.exec(sync.dialect === "sqlite" ? "BEGIN IMMEDIATE" : "BEGIN");
+  try {
+    const value = await work(sync);
+    sync.exec("COMMIT");
+    return value;
+  } catch (error) {
+    try { sync.exec("ROLLBACK"); } catch { /* preserve the original transition error */ }
+    throw error;
+  }
+}
 
 async function query<T>(db: Database, sql: string, ...params: unknown[]): Promise<T[]> {
   return promise((db.query<T>(sql) as unknown as Statement<T>).all(...params));
@@ -85,12 +105,20 @@ export async function ensureMcp2CliLedgerSchema(db: Database): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS mcp2cli_events_request_idx ON mcp2cli_events(request_id, event_seq, at);
     CREATE UNIQUE INDEX IF NOT EXISTS mcp2cli_events_request_seq_idx ON mcp2cli_events(request_id, event_seq);
+    CREATE TABLE IF NOT EXISTS mcp2cli_event_counters (
+      request_id VARCHAR(192) PRIMARY KEY,
+      next_seq INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS mcp2cli_schema (
+      id INTEGER PRIMARY KEY,
+      version INTEGER NOT NULL
+    );
   `));
   // Add the causal sequence to ledgers created before the production event
   // ordering contract. SQLite and provider backends expose the same ALTER TABLE
   // boundary. Existing rows are backfilled on first read by their timestamp.
   try { await promise(db.exec("ALTER TABLE mcp2cli_events ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0")); } catch (error) { if (!/duplicate|already exists|exists/i.test(String(error))) throw error; }
-
+  await promise(db.exec("INSERT INTO mcp2cli_schema(id,version) VALUES (1,2) ON CONFLICT(id) DO UPDATE SET version=CASE WHEN version<2 THEN 2 ELSE version END"));
 }
 
 export class Mcp2CliLedger {
@@ -99,77 +127,95 @@ export class Mcp2CliLedger {
   async open(): Promise<this> { await ensureMcp2CliLedgerSchema(this.db); return this; }
 
   private now(now?: string) { return instant(now ?? this.clock()); }
-  private async event(requestId: string, kind: string, body: unknown, at: string) {
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const row = await one<{ next: number }>(this.db, "SELECT COALESCE(MAX(event_seq),0)+1 AS next FROM mcp2cli_events WHERE request_id=?", requestId);
-      try {
-        await run(this.db, "INSERT INTO mcp2cli_events(event_id,request_id,kind,body,at,event_seq) VALUES (?,?,?,?,?,?)", randomUuid(), requestId, kind, json(body), at, Number(row?.next ?? 1));
-        return;
-      } catch (error) {
-        if (!/unique|constraint/i.test(String(error)) || attempt === 3) throw error;
-      }
+  private async event(requestId: string, kind: string, body: unknown, at: string, db: Database = this.db) {
+    let sequence = await one<{ next_seq: number }>(db, "SELECT next_seq FROM mcp2cli_event_counters WHERE request_id=?", requestId);
+    if (!sequence) {
+      const max = await one<{ max_seq: number | null }>(db, "SELECT MAX(event_seq) AS max_seq FROM mcp2cli_events WHERE request_id=?", requestId);
+      const initial = Number(max?.max_seq ?? 0) + 1;
+      try { await run(db, "INSERT INTO mcp2cli_event_counters(request_id,next_seq) VALUES (?,?)", requestId, initial); }
+      catch (error) { if (!/unique|constraint/i.test(String(error))) throw error; }
+      sequence = await one<{ next_seq: number }>(db, "SELECT next_seq FROM mcp2cli_event_counters WHERE request_id=?", requestId);
     }
+    const eventSeq = Number(sequence?.next_seq ?? 1);
+    await run(db, "UPDATE mcp2cli_event_counters SET next_seq=? WHERE request_id=?", eventSeq + 1, requestId);
+    await run(db, "INSERT INTO mcp2cli_events(event_id,request_id,kind,body,at,event_seq) VALUES (?,?,?,?,?,?)", randomUuid(), requestId, kind, json(body), at, eventSeq);
   }
-  private async operation(requestId: string): Promise<Mcp2CliOperationRow | null> {
-    return one<Mcp2CliOperationRow>(this.db, "SELECT * FROM mcp2cli_operations WHERE request_id=?", requestId);
+  private async operation(requestId: string, db: Database = this.db): Promise<Mcp2CliOperationRow | null> {
+    return one<Mcp2CliOperationRow>(db, "SELECT * FROM mcp2cli_operations WHERE request_id=?", requestId);
   }
-  private async lease(leaseId: string): Promise<LeaseRow | null> {
-    return one<LeaseRow>(this.db, "SELECT * FROM mcp2cli_leases WHERE lease_id=?", leaseId);
+  private async lease(leaseId: string, db: Database = this.db): Promise<LeaseRow | null> {
+    return one<LeaseRow>(db, "SELECT * FROM mcp2cli_leases WHERE lease_id=?", leaseId);
   }
 
   async begin(input: OperationInput): Promise<Mcp2CliOperationRow> {
+    return withTransaction(this.db, tx => this.beginTx(input, tx));
+  }
+
+  private async beginTx(input: OperationInput, db: Database): Promise<Mcp2CliOperationRow> {
     const requestId = identifier(input.requestId, "requestId"), sourceId = identifier(input.sourceId, "sourceId");
     const actionId = identifier(input.actionId, "actionId"), revision = identifier(input.revision, "revision");
     const at = this.now(input.now), inputDigest = digest(input.input);
-    const existing = await this.operation(requestId);
+    const existing = await this.operation(requestId, db);
     if (existing) {
       if (existing.input_digest !== inputDigest || existing.source_id !== sourceId || existing.action_id !== actionId || existing.surface !== input.surface || existing.revision !== revision) {
         throw new FactoryError("MCP2CLI_REQUEST_CONFLICT", "请求标识已经绑定到不同输入", { requestId });
       }
       return existing;
     }
-    await run(this.db, "INSERT INTO mcp2cli_operations(request_id,source_id,action_id,surface,revision,input_digest,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?, ?,?)",
+    await run(db, "INSERT INTO mcp2cli_operations(request_id,source_id,action_id,surface,revision,input_digest,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?, ?,?)",
       requestId, sourceId, actionId, input.surface, revision, inputDigest, "pending", at, at);
-    await this.event(requestId, "created", { sourceId, actionId, surface: input.surface, revision, inputDigest }, at);
-    return (await this.operation(requestId))!;
+    await this.event(requestId, "created", { sourceId, actionId, surface: input.surface, revision, inputDigest }, at, db);
+    return (await this.operation(requestId, db))!;
   }
 
   async claim(requestId: string, owner: string, leaseSeconds = 30, now?: string): Promise<Lease> {
+    try { return await withTransaction(this.db, tx => this.claimTx(requestId, owner, leaseSeconds, now, tx)); }
+    catch (error) {
+      if (/unique|constraint|locked|transaction/i.test(String(error))) throw new FactoryError("MCP2CLI_LEASE_HELD", "操作已被其他执行者领取", { requestId });
+      throw error;
+    }
+  }
+
+  private async claimTx(requestId: string, owner: string, leaseSeconds = 30, now?: string, db: Database = this.db): Promise<Lease> {
     identifier(requestId, "requestId"); identifier(owner, "owner");
     if (!Number.isFinite(leaseSeconds) || leaseSeconds <= 0 || leaseSeconds > 86400) throw new FactoryError("MCP2CLI_LEASE_INVALID", "租约时长无效");
-    const at = this.now(now), current = await this.operation(requestId);
+    const at = this.now(now), current = await this.operation(requestId, db);
     if (!current) throw new FactoryError("MCP2CLI_OPERATION_NOT_FOUND", "操作台账不存在", { requestId });
-    const existing = current.lease_id ? await this.lease(current.lease_id) : null;
+    const existing = current.lease_id ? await this.lease(current.lease_id, db) : null;
     if (existing?.status === "active" && Date.parse(existing.expires_at) > Date.parse(at)) {
       if (existing.owner === owner) return { leaseId: existing.lease_id, requestId, owner, epoch: existing.epoch, expiresAt: existing.expires_at, heartbeatAt: existing.heartbeat_at };
       throw new FactoryError("MCP2CLI_LEASE_HELD", "操作已被其他执行者领取", { requestId });
     }
-    if (existing?.status === "active") await run(this.db, "UPDATE mcp2cli_leases SET status='expired' WHERE lease_id=? AND status='active'", existing.lease_id);
+    if (existing?.status === "active") await run(db, "UPDATE mcp2cli_leases SET status='expired' WHERE lease_id=? AND status='active'", existing.lease_id);
     const epoch = current.lease_epoch + 1, leaseId = randomUuid(), expiresAt = new Date(Date.parse(at) + leaseSeconds * 1000).toISOString();
     try {
-      await run(this.db, "INSERT INTO mcp2cli_leases(lease_id,request_id,owner,epoch,status,expires_at,heartbeat_at,created_at) VALUES (?,?,?,?,?,?,?,?)", leaseId, requestId, owner, epoch, "provisional", expiresAt, at, at);
+      await run(db, "INSERT INTO mcp2cli_leases(lease_id,request_id,owner,epoch,status,expires_at,heartbeat_at,created_at) VALUES (?,?,?,?,?,?,?,?)", leaseId, requestId, owner, epoch, "provisional", expiresAt, at, at);
     } catch (error) {
       if (/unique|constraint/i.test(String(error))) throw new FactoryError("MCP2CLI_LEASE_HELD", "操作已被其他执行者领取", { requestId });
       throw error;
     }
-    if (!await run(this.db, "UPDATE mcp2cli_operations SET state='leased',lease_id=?,lease_epoch=?,updated_at=? WHERE request_id=? AND lease_id IS NULL AND lease_epoch=? AND state IN ('pending','unknown')", leaseId, epoch, at, requestId, current.lease_epoch)) {
-      await run(this.db, "UPDATE mcp2cli_leases SET status='revoked' WHERE lease_id=?", leaseId);
-      const winner = await this.operation(requestId);
+    if (!await run(db, "UPDATE mcp2cli_operations SET state='leased',lease_id=?,lease_epoch=?,updated_at=? WHERE request_id=? AND lease_id IS NULL AND lease_epoch=? AND state IN ('pending','unknown')", leaseId, epoch, at, requestId, current.lease_epoch)) {
+      await run(db, "UPDATE mcp2cli_leases SET status='revoked' WHERE lease_id=?", leaseId);
+      const winner = await this.operation(requestId, db);
       if (winner?.state === "leased" || winner?.lease_id) throw new FactoryError("MCP2CLI_LEASE_HELD", "操作已被其他执行者领取", { requestId });
       throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "操作代次已经变化", { requestId });
     }
-    await run(this.db, "UPDATE mcp2cli_leases SET status='active' WHERE lease_id=? AND status='provisional'", leaseId);
-    await this.event(requestId, "claimed", { leaseId, owner, epoch, expiresAt }, at);
+    await run(db, "UPDATE mcp2cli_leases SET status='active' WHERE lease_id=? AND status='provisional'", leaseId);
+    await this.event(requestId, "claimed", { leaseId, owner, epoch, expiresAt }, at, db);
     return { leaseId, requestId, owner, epoch, expiresAt, heartbeatAt: at };
   }
 
   async renew(leaseId: string, owner: string, leaseSeconds = 30, now?: string): Promise<Lease> {
+    return withTransaction(this.db, tx => this.renewTx(leaseId, owner, leaseSeconds, now, tx));
+  }
+
+  private async renewTx(leaseId: string, owner: string, leaseSeconds = 30, now?: string, db: Database = this.db): Promise<Lease> {
     identifier(leaseId, "leaseId"); identifier(owner, "owner");
-    const at = this.now(now), lease = await this.lease(leaseId);
+    const at = this.now(now), lease = await this.lease(leaseId, db);
     if (!lease || lease.owner !== owner || lease.status !== "active" || Date.parse(lease.expires_at) <= Date.parse(at)) throw new FactoryError("MCP2CLI_LEASE_EXPIRED", "租约已失效", { leaseId });
     const expiresAt = new Date(Date.parse(at) + leaseSeconds * 1000).toISOString();
-    if (!await run(this.db, "UPDATE mcp2cli_leases SET expires_at=?,heartbeat_at=? WHERE lease_id=? AND status='active'", expiresAt, at, leaseId)) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "租约续期失败", { leaseId });
-    await this.event(lease.request_id, "renewed", { leaseId, expiresAt }, at);
+    if (!await run(db, "UPDATE mcp2cli_leases SET expires_at=?,heartbeat_at=? WHERE lease_id=? AND status='active'", expiresAt, at, leaseId)) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "租约续期失败", { leaseId });
+    await this.event(lease.request_id, "renewed", { leaseId, expiresAt }, at, db);
     return { leaseId, requestId: lease.request_id, owner, epoch: lease.epoch, expiresAt, heartbeatAt: at };
   }
 
@@ -180,23 +226,29 @@ export class Mcp2CliLedger {
   }
 
   async returned(leaseId: string, owner: string, result: unknown, now?: string, reconciled = false): Promise<OperationReceipt> {
-    const at = this.now(now), lease = await this.requireLease(leaseId, at);
-    if (lease.owner !== owner) throw new FactoryError("MCP2CLI_LEASE_OWNER", "租约所有者不匹配", { leaseId });
-    const op = await this.operation(lease.request_id); if (!op || op.lease_epoch !== lease.epoch) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "操作代次不匹配");
-    const receipt: OperationReceipt = { requestId: op.request_id, sourceId: op.source_id, actionId: op.action_id, surface: op.surface as "native" | "cli", revision: op.revision, inputDigest: op.input_digest, state: "returned", result, ...(reconciled && { reconciled: true }), at };
-    await run(this.db, "UPDATE mcp2cli_operations SET state='returned',result_json=?,receipt_json=?,lease_id=NULL,updated_at=? WHERE request_id=? AND lease_epoch=?", json(result), json(receipt), at, op.request_id, lease.epoch);
-    await run(this.db, "UPDATE mcp2cli_leases SET status='released',heartbeat_at=? WHERE lease_id=? AND status='active'", at, leaseId);
-    await this.event(op.request_id, reconciled ? "reconciled" : "returned", receipt, at);
-    return receipt;
+    return withTransaction(this.db, async tx => {
+      const at = this.now(now), lease = await this.lease(leaseId, tx);
+      if (!lease || lease.status !== "active" || Date.parse(lease.expires_at) <= Date.parse(at)) throw new FactoryError("MCP2CLI_LEASE_EXPIRED", "租约已失效", { leaseId });
+      if (lease.owner !== owner) throw new FactoryError("MCP2CLI_LEASE_OWNER", "租约所有者不匹配", { leaseId });
+      const op = await this.operation(lease.request_id, tx); if (!op || op.lease_epoch !== lease.epoch) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "操作代次不匹配");
+      const receipt: OperationReceipt = { requestId: op.request_id, sourceId: op.source_id, actionId: op.action_id, surface: op.surface as "native" | "cli", revision: op.revision, inputDigest: op.input_digest, state: "returned", result, ...(reconciled && { reconciled: true }), at };
+      await run(tx, "UPDATE mcp2cli_operations SET state='returned',result_json=?,receipt_json=?,lease_id=NULL,updated_at=? WHERE request_id=? AND lease_epoch=?", json(result), json(receipt), at, op.request_id, lease.epoch);
+      await run(tx, "UPDATE mcp2cli_leases SET status='released',heartbeat_at=? WHERE lease_id=? AND status='active'", at, leaseId);
+      await this.event(op.request_id, reconciled ? "reconciled" : "returned", receipt, at, tx);
+      return receipt;
+    });
   }
 
   async unknown(leaseId: string, owner: string, errorCode = "EFFECT_UNKNOWN", now?: string): Promise<void> {
-    const at = this.now(now), lease = await this.requireLease(leaseId, at);
-    if (lease.owner !== owner) throw new FactoryError("MCP2CLI_LEASE_OWNER", "租约所有者不匹配", { leaseId });
-    const op = await this.operation(lease.request_id); if (!op || op.lease_epoch !== lease.epoch) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "操作代次不匹配");
-    await run(this.db, "UPDATE mcp2cli_operations SET state='unknown',error_code=?,lease_id=NULL,updated_at=? WHERE request_id=? AND lease_epoch=?", identifier(errorCode, "errorCode"), at, op.request_id, lease.epoch);
-    await run(this.db, "UPDATE mcp2cli_leases SET status='released',heartbeat_at=? WHERE lease_id=? AND status='active'", at, leaseId);
-    await this.event(op.request_id, "unknown", { errorCode }, at);
+    await withTransaction(this.db, async tx => {
+      const at = this.now(now), lease = await this.lease(leaseId, tx);
+      if (!lease || lease.status !== "active" || Date.parse(lease.expires_at) <= Date.parse(at)) throw new FactoryError("MCP2CLI_LEASE_EXPIRED", "租约已失效", { leaseId });
+      if (lease.owner !== owner) throw new FactoryError("MCP2CLI_LEASE_OWNER", "租约所有者不匹配", { leaseId });
+      const op = await this.operation(lease.request_id, tx); if (!op || op.lease_epoch !== lease.epoch) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "操作代次不匹配");
+      await run(tx, "UPDATE mcp2cli_operations SET state='unknown',error_code=?,lease_id=NULL,updated_at=? WHERE request_id=? AND lease_epoch=?", identifier(errorCode, "errorCode"), at, op.request_id, lease.epoch);
+      await run(tx, "UPDATE mcp2cli_leases SET status='released',heartbeat_at=? WHERE lease_id=? AND status='active'", at, leaseId);
+      await this.event(op.request_id, "unknown", { errorCode }, at, tx);
+    });
   }
 
   async reconcile(requestId: string, outcome: { state: "returned" | "failed"; result?: unknown; errorCode?: string; evidence: unknown }, now?: string): Promise<OperationReceipt> {
