@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { crossDeskProjectionSource } from "../src/crossdesk-device-source";
+import { crossDeskProjectionSource, crossDeskProjectionSources } from "../src/crossdesk-device-source";
 
 test("authenticated CrossDesk projection source reads relay credentials from the internal endpoint", async () => {
   const requests: Request[] = [];
@@ -38,4 +38,21 @@ test("CrossDesk projection source fences cross-cluster, duplicate and inactive r
     { id: "desktop:one", deviceId: "desktop:one", clusterId: "cluster-a", nodeId: "node-b", machineId: "machine-b", surfaceId: "surface-b", title: "Linux", platform: "linux", endpoint: "https://node.example.invalid/relay", token: "relay-token", status: "active", connectionEpoch: 1 },
   ] }));
   await expect(duplicate()).rejects.toMatchObject({ code: "CROSSDESK_PROJECTION_INVALID" });
+});
+
+test("CrossDesk projection sources merge identical receipts and reject conflicting peers", async () => {
+  const peers = [
+    { endpoint: "https://mao-a.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-a-123456", clusterId: "cluster-a" },
+    { endpoint: "https://mao-b.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-b-123456", clusterId: "cluster-a" },
+  ] as const;
+  const registration = {
+    id: "desktop:one", deviceId: "desktop:one", clusterId: "cluster-a", nodeId: "node-a", machineId: "machine-a",
+    surfaceId: "surface-a", title: "Windows", platform: "win32", endpoint: "https://node.example.invalid/relay",
+    token: "relay-token", status: "active" as const, connectionEpoch: 1,
+  };
+  const source = crossDeskProjectionSources(peers, async input => Response.json({ projections: [registration] }));
+  await expect(source()).resolves.toEqual([registration]);
+  const conflict = crossDeskProjectionSources(peers, async input => Response.json({ projections: [new URL(String(input)).hostname === "mao-a.example.invalid" ? registration : { ...registration, nodeId: "node-b" }] }));
+  await expect(conflict()).rejects.toMatchObject({ code: "CROSSDESK_PROJECTION_INVALID" });
+  expect(() => crossDeskProjectionSources([])).toThrow();
 });

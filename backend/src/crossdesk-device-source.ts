@@ -65,3 +65,33 @@ export function crossDeskProjectionSource(peer: CrossDeskProjectionPeer, fetcher
     return selected as RemoteDesktopRegistration[];
   };
 }
+
+/**
+ * Combine several authenticated MAO projection sources into one cluster view.
+ * A desktop may be visible through more than one read peer during a control
+ * plane transition. Identical receipts are collapsed, while conflicting
+ * receipts are rejected instead of selecting an arbitrary relay or token.
+ */
+export function crossDeskProjectionSources(peers: readonly CrossDeskProjectionPeer[], fetcher: typeof fetch = fetch): () => Promise<RemoteDesktopRegistration[]> {
+  if (!Array.isArray(peers) || peers.length === 0) throw new FactoryError("CROSSDESK_DEVICE_INVALID", "集群投影源不能为空");
+  const sources = peers.map(peer => crossDeskProjectionSource(peer, fetcher));
+  return async () => {
+    const lists = await Promise.all(sources.map(source => source()));
+    const merged = new Map<string, RemoteDesktopRegistration>();
+    for (const list of lists) for (const item of list) {
+      const previous = merged.get(item.id);
+      if (!previous) {
+        merged.set(item.id, item);
+        continue;
+      }
+      const comparable = (value: RemoteDesktopRegistration) => JSON.stringify({
+        id: value.id, deviceId: value.deviceId, clusterId: (value as RemoteDesktopRegistration & { clusterId?: string }).clusterId,
+        nodeId: value.nodeId, machineId: value.machineId, surfaceId: value.surfaceId, title: value.title,
+        platform: value.platform, endpoint: value.endpoint, token: value.token, accountId: value.accountId,
+        connectionEpoch: value.connectionEpoch,
+      });
+      if (comparable(previous) !== comparable(item)) throw new FactoryError("CROSSDESK_PROJECTION_INVALID", "多个集群投影源返回了冲突的桌面登记");
+    }
+    return [...merged.values()].sort((a, b) => a.id.localeCompare(b.id));
+  };
+}

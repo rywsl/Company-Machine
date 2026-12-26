@@ -119,7 +119,7 @@
 | `backend/mrl/proof-terms.test.ts` | MRL Kernel Stage 4 proof-term/elaborator vertical slice 的变量、lambda、应用、`rfl`、`Eq.rec`、theorem API 与稳定失败诊断 |
 | `backend/mrl/universe.test.ts` | MRL Kernel Stage 6 universe arithmetic 的显式 level、`max` 归一化、累积排序与参数上下文验证 |
 | `backend/tests/crossdesk-device-registry.test.ts` | CrossDesk 一次性设备引导凭据、平台范围、持久登记、撤销和重启恢复、设备令牌一次性回执、心跳续租、投影租约、确定性冲突仲裁与令牌不泄漏 |
-| `backend/tests/crossdesk-device-source.test.ts` | MAO 节点间受管理员 Bearer 保护的 relay-projections 读取、集群筛选、地址校验和恶意投影回执拒绝 |
+| `backend/tests/crossdesk-device-source.test.ts` | MAO 节点间受管理员 Bearer 保护的 relay-projections 读取、集群筛选、地址校验、恶意投影回执拒绝，以及多 peer 相同回执合并和冲突拒绝 |
 | `backend/tests/crossdesk-device-route.test.ts` | 同步 MAO HTTP 路由允许设备令牌完成注册和自身桌面投影，不把设备请求误判为缺少 MAO Bearer，同时拒绝伪造凭据 |
 | `backend/tests/crossdesk-device-lease.test.ts` | 宿主持有注册回执的内存心跳客户端、首个心跳失败阻止 LocalDesktop ready、撤销停止续租、传输重试和桌面停用清理 |
 | `backend/tests/crossdesk-application-catalog.test.ts` | 受控主机通过 CrossDesk pipe 发现受限 application MCP tools/resources/prompts，校验应用身份、代次、目录边界并通过同一传输调用 |

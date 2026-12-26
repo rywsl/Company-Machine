@@ -4,7 +4,7 @@ import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 import { crossDeskDeviceApiPath, handleCrossDeskDeviceApi } from "./crossdesk-device-http";
 import { hostRelease } from "./crossdesk-release";
 import { CrossDeskDeviceBootstrapLease, CrossDeskDeviceLease, crossDeskDeviceHeartbeat, type CrossDeskDeviceBootstrap, type CrossDeskDeviceRegistration } from "./crossdesk-device-lease";
-import { crossDeskProjectionSource, type CrossDeskProjectionPeer } from "./crossdesk-device-source";
+import { crossDeskProjectionSources, type CrossDeskProjectionPeer } from "./crossdesk-device-source";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
 import { recoverLocalRepairs } from "./machine-supervision";
@@ -485,6 +485,8 @@ interface BackendAppOptions {
   desktopProjectionClusterId?: string;
   /** Optional authenticated MAO peer that serves relay credentials internally. */
   desktopProjectionPeer?: CrossDeskProjectionPeer;
+  /** Optional authenticated MAO peers. All peers must describe identical receipts for a target. */
+  desktopProjectionPeers?: readonly CrossDeskProjectionPeer[];
   /** Optional live source for clustered desktop projections. The source must already be authenticated and scoped. */
   desktopProjectionSource?: () => RemoteDesktopRegistration[] | Promise<RemoteDesktopRegistration[]>;
   /** Refresh interval for the live desktop projection source. */
@@ -576,8 +578,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const desktopHub = new DesktopSharingHub({ registry: crossdeskDevices });
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
-  const desktopProjectionSource = options.desktopProjectionSource ?? (options.desktopProjectionPeer
-    ? crossDeskProjectionSource(options.desktopProjectionPeer)
+  const projectionPeers = options.desktopProjectionPeers ?? (options.desktopProjectionPeer ? [options.desktopProjectionPeer] : undefined);
+  const desktopProjectionSource = options.desktopProjectionSource ?? (projectionPeers
+    ? crossDeskProjectionSources(projectionPeers)
     : options.desktopProjectionClusterId
       ? () => crossdeskDevices.listDesktopRelayRegistrations(options.desktopProjectionClusterId!)
       : undefined);
