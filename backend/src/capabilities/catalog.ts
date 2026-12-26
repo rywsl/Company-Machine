@@ -25,8 +25,10 @@ export class Catalog{
         if(!grants.length && !surfaceResources && !surfacePrompts)continue;
         const projection={...s,allow:Object.fromEntries(grants)};
         const provider=await this.load(projection);
-        if (s.surfaces?.resources !== undefined) check(Array.isArray(provider.resources), "RESOURCE_SURFACE_UNAVAILABLE");
-        if (s.surfaces?.prompts !== undefined) check(Array.isArray(provider.prompts), "PROMPT_SURFACE_UNAVAILABLE");
+        if (s.surfaces?.resources !== undefined)
+          check(Array.isArray(provider.resources) && typeof provider.readResource === "function", "RESOURCE_SURFACE_UNAVAILABLE");
+        if (s.surfaces?.prompts !== undefined)
+          check(Array.isArray(provider.prompts) && typeof provider.getPrompt === "function", "PROMPT_SURFACE_UNAVAILABLE");
         this.active.push({source:s,provider});
         for(const a of provider.actions){
           if(!own(projection.allow,a.name))continue;
