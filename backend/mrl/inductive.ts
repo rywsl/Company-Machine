@@ -20,7 +20,7 @@ export type InductiveTerm =
   | { kind: "var"; name: string }
   | { kind: "ctor"; name: string; args: InductiveTerm[] }
   | { kind: "match"; scrutinee: InductiveTerm; cases: InductiveCase[] }
-  | { kind: "induction"; value: InductiveTerm; cases: InductiveCase[] };
+  | { kind: "induction"; value: InductiveTerm; cases: InductiveCase[]; motive?: DTerm };
 
 /**
  * `inductionBinders` names one induction hypothesis for each direct recursive
@@ -86,7 +86,7 @@ function substituteTerm(term: InductiveTerm, bindings: Map<string, InductiveTerm
   });
   const scrutinee = term.kind === "match" ? term.scrutinee : term.value;
   const value = substituteTerm(scrutinee, bindings);
-  return term.kind === "match" ? { kind: "match", scrutinee: value, cases } : { kind: "induction", value, cases };
+  return term.kind === "match" ? { kind: "match", scrutinee: value, cases } : { kind: "induction", value, cases, ...(term.motive ? { motive: term.motive } : {}) };
 }
 
 export class InductiveKernel {
@@ -194,7 +194,7 @@ export class InductiveKernel {
     if (!declaration) return error("MRL-IND-SCRUTINEE", `unknown inductive type ${scrutineeType.name}`);
     this.checkCoverage(declaration, term.cases);
     return term.kind === "induction"
-      ? this.inferInduction(declaration, term.cases, context)
+      ? this.inferInduction(declaration, term.value, term.cases, context, term.motive)
       : this.inferMatch(declaration, term.cases, context);
   }
 
@@ -290,7 +290,8 @@ export class InductiveKernel {
     return branchType!;
   }
 
-  private inferInduction(declaration: InductiveDeclaration, cases: InductiveCase[], context: InductiveContext): DTerm {
+  private inferInduction(declaration: InductiveDeclaration, value: InductiveTerm, cases: InductiveCase[], context: InductiveContext, explicitMotive?: DTerm): DTerm {
+    if (explicitMotive) return this.inferDependentInduction(declaration, value, cases, context, explicitMotive);
     // Establish a non-dependent motive from a non-recursive constructor first.
     // This keeps the vertical slice deterministic without introducing motive
     // syntax or higher-order unification.
@@ -321,6 +322,62 @@ export class InductiveKernel {
       if (!dependentEqual(motive, current)) error("MRL-IND-BRANCH", "inductive branches have different types");
     }
     return motive;
+  }
+
+  /**
+   * A bounded dependent-motive extension. The motive must be a lambda whose
+   * domain is the eliminated inductive and whose body is a type. Branches are
+   * checked against the motive instantiated at their constructor pattern. This
+   * deliberately leaves general recursor syntax, indexed families, and motive
+   * inference outside the vertical slice.
+   */
+  private inferDependentInduction(declaration: InductiveDeclaration, value: InductiveTerm, cases: InductiveCase[], context: InductiveContext, motive: DTerm): DTerm {
+    const globals = this.inductiveGlobals();
+    const motiveType = normalizeDependent(inferDependentType(motive, context, globals));
+    if (motiveType.kind !== "pi" || !dependentEqual(motiveType.paramType, variable(declaration.name))) {
+      error("MRL-IND-MOTIVE", `induction motive must be a function from ${declaration.name}`);
+    }
+    for (const item of cases) {
+      const constructor = declaration.constructors.find(candidate => candidate.name === item.pattern.constructor)!;
+      this.checkPatternBindings(declaration, constructor, item.pattern, true);
+      const branchContext = new Map(context);
+      constructor.fields.forEach((field, index) => branchContext.set(item.pattern.binders[index], field.type));
+      const constructorValue: InductiveTerm = {
+        kind: "ctor",
+        name: constructor.name,
+        args: item.pattern.binders.map(name => ({ kind: "var", name } as InductiveTerm)),
+      };
+      const branchExpected = this.motiveAt(motive, constructorValue);
+      const recursiveIndexes = this.recursiveFieldIndexes(declaration, constructor);
+      const inductionBinders = item.pattern.inductionBinders ?? [];
+      recursiveIndexes.forEach((fieldIndex, index) => {
+        const hypothesisName = inductionBinders[index];
+        if (hypothesisName) {
+          branchContext.set(hypothesisName, this.motiveAt(motive, { kind: "var", name: item.pattern.binders[fieldIndex]! }));
+        }
+      });
+      const current = this.infer(item.body, branchContext);
+      if (!dependentEqual(branchExpected, current)) error("MRL-IND-BRANCH", "inductive branch does not match the dependent motive");
+    }
+    return this.motiveAt(motive, value);
+  }
+
+  private inductiveGlobals(): Map<string, DTerm> {
+    const globals = new Map(dependentPrelude);
+    for (const [name] of this.declarations) globals.set(name, sort(0));
+    return globals;
+  }
+
+  private motiveAt(motive: DTerm, value: InductiveTerm): DTerm {
+    return normalizeDependent({ kind: "app", fn: motive, arg: this.toDependentTerm(value) });
+  }
+
+  private toDependentTerm(term: InductiveTerm): DTerm {
+    if (term.kind === "var") return variable(term.name);
+    if (term.kind === "ctor") {
+      return term.args.reduce<DTerm>((fn, arg) => ({ kind: "app", fn, arg: this.toDependentTerm(arg) }), variable(term.name));
+    }
+    error("MRL-IND-MOTIVE", "dependent motive patterns must be constructor values");
   }
 
   private checkPatternBindings(declaration: InductiveDeclaration, constructor: InductiveConstructor, pattern: InductivePattern, induction: boolean): void {

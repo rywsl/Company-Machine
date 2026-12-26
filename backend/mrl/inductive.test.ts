@@ -64,6 +64,23 @@ test("induction exposes direct recursive hypotheses and normalizes them", () => 
   })).toThrow(/only valid in induction/);
 });
 
+test("bounded dependent induction checks an explicit motive at each constructor", () => {
+  const kernel = new InductiveKernel();
+  const motive = parseDependentTerm("fun (n: Nat) => Bool");
+  const cases: InductiveCase[] = [
+    { pattern: { constructor: "zero", binders: [] }, body: { kind: "ctor", name: "true", args: [] } },
+    {
+      pattern: { constructor: "succ", binders: ["n"], inductionBinders: ["ih"] },
+      body: { kind: "var", name: "ih" },
+    },
+  ];
+  const term: InductiveTerm = { kind: "induction", value: succ(zero), cases, motive };
+  expect(kernel.infer(term)).toEqual({ kind: "var", name: "Bool" });
+  expect(kernel.normalize(term)).toEqual({ kind: "ctor", name: "true", args: [] });
+  expect(() => kernel.infer({ ...term, motive: parseDependentTerm("fun (n: Bool) => Bool") })).toThrow(/motive/);
+  expect(() => kernel.infer({ ...term, motive: parseDependentTerm("Bool") })).toThrow(/motive/);
+});
+
 test("induction rejects an unsupported all-recursive motive", () => {
   const loopDeclaration: InductiveDeclaration = {
     name: "Loop",

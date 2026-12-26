@@ -140,3 +140,11 @@ branch supplies a single non-dependent result type, which is then checked for
 each recursive branch. This is an executable responsibility boundary for
 simple structural induction and does not claim complete Lean4 recursor or
 termination support.
+
+An `induction` term may also provide an explicit `motive` lambda. The bounded
+checker requires a function from the eliminated inductive to a universe-valued
+result and checks each constructor branch against that motive instantiated at
+the constructor pattern. Direct recursive fields receive an induction
+hypothesis at the same instantiated motive. This remains a small dependent
+elimination slice. It does not infer motives, support indexed families,
+generate general recursors, or provide Lean4 dependent eliminator semantics.
