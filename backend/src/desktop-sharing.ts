@@ -320,8 +320,16 @@ export class DesktopSharingHub implements DesktopControl {
       if (op === "application.catalog") return await catalog.discover(request.applicationId);
       if (typeof request.tool !== "string" || !request.input || typeof request.input !== "object" || Array.isArray(request.input)
         || typeof request.applicationRevision !== "string" || typeof request.applicationGeneration !== "string") throw new Error("远端应用调用无效");
-      return await catalog.callTool(request.applicationId, request.tool, request.input as Record<string, unknown>, request.applicationRevision,
-        request.applicationGeneration, typeof request.requestId === "string" ? request.requestId : undefined) as Record<string, unknown>;
+      // Application MCP calls may carry write effects. Acquire the same
+      // target-side durable agent lease used by application repair so another
+      // MAO or a human takeover cannot race a CrossDesk host call.
+      const lease = acquireClusterLease("agent");
+      try {
+        return await catalog.callTool(request.applicationId, request.tool, request.input as Record<string, unknown>, request.applicationRevision,
+          request.applicationGeneration, typeof request.requestId === "string" ? request.requestId : undefined) as Record<string, unknown>;
+      } finally {
+        if (lease) releaseOnFailure();
+      }
     }
     if (op==="takeover") {
       let lease:ClusterLease|undefined;
