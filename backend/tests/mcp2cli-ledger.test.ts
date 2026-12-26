@@ -1,0 +1,53 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { ManagedDatabase } from "../src/sqlite";
+import { Mcp2CliLedger } from "../src/mcp2cli-ledger";
+
+function open() {
+  const root = mkdtempSync(join(tmpdir(), "mao-mcp2cli-ledger-"));
+  const db = new ManagedDatabase(join(root, "ledger.db"), { create: true });
+  return { root, db };
+}
+
+test("mcp2cli ledger persists idempotent operations across instances", async () => {
+  const { root, db } = open();
+  try {
+    const first = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    const op = await first.begin({ requestId: "req-1", sourceId: "orders", actionId: "orders.draft", surface: "cli", revision: "rev-1", input: { id: "A", title: "x" } });
+    expect(op.state).toBe("pending");
+    const second = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:01.000Z").open();
+    expect((await second.begin({ requestId: "req-1", sourceId: "orders", actionId: "orders.draft", surface: "cli", revision: "rev-1", input: { id: "A", title: "x" } })).request_id).toBe("req-1");
+    await expect(second.begin({ requestId: "req-1", sourceId: "orders", actionId: "orders.draft", surface: "cli", revision: "rev-1", input: { id: "B", title: "x" } })).rejects.toMatchObject({ code: "MCP2CLI_REQUEST_CONFLICT" });
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("mcp2cli lease renewal fences owners and records a returned receipt", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    await ledger.begin({ requestId: "req-2", sourceId: "inside", actionId: "inside.inspect", surface: "native", revision: "rev-2", input: { id: "A" } });
+    const lease = await ledger.claim("req-2", "operator-1", 30);
+    await expect(ledger.renew(lease.leaseId, "operator-2", 30)).rejects.toMatchObject({ code: "MCP2CLI_LEASE_EXPIRED" });
+    const renewed = await ledger.renew(lease.leaseId, "operator-1", 30, "2026-12-26T12:00:10.000Z");
+    const receipt = await ledger.returned(renewed.leaseId, "operator-1", { ok: true }, "2026-12-26T12:00:11.000Z");
+    expect(receipt.state).toBe("returned");
+    expect((await ledger.get("req-2"))?.state).toBe("returned");
+    expect((await ledger.events("req-2")).map(event => event.kind)).toEqual(["created", "claimed", "renewed", "returned"]);
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("expired leases become unknown and can be reconciled exactly once", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    await ledger.begin({ requestId: "req-3", sourceId: "reports", actionId: "reports.draft", surface: "cli", revision: "rev-3", input: { id: "A" } });
+    await ledger.claim("req-3", "operator-1", 5);
+    expect(await ledger.expire("2026-12-26T12:00:06.000Z")).toEqual(["req-3"]);
+    expect((await ledger.get("req-3"))?.state).toBe("unknown");
+    const receipt = await ledger.reconcile("req-3", { state: "returned", result: { id: "A", status: "draft" }, evidence: { provider: "query" } }, "2026-12-26T12:00:07.000Z");
+    expect(receipt.reconciled).toBe(true);
+    await expect(ledger.reconcile("req-3", { state: "returned", result: {}, evidence: {} })).rejects.toMatchObject({ code: "MCP2CLI_RECONCILE_INVALID" });
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
