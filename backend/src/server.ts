@@ -4248,6 +4248,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (stopStarted) return;
     stopStarted = true;
     stopped = true;
+    // Invalidate an in-flight projection read before closing the hub. Without
+    // this fence, a slow peer can resolve after shutdown and re-register a
+    // remote desktop that has already been disabled and removed.
+    desktopProjectionSyncGeneration++;
     if (desktopProjectionTimer) clearInterval(desktopProjectionTimer);
     perceptionRuntime?.close();
     unsubscribeAuthorization();

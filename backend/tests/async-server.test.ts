@@ -821,3 +821,27 @@ test("async server recovers authorized queued work and leaves explicit dispatch 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("async shutdown fences an in-flight desktop projection refresh", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-desktop-refresh-stop-"));
+  let resolveSource!: (value: any[]) => void;
+  const source = new Promise<any[]>(resolve => { resolveSource = resolve; });
+  const app = createAsyncApp({
+    root,
+    env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root },
+    desktopProjectionSource: () => source,
+  });
+  try {
+    await app.shutdown();
+    resolveSource([{
+      id: "desktop:late", deviceId: "desktop:late", clusterId: "cluster-a", nodeId: "node-a",
+      machineId: "machine-a", surfaceId: "surface-a", title: "Linux", platform: "linux",
+      endpoint: "https://node.example.invalid/relay", token: "relay-token", status: "active",
+      connectionEpoch: 1,
+    }]);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(app.desktop.list().map(item => item.id)).toEqual(["local"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
