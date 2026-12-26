@@ -114,7 +114,35 @@ export class DesktopSharingHub implements DesktopControl {
   /** Reconcile authenticated desktop projections received from a trusted cluster source. */
   syncRemotes(registrations:ReadonlyArray<RemoteDesktopRegistration & {status?:"active"|"revoked"}>):DesktopProjectionSyncResult {
     const result:DesktopProjectionSyncResult={added:[],updated:[],removed:[],failed:[]};
-    const desired=new Map(registrations.filter(item=>item.status!=="revoked").map(item=>[item.id,item]));
+    // Treat the source as an untrusted receipt even when it was supplied by a
+    // caller that bypassed crossDeskProjectionSources. A duplicate id or a
+    // duplicate Machine surface is a split-brain view and must never be
+    // resolved by Map's last-write-wins behavior.
+    const active=registrations.filter(item=>item.status!=="revoked");
+    const conflicts=new Map<string,string>();
+    const ids=new Map<string,RemoteDesktopRegistration>();
+    const surfaces=new Map<string,string>();
+    for (const item of active) {
+      const id=typeof item.id === "string" ? item.id : "";
+      const surface=item.machineId && item.surfaceId ? `${item.machineId}\u0000${item.surfaceId}` : "";
+      if (ids.has(id)) {
+        conflicts.set(id,"重复的桌面投影登记");
+        continue;
+      }
+      ids.set(id,item);
+      if (surface) {
+        const previous=surfaces.get(surface);
+        if (previous && previous!==id) {
+          conflicts.set(previous,"同一 Machine 桌面表面存在冲突投影");
+          conflicts.set(id,"同一 Machine 桌面表面存在冲突投影");
+        } else surfaces.set(surface,id);
+      }
+    }
+    for (const [id,message] of conflicts) {
+      if (this.projected.has(id) && this.remove(id)) result.removed.push(id);
+      result.failed.push({id,message});
+    }
+    const desired=new Map(active.filter(item=>!conflicts.has(item.id)).map(item=>[item.id,item]));
     for (const [id,registration] of desired) {
       const existing=this.entries.get(id);
       const config=JSON.stringify({deviceId:registration.deviceId,endpoint:registration.endpoint,token:registration.token,nodeId:registration.nodeId,machineId:registration.machineId,

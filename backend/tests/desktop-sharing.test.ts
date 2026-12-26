@@ -266,6 +266,30 @@ test("hub isolates invalid projection entries while applying healthy entries",()
   expect(result.failed.map(item=>item.id)).toEqual(["bad"]);
 });
 
+test("hub rejects duplicate projection ids and conflicting Machine surfaces instead of last-write-wins",()=>{
+  const hub=new DesktopSharingHub();
+  hub.add({id:"local",desktop:fake("local")});
+  const endpoint="https://node.example.invalid/relay";
+  const duplicate=hub.syncRemotes([
+    {id:"remote",nodeId:"A",machineId:"machine.a",surfaceId:"desktop.a",endpoint,token:"secret-a",platform:"linux"},
+    {id:"remote",nodeId:"B",machineId:"machine.b",surfaceId:"desktop.b",endpoint,token:"secret-b",platform:"linux"},
+  ]);
+  expect(duplicate.added).toEqual([]);
+  expect(duplicate.failed).toEqual([{id:"remote",message:"重复的桌面投影登记"}]);
+  expect(hub.list().map(item=>item.id)).toEqual(["local"]);
+
+  const surface=hub.syncRemotes([
+    {id:"remote-a",nodeId:"A",machineId:"machine.a",surfaceId:"desktop.a",endpoint,token:"secret-a",platform:"linux"},
+    {id:"remote-b",nodeId:"B",machineId:"machine.a",surfaceId:"desktop.a",endpoint,token:"secret-b",platform:"linux"},
+  ]);
+  expect(surface.added).toEqual([]);
+  expect(surface.failed).toEqual([
+    {id:"remote-a",message:"同一 Machine 桌面表面存在冲突投影"},
+    {id:"remote-b",message:"同一 Machine 桌面表面存在冲突投影"},
+  ]);
+  expect(hub.list().map(item=>item.id)).toEqual(["local"]);
+});
+
 test("remote relay loss retires the target and cannot leave a stale tab visible",async()=>{
   let lost=false;
   const remote=new RemoteDesktop(async request=>{
