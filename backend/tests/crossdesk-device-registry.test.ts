@@ -209,6 +209,19 @@ test("relay credential rotation advances connection epoch and clears the old wri
   } finally { registry.close(); }
 });
 
+test("reactivating a revoked projection advances connection epoch even when its binding is unchanged",()=>{
+  const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const registry=new CrossDeskDeviceRegistry(":memory:",clock);
+  try {
+    const registration=registry.register(registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-26T01:00:00Z"}).token,{platform:"linux",arch:"x64"});
+    const projection={nodeId:"node-a",machineId:"machine-a",surfaceId:"desktop-a",title:"Desktop",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay-a"};
+    expect(registry.upsertDesktopProjection(registration.device.deviceId,projection).connectionEpoch).toBe(1);
+    clock.advance(31_000);
+    expect(registry.getDesktopProjection(registration.device.deviceId)?.status).toBe("revoked");
+    expect(registry.upsertDesktopProjection(registration.device.deviceId,projection).connectionEpoch).toBe(2);
+  } finally { registry.close(); }
+});
+
 test("cluster desktop leases expire without allowing a stale token to reacquire",()=>{
   const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
   const registry=new CrossDeskDeviceRegistry(":memory:",clock);

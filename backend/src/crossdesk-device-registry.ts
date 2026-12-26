@@ -190,14 +190,14 @@ export class CrossDeskDeviceRegistry {
       this.db.query("DELETE FROM crossdesk_desktop_leases WHERE device_id=? AND cluster_id=? AND machine_id=? AND surface_id=?")
         .run(conflict.device_id,device.clusterId,input.machineId,input.surfaceId);
     }
-    const existing=this.db.query<{connection_epoch:number;endpoint:string;relay_token:string;node_id:string;machine_id:string;surface_id:string}>(
-      "SELECT connection_epoch,endpoint,relay_token,node_id,machine_id,surface_id FROM crossdesk_desktop_projections WHERE device_id=?").get(deviceId);
+    const existing=this.db.query<{connection_epoch:number;endpoint:string;relay_token:string;node_id:string;machine_id:string;surface_id:string;status:string}>(
+      "SELECT connection_epoch,endpoint,relay_token,node_id,machine_id,surface_id,status FROM crossdesk_desktop_projections WHERE device_id=?").get(deviceId);
     // Rotating the relay credential changes the authority of every caller that
     // was bound through the previous projection. Advance the connection epoch
     // and clear durable write leases even when the gateway address itself is
     // unchanged. Otherwise a source can keep a stale bearer and write lease
     // through a projection that has already been re-keyed.
-    const connectionEpoch = existing && (existing.endpoint!==endpoint.href || existing.relay_token!==input.token || existing.node_id!==input.nodeId || existing.machine_id!==input.machineId || existing.surface_id!==input.surfaceId)
+    const connectionEpoch = existing && (existing.status!=="active" || existing.endpoint!==endpoint.href || existing.relay_token!==input.token || existing.node_id!==input.nodeId || existing.machine_id!==input.machineId || existing.surface_id!==input.surfaceId)
       ? existing.connection_epoch + 1 : existing?.connection_epoch ?? 1;
     if (existing && connectionEpoch!==existing.connection_epoch) {
       this.db.query("DELETE FROM crossdesk_desktop_leases WHERE cluster_id=? AND machine_id=? AND surface_id=?")
