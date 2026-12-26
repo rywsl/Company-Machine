@@ -47,4 +47,26 @@ describe("Bun MRL CLI", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  test("runs strict semantic coverage from the closed-loop proof command", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mao-mrl-proof-coverage-"));
+    const file = join(root, "policy.mrl");
+    await writeFile(file, `module policy.
+      @input rel state(name: string).
+      rel responsibility(role: string, actor: string, case_id: string, dispatch: string).
+      rel candidate(action: string, case_id: string, seconds: int).
+      responsibility("operator", "op-1", N, "script") :- state(N).
+      candidate("verify", N, 30) :- state(N).`);
+    try {
+      const result = await capture(() => main([
+        "prove", file, "--facts", '{"state":[["job-1"]]}',
+        "--responsibility-coverage-key", "2", "--decision-coverage-key", "1",
+        "--require-coverage-keys", "--json",
+      ]));
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.lines.join("\n"))).toMatchObject({ ok: true });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

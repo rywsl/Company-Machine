@@ -21,7 +21,7 @@ export const mrlUsage = `mrl (Bun/TypeScript)
   template TEXT [--env JSON|@FILE] [--types JSON|@FILE] [--budget N] [--json]
   check FILE... [--json]
   run FILE... [--facts JSON|@FILE] [--rel NAME]... [--json]
-  prove FILE... [--facts JSON|@FILE] [--responsibility NAME] [--decision NAME] [--terminal ACTION]... [--json]
+  prove FILE... [--facts JSON|@FILE] [--responsibility NAME] [--decision NAME] [--responsibility-coverage-key INDEX]... [--decision-coverage-key INDEX]... [--require-coverage-keys] [--terminal ACTION]... [--json]
   kernel FILE... [--root DIR] [--json]
 `;
 
@@ -40,6 +40,16 @@ function flags(args: string[], name: string): string[] {
 
 function hasFlag(args: string[], name: string): boolean {
   return args.includes(name);
+}
+
+function nonNegativeIntegerFlags(args: string[], name: string): number[] | undefined {
+  const values = flags(args, name);
+  if (!values.length) return undefined;
+  const parsed = values.map(value => Number(value));
+  if (parsed.some(value => !Number.isSafeInteger(value) || value < 0)) {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+  return parsed;
 }
 
 function positional(args: string[], valueFlags: Set<string>): string[] {
@@ -159,16 +169,21 @@ async function ruleCommand(command: "check" | "run", args: string[]): Promise<nu
 
 async function proofCommand(args: string[]): Promise<number> {
   const jsonMode = hasFlag(args, "--json");
-  const files = positional(args, new Set(["--facts", "--responsibility", "--decision", "--budget", "--terminal"]));
+  const files = positional(args, new Set(["--facts", "--responsibility", "--decision", "--budget", "--terminal", "--responsibility-coverage-key", "--decision-coverage-key"]));
   try {
     const program = buildRuleProgram(await sourceFiles(files));
     const facts = await readMapping(flag(args, "--facts"), "--facts");
     const budgetText = flag(args, "--budget");
     const budget = budgetText === undefined ? undefined : Number(budgetText);
     if (budget !== undefined && (!Number.isSafeInteger(budget) || budget < 1)) throw new Error(cliText("positive", "--budget"));
+    const responsibilityCoverageKeyColumns = nonNegativeIntegerFlags(args, "--responsibility-coverage-key");
+    const decisionCoverageKeyColumns = nonNegativeIntegerFlags(args, "--decision-coverage-key");
     const result = proveClosedLoop(program, facts as Record<string, MrlValue[][]>, {
       ...(flag(args, "--responsibility") && { responsibilityRelation: flag(args, "--responsibility") }),
       ...(flag(args, "--decision") && { decisionRelation: flag(args, "--decision") }),
+      ...(responsibilityCoverageKeyColumns && { responsibilityCoverageKeyColumns }),
+      ...(decisionCoverageKeyColumns && { decisionCoverageKeyColumns }),
+      ...(hasFlag(args, "--require-coverage-keys") && { requireCoverageKeys: true }),
       ...(flags(args, "--terminal").length && { terminalActions: flags(args, "--terminal") }),
       ...(budget !== undefined && { budget }),
     });
