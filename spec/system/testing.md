@@ -100,6 +100,7 @@
 | `backend/tests/crossdesk-local.test.ts` | 桌面组件按需获取、签名和缓存、工作台交接、旧代次拒绝。Windows 可选 MAO_CROSSDESK_TEST_HOST 和 MAO_CROSSDESK_TEST_WINDOW 运行 fork 实际 IPC 验收。再指定 MAO_MCU_TEST_MODULE、MAO_MCU_TEST_LIBRARY 和 MAO_MCU_TEST_ORT 验证模型、控件和单次获准输入。MAO_CROSSDESK_PREFLIGHT_HOST 指向发行构建，验证离线体检。设置 MAO_CROSSDESK_CANDIDATE_MANIFEST 后用临时测试签名验证本地候选的完整安装 |
 | `backend/tests/crossdesk-device-registry.test.ts` | CrossDesk 一次性设备引导凭据、平台范围、持久登记、撤销和重启恢复 |
 | `backend/tests/desktop-sharing.test.ts` | 多桌面目录登记与按目标路由、远端桌面只读观看、显式接管、输入和交还 |
+| `backend/tests/machine-lifecycle-contract.test.ts` | 配置任务的 default/custom 生命周期、责任交接、代次和截止期限 |
 | `backend/tests/managed-browser.test.ts` | 托管 Chrome 默认关闭，复用已安装版本，持久化账号并校验目标地址。离线核对绑定输入在异步查找后复查文档和控制权。验证 CloakBrowser 外置驱动配置、127.0.0.1 CDP URL 校验和单账号限制。无头验收自动启动临时独立 CDP Chrome，验证连接、导航、断开后 Chrome 继续运行。真实 Chrome 还覆盖正式 Chrome 定位与版本固定、普通浏览无头桌面指纹（`navigator.webdriver`、User-Agent、屏幕/窗口关系）、headed 授权探针指纹、国内/国外下载镜像选择、登录、弹出标签页、高分屏截图、连续投影及断开后的页面操作、账号隔离与重启恢复；`MAO_TEST_ZHIHU=1` 时实时验收所选驱动打开知乎问题页的正常内容 |
 | `backend/tests/browser-login-observer.test.ts` | 显式隔离上下文中的登录绑定不启用 Runtime，过滤其他会话及旧文档事件。覆盖导航中的上下文销毁、重试、安装失败清理、共享调用方取消、挂起安装和 CDP 断开。无头验收自动验证真实 Chrome 在 Runtime 事件关闭时仍接收 DOM 通知，重定向、重载及延迟账号标志有效，页面主世界无新增监听变量，停止后不再通知或重新安装 |
 | `backend/tests/host-browser.test.ts` | 主机所有者与工位双向授权、专用登录与登记轮换、提交结果核对和阻止重放。配置 `MAO_TEST_CHROME` 后以本机合成页面验证精确地址、账号标志和原生表单。 |
@@ -335,3 +336,7 @@
 ## 9. 风险与注意事项
 
 旧的阶段表和测试数量仅用于历史追踪。真实数据库、容器、浏览器与官方 Harness 的验证需要对应环境、镜像或凭据，按[开发指南](../../docs/zh-CN/development.md)单独执行。
+
+\r\n
+
+\r\n

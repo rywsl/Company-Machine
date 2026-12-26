@@ -23,6 +23,10 @@
 - 实现：`backend/src/machine-web-policy.ts#webLifecycle`
 - 实现：`backend/src/machine-development-types.ts#webProbePath`
 - 实现：`backend/src/machine-lifecycle.ts#compileResidentPolicy`
+- 实现：`backend/src/machine-lifecycle-contract.ts#createConfigurationTask`
+- 实现：`backend/src/machine-lifecycle-contract.ts#transitionConfigurationTask`
+- 实现：`backend/src/machine-lifecycle-contract.ts#configurationTaskRef`
+- 实现：`backend/src/machine-development-types.ts#MachineDevelopmentState`
 - 实现：`backend/src/machine-git-local.ts#LocalMachineGit`
 - 实现：`backend/src/machine-git-store.ts#MachineRevisionStore`
 - 实现：`backend/src/machine-git-store.ts#machineRevisionObjects`
@@ -134,7 +138,7 @@ Git 网关导入普通文件时保留 `100644` 和 `100755`，导出修订及生
    Web 候选在启动前记录主机、执行后端、Machine 和随机目录派生的实例代次。本机监督器持有控制面管道，管道断开时停止程序。退出回执须匹配代次、启动指纹和监督器身份。Windows 还须确认 Job Object 中无进程。其他平台当前只证明直接子进程退出。启动凭据只经管道传入，回执不含凭据。
 
    容器丢失启动响应时按本次实例名回收容器和转发资源。任一后端无法确认停止时保留原目录和证据，并用 `INSTANCE_UNCONFIRMED` 拒绝同一 Machine 再次启动。网关独立检查待回收实例，按照常驻 MRL 的 `inspect` 期限复查，向所属业务 Foreman 派单。同组代次已排队或已领取时不重复派单。清理成功后才释放目录。旧格式无 Machine 标识的记录无法按 Machine 阻断启动。
-9. Machine 开发使用内置实现。每次提交先写文件、目录和 Git 原始对象，随后在同一个 SQL 版本检查中写入 `versions.objectRoot`、`versions.refs` 和对应审批或草稿记录。SQL 提交后更新本机裸仓库投影。其他管理节点可从 SQL 与 CAS 读取所有历史。共享基线与草稿头分别保存，后续私有提交仍按完整逻辑差异核验归属。常规提交不创建 ZIP，试用时按树物化源码，发布时为现有运行时保留 ZIP。
+9. Machine 开发使用内置实现。每次提交先写文件、目录和 Git 原始对象，随后在同一个 SQL 版本检查中写入 `versions.objectRoot`、`versions.refs` 和对应审批或草稿记录。SQL 提交后更新本机裸仓库投影。其他管理节点可从 SQL 与 CAS 读取所有历史。共享基线与草稿头分别保存，后续私有提交仍按完整逻辑差异核验归属。常规提交不创建 ZIP，试用时按树物化源码，发布时为现有运行时保留 ZIP。若状态中存在 `configurationTask`，发布还必须核对其已进入 `published` 且具有冻结的 `revision` 和 `releaseId`。没有该字段的历史 Machine 保持原有兼容路径，不会自动生成未完成配置任务。
 10. 迁移已有 Machine 前须备份每个裸仓库。在具备原目录的管理端使用 `migrateVersions`，导入分支、竞争草稿和可达对象。已迁移的记录不会重复导入。业务归档仍使用 Git bundle，恢复核对摘要、引用和对象关系。内置读取器支持自包含的 SHA-1 包，单包展开数据与增量累计上限为 512 MiB。备份完成前应按 `machineRevisionObjects` 枚举并核验所有引用。
 11. 其他控制面首次提交时，本机裸仓库可能没有父提交。此时只提交 SQL 与 CAS，暂缓更新缺少父对象的本地引用。维护时对已迁移记录调用 `migrateVersions` 会从权威历史显式重建镜像。文件差异比较跳过 Git 树编号相同的子树，路径清单不读取文件正文，正文差异只读取发生变化的文件。
 12. 明确选择 `changedPaths` 时只读取清单中的文件，未选中的磁盘改动不进入候选。缺失、重复、目录或同时声明为删除的变更路径均拒绝。只删除文件时允许 `changedPaths: []`。省略清单时兼容已有工作区扫描，基线大小和权限相同的文件按块计算摘要，相同内容复用原对象。Operator 审批基于完整候选和发布基线的实际内容与权限差异，保留先前未审批的修改。
@@ -151,6 +155,10 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 无效请求、范围和清单分别报 `MACHINE_DEVELOPMENT_INVALID`、`MACHINE_SCOPE_INVALID`、`MACHINE_MANIFEST_INVALID`。共享头或审批变化报 `MACHINE_DEVELOPMENT_CONFLICT`，无权发布报 `MACHINE_PUBLISH_APPROVAL`，数据库不兼容报 `MACHINE_DATABASE_SCHEMA_INCOMPATIBLE`。
 
 ## 7. 验收测试
+
+- 验收：`backend/tests/machine-lifecycle-contract.test.ts#configuration tasks keep a bounded lifecycle and only publish approved revisions`
+- 验收：`backend/tests/machine-lifecycle-contract.test.ts#operator configuration failures hand off to the business Foreman with a new epoch`
+- 验收：`backend/tests/machine-lifecycle-contract.test.ts#a Foreman-authored task cannot be handed to an Operator and expired deadlines are fenced`
 
 - 验收：`backend/tests/machine-web-runtime.test.ts#Web Machine manual stops survive controller restart and stale requests cannot restart the replacement`
 

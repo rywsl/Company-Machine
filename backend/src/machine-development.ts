@@ -12,6 +12,7 @@ import {
 } from "./machine-development-types";
 import { MachineGit } from "./machine-git";
 import { webLifecycle } from "./machine-web-policy";
+import { lifecycleReadyForProduction } from "./machine-lifecycle-contract";
 import type { CommandLedger } from "./management-command";
 import type { AsyncStateDatabase } from "./state-database";
 import { readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
@@ -505,6 +506,9 @@ export class MachineDevelopment {
       machineFailure("MACHINE_PUBLISH_APPROVAL", "需要厂长批准对外入口、资源访问和发布者");
     }
     if (!this.options.publish) machineFailure("MACHINE_RUNTIME_UNAVAILABLE", "Machine Web 运行时不可用");
+    if (state.configurationTask && !lifecycleReadyForProduction(state.configurationTask)) {
+      machineFailure("MACHINE_CONFIGURATION_REQUIRED", "Machine 配置任务尚未完成验收，不能发布");
+    }
     if (state.webIntent?.desired==="stopped") machineFailure("MACHINE_STOPPED","实例已人工停止，请明确启动后再发布");
     const previous = op === "machine.dev.rollback" ? state.releases.find(item => item.id === args.releaseId) : undefined;
     if (op === "machine.dev.rollback" && !previous) machineFailure("MACHINE_DEVELOPMENT_INVALID", "找不到可回滚的 Machine 版本");
