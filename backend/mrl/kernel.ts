@@ -16,7 +16,7 @@ export class MrlKernelError extends Error {
   constructor(public readonly code: string, message: string) { super(message); this.name = "MrlKernelError"; }
 }
 
-type Type = { kind: "name"; name: string } | { kind: "app"; name: string; args: Type[] };
+type Type = { kind: "name"; name: string } | { kind: "app"; name: string; args: Type[] } | { kind: "fn"; params: Type[]; result: Type };
 type Pattern = { kind: "ctor"; name: string; args: string[] } | { kind: "wild"; name?: string };
 type Term =
   | { kind: "var"; name: string }
@@ -87,7 +87,20 @@ const parseType = (text: string): Type => {
   return tokens.length === 1 ? { kind: "name", name: tokens[0] } : { kind: "app", name: tokens[0], args: tokens.slice(1).map(name => ({ kind: "name", name })) };
 };
 const parseTerm = (text: string): Term => new TermParser(tokenise(text)).parse();
-const typeName = (type: Type): string => type.kind === "name" ? type.name : `${type.name} ${type.args.map(typeName).join(" ")}`;
+const typeName = (type: Type): string => {
+  if (type.kind === "name") return type.name;
+  if (type.kind === "fn") return `(${type.params.map(typeName).join(",")}) -> ${typeName(type.result)}`;
+  return `${type.name} ${type.args.map(typeName).join(" ")}`;
+};
+
+const typeEqual = (left: Type, right: Type): boolean => {
+  if (left.kind !== right.kind) return false;
+  if (left.kind === "name" && right.kind === "name") return left.name === right.name;
+  if (left.kind === "app" && right.kind === "app") return left.name === right.name && left.args.length === right.args.length && left.args.every((item, index) => typeEqual(item, right.args[index]));
+  return left.kind === "fn" && right.kind === "fn" && left.params.length === right.params.length && left.params.every((item, index) => typeEqual(item, right.params[index])) && typeEqual(left.result, right.result);
+};
+
+const callableType = (definition: Definition): Type => ({ kind: "fn", params: definition.params.map(item => item.type), result: definition.result });
 
 function splitTopLevel(text: string, delimiter: string): [string, string] | undefined {
   let depth = 0;
@@ -154,7 +167,7 @@ export class MrlKernel {
     for (const definition of module.definitions) {
       if (this.definitions.has(definition.name)) throw new MrlKernelError("MRL-KERNEL-DUP", `duplicate definition ${definition.name}`);
       this.checkStructuralRecursion(definition);
-      this.checkTerm(definition.body, new Map([...definition.params.map(item => [item.name, item.type] as const), [definition.name, definition.result]]), definition.result);
+      this.checkTerm(definition.body, new Map([...definition.params.map(item => [item.name, item.type] as const), [definition.name, callableType(definition)]]), definition.result);
       this.definitions.set(definition.name, definition);
     }
     for (const theorem of module.theorems) {
@@ -215,20 +228,62 @@ export class MrlKernel {
       }
     }
   }
-  private checkTerm(term: Term, scope: Map<string, Type>, expected: Type): void {
-    if (term.kind === "var") { if (!scope.has(term.name) && !this.definitions.has(term.name)) throw new MrlKernelError("MRL-KERNEL-UNBOUND", `unbound name ${term.name}`); return; }
-    if (term.kind === "nat" && expected.name !== "Nat") throw new MrlKernelError("MRL-KERNEL-TYPE", "natural literal requires Nat");
-    if (term.kind === "bool" && expected.name !== "Bool") throw new MrlKernelError("MRL-KERNEL-TYPE", "boolean literal requires Bool");
-    if (term.kind === "app") { this.checkTerm(term.fn, scope, expected); for (const arg of term.args) this.checkTerm(arg, scope, { kind: "name", name: "Type" }); return; }
-    if (term.kind === "match") {
-      this.checkTerm(term.scrutinee, scope, { kind: "name", name: "Type" });
-      for (const item of term.cases) {
-        const caseScope = new Map(scope);
-        if (item.pattern.kind === "ctor") item.pattern.args.forEach(name => caseScope.set(name, { kind: "name", name: "Type" }));
-        else if (item.pattern.name) caseScope.set(item.pattern.name, { kind: "name", name: "Type" });
-        this.checkTerm(item.body, caseScope, expected);
+  private findConstructor(name: string): { owner: Inductive; fields: Array<{ name: string; type: Type }> } | undefined {
+    const matches: Array<{ owner: Inductive; fields: Array<{ name: string; type: Type }> }> = [];
+    for (const owner of this.inductives.values()) {
+      for (const constructor of owner.constructors) {
+        if (constructor.name === name || `${owner.name}.${constructor.name}` === name) matches.push({ owner, fields: constructor.fields });
       }
     }
+    if (matches.length > 1) throw new MrlKernelError("MRL-KERNEL-DUP", `ambiguous constructor ${name}`);
+    return matches[0];
+  }
+
+  private inferTerm(term: Term, scope: Map<string, Type>): Type {
+    if (term.kind === "nat") return { kind: "name", name: "Nat" };
+    if (term.kind === "bool") return { kind: "name", name: "Bool" };
+    if (term.kind === "var") {
+      const local = scope.get(term.name);
+      if (local) return local;
+      const definition = this.definitions.get(term.name);
+      if (definition) return callableType(definition);
+      const constructor = this.findConstructor(term.name);
+      if (constructor) return constructor.fields.length ? { kind: "fn", params: constructor.fields.map(item => item.type), result: { kind: "name", name: constructor.owner.name } } : { kind: "name", name: constructor.owner.name };
+      throw new MrlKernelError("MRL-KERNEL-UNBOUND", `unbound name ${term.name}`);
+    }
+    if (term.kind === "app") {
+      const target = this.inferTerm(term.fn, scope);
+      if (target.kind !== "fn") throw new MrlKernelError("MRL-KERNEL-APPLY", `${typeName(target)} is not callable`);
+      if (term.args.length > target.params.length) throw new MrlKernelError("MRL-KERNEL-ARITY", `call expects at most ${target.params.length} argument(s)`);
+      for (let index = 0; index < term.args.length; index += 1) {
+        const actual = this.inferTerm(term.args[index], scope);
+        const expected = target.params[index];
+        if (!typeEqual(actual, expected)) throw new MrlKernelError("MRL-KERNEL-TYPE", `argument ${index + 1} has type ${typeName(actual)}, expected ${typeName(expected)}`);
+      }
+      if (term.args.length < target.params.length) return { kind: "fn", params: target.params.slice(term.args.length), result: target.result };
+      return target.result;
+    }
+    const scrutineeType = this.inferTerm(term.scrutinee, scope);
+    let branchType: Type | undefined;
+    for (const item of term.cases) {
+      const caseScope = new Map(scope);
+      if (item.pattern.kind === "ctor") {
+        const constructor = this.findConstructor(item.pattern.name);
+        if (!constructor || !typeEqual(scrutineeType, { kind: "name", name: constructor.owner.name })) throw new MrlKernelError("MRL-KERNEL-MATCH", `constructor ${item.pattern.name} does not match scrutinee type ${typeName(scrutineeType)}`);
+        if (item.pattern.args.length !== constructor.fields.length) throw new MrlKernelError("MRL-KERNEL-ARITY", `pattern ${item.pattern.name} expects ${constructor.fields.length} binder(s)`);
+        item.pattern.args.forEach((name, index) => caseScope.set(name, constructor.fields[index].type));
+      } else if (item.pattern.name) caseScope.set(item.pattern.name, scrutineeType);
+      const current = this.inferTerm(item.body, caseScope);
+      if (!branchType) branchType = current;
+      else if (!typeEqual(branchType, current)) throw new MrlKernelError("MRL-KERNEL-TYPE", "match branches have different types");
+    }
+    if (!branchType) throw new MrlKernelError("MRL-KERNEL-MATCH", "match has no branches");
+    return branchType;
+  }
+
+  private checkTerm(term: Term, scope: Map<string, Type>, expected: Type): void {
+    const actual = this.inferTerm(term, scope);
+    if (!typeEqual(actual, expected)) throw new MrlKernelError("MRL-KERNEL-TYPE", `term has type ${typeName(actual)}, expected ${typeName(expected)}`);
   }
 }
 

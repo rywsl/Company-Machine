@@ -1255,6 +1255,8 @@ set until its soundness and elaboration stages are accepted.
 | `MRL-KERNEL-MATCH` | kernel normalization | Pattern matching is non-exhaustive or invalid |
 | `MRL-KERNEL-PROOF` | kernel proof | The declared proof does not establish its proposition |
 | `MRL-KERNEL-TERMINATION` | kernel check | Structural recursion cannot be established |
+| `MRL-KERNEL-APPLY` | kernel check | A term applies a non-callable value |
+| `MRL-KERNEL-ARITY` | kernel check | A function or constructor application has an invalid argument count |
 | `MRL-KERNEL-UNBOUND` | kernel check | A term contains an unbound name |
 | MRL-DEP-SYNTAX | dependent kernel parse | Dependent-term syntax is invalid |
 | MRL-DEP-FUEL | dependent kernel normalization | Dependent normalization exceeded its bounded fuel |

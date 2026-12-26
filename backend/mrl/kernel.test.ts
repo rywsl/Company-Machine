@@ -42,6 +42,30 @@ def countdown (n : Nat) : Nat := match n with | zero => 0 | succ k => countdown 
   expect(() => new MrlKernel([module])).not.toThrow();
 });
 
+test("MRL kernel checks callable signatures for valid applications", () => {
+  const module = parseKernelModule(`module Calls.
+inductive Nat where
+| zero
+| succ (value : Nat)
+def identity (n : Nat) : Nat := n
+def identity_zero : Nat := identity zero
+def successor_zero : Nat := succ zero`);
+  expect(() => new MrlKernel([module])).not.toThrow();
+});
+
+test("MRL kernel rejects applying a value as a function and wrong argument types", () => {
+  const valueAsFunction = parseKernelModule(`module BadApply.
+def bad (n : Nat) : Nat := n n`);
+  expect(() => new MrlKernel([valueAsFunction])).toThrow(/not callable/);
+
+  const wrongArgument = parseKernelModule(`module BadArgument.
+inductive Nat where
+| zero
+def identity (n : Nat) : Nat := n
+def bad : Nat := identity true`);
+  expect(() => new MrlKernel([wrongArgument])).toThrow(/argument 1 has type Bool, expected Nat/);
+});
+
 test("MRL kernel resolver loads imports once in dependency order", async () => {
   const root = await mkdtemp(join(tmpdir(), "mao-mrl-kernel-"));
   try {

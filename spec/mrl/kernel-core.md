@@ -24,6 +24,12 @@ definitions must expose a structural `match` over their first parameter. A
 definition that cannot satisfy this boundary is rejected with
 `MRL-KERNEL-TERMINATION`.
 
+Definition bodies now use restricted type inference for variables, literals,
+constructors, applications, and match branches. Callable definitions and
+constructors expose their parameter signatures, so applying a value as a
+function or passing a mismatched argument is rejected with a kernel type or
+application diagnostic.
+
 ## Current boundary
 
 This core does not claim Lean4 compatibility. Persistent module resolution,
