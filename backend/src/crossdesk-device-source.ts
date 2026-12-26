@@ -89,6 +89,11 @@ export function crossDeskProjectionSource(peer: CrossDeskProjectionPeer, fetcher
 export function crossDeskProjectionSources(peers: readonly CrossDeskProjectionPeer[], fetcher: typeof fetch = fetch): () => Promise<RemoteDesktopRegistration[]> {
   if (!Array.isArray(peers) || peers.length === 0) throw new FactoryError("CROSSDESK_DEVICE_INVALID", "集群投影源不能为空");
   const sources = peers.map(peer => crossDeskProjectionSource(peer, fetcher));
+  // Keep the last authenticated receipt per peer. A transient outage of one
+  // peer must not make its previously projected desktops disappear while
+  // another peer remains healthy. A total outage still throws below, so the
+  // caller can clear all dynamic projections at the lifecycle boundary.
+  const lastReceipts = new Map<number, RemoteDesktopRegistration[]>();
   return async () => {
     // A single MAO peer can be restarting or temporarily unreachable while
     // another authenticated peer still has a valid projection directory. Keep
@@ -101,9 +106,19 @@ export function crossDeskProjectionSources(peers: readonly CrossDeskProjectionPe
       && item.reason instanceof FactoryError
       && ["CROSSDESK_PROJECTION_INVALID", "CROSSDESK_DEVICE_FORBIDDEN", "CROSSDESK_DEVICE_INVALID"].includes(item.reason.code));
     if (fatal) throw fatal.reason;
-    const lists = settled.filter((item): item is PromiseFulfilledResult<RemoteDesktopRegistration[]> => item.status === "fulfilled")
-      .map(item => item.value);
-    if (!lists.length) {
+    const lists:RemoteDesktopRegistration[][] = [];
+    let healthyPeers = 0;
+    settled.forEach((item, index) => {
+      if (item.status === "fulfilled") {
+        healthyPeers++;
+        lastReceipts.set(index, item.value);
+        lists.push(item.value);
+        return;
+      }
+      const previous = lastReceipts.get(index);
+      if (previous) lists.push(previous);
+    });
+    if (!healthyPeers) {
       const failure = settled.find((item): item is PromiseRejectedResult => item.status === "rejected")?.reason;
       if (failure instanceof Error) throw failure;
       throw new FactoryError("CROSSDESK_DEVICE_HEARTBEAT_FAILED", "集群桌面投影读取失败");
