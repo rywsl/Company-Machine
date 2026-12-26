@@ -243,6 +243,16 @@ if (process.platform === "win32" && process.env.MAO_CROSSDESK_TEST_HOST && proce
       const first=await desktop.frame();
       expect([first.width,first.height]).toEqual([320,160]);
       expect([...first.pixels.slice(0,3)]).toEqual([201,99,18]);
+      const binding=desktop.applicationBinding();
+      const provider={actions:[{
+        name:"fixture.inspect", description:"Inspect fixture", input:{type:"object",properties:{}},
+        binding:{readOnly:true}, invoke:async()=>({structuredContent:{fixture:true}}),
+      }]};
+      binding.registerApplicationProvider!("fixture.app",provider as any,"r1",tab.id);
+      const catalog=await desktop.applicationCatalog.discover("fixture.app");
+      expect(catalog).toMatchObject({applicationId:"fixture.app",revision:"r1",generation:tab.id});
+      const bridge=await desktop.applicationCatalog.provider("fixture.app");
+      await expect(bridge.actions[0]!.invoke({})).resolves.toMatchObject({structuredContent:{fixture:true}});
       const current=async()=>true;
       const {token}=await desktop.claim(tab.accountId,tab.id,current);
       await desktop.input(tab.accountId,tab.id,token,{type:"text",text:"中文"},current);

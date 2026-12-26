@@ -19,6 +19,8 @@ export type ApplicationRecipe={
   lookup?:{name:string;key:string};
   /** Resolve a reviewed application MCP catalog through the CrossDesk host pipe. */
   crossdeskApplicationId?: string;
+  /** Optional trusted provider used to populate the CrossDesk host bridge. */
+  provider?:()=>Promise<Provider>;
 };
 export type ApplicationResolver=(scope:Scope,source:Readonly<Source>)=>ApplicationRecipe|undefined;
 export type ApplicationHost={desktop:Desktop;resolve:ApplicationResolver};
@@ -116,6 +118,10 @@ export async function applicationProvider(source:Source,context:Context):Promise
     check(await gate("operate")==="approved","APPLICATION_HELD");
     const crossdeskApplicationId = recipe!.crossdeskApplicationId
       ?? (!source.url && !source.argv && source.application ? recipe!.identity.name : undefined);
+    if (crossdeskApplicationId && host.desktop.applicationCatalog && host.desktop.registerApplicationProvider) {
+      const bridge = recipe!.provider ? await recipe!.provider() : source.url || source.argv ? await mcp(local) : undefined;
+      if (bridge) host.desktop.registerApplicationProvider(crossdeskApplicationId, bridge, recipe!.revision, original!.sourceGeneration);
+    }
     const next=crossdeskApplicationId && host.desktop.applicationCatalog
       ? await host.desktop.applicationCatalog.provider(crossdeskApplicationId)
       : await mcp(local);
