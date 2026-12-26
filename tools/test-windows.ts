@@ -1,10 +1,6 @@
 type TestProcessOptions = { windowsHide?: boolean; [key: string]: unknown };
 type TestCommand = string[] | { cmd: string[]; windowsHide?: boolean; [key: string]: unknown };
 
-function commandOf(command: TestCommand): string[] | undefined {
-  return Array.isArray(command) ? command : command.cmd;
-}
-
 function hideUnlessVisibleFixture(command: TestCommand, platform = process.platform): boolean {
   // Native fixtures may create their own top-level GUI window, but their
   // console host is still test infrastructure and must remain hidden.
