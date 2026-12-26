@@ -77,14 +77,20 @@ export class CrossDeskApplicationCatalog {
           throw new FactoryError("STALE_REVISION", "CrossDesk 应用目录已更新");
         if (context?.sourceGeneration !== undefined && context.sourceGeneration !== catalog.generation)
           throw new FactoryError("CROSSDESK_APPLICATION_GENERATION_CHANGED", "CrossDesk 应用已重启");
-        const reply = await this.call("application.call", {
-          applicationId, tool: tool.name, input, ...(requestId !== undefined && { requestId }),
-          revision: catalog.revision, generation: catalog.generation,
-        });
-        if (reply.ok === false) throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用调用失败");
-        return reply.result ?? reply.data ?? reply;
+        return this.callTool(applicationId, tool.name, input, catalog.revision, catalog.generation, requestId);
       },
     }));
     return { actions, resources: catalog.resources, prompts: catalog.prompts };
+  }
+
+  async callTool(applicationId: string, tool: string, input: Obj, revision: string, generation: string, requestId?: string) {
+    if (!safeId(applicationId) || !safeId(tool) || !safeRevision(revision) || !safeRevision(generation))
+      fail("CrossDesk 应用调用边界无效");
+    const reply = await this.call("application.call", {
+      applicationId, tool, input, applicationRevision: revision, applicationGeneration: generation,
+      ...(requestId !== undefined && { requestId }),
+    });
+    if (reply.ok === false) throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用调用失败");
+    return reply.result ?? reply.data ?? reply;
   }
 }

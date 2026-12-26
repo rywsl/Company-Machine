@@ -5,6 +5,9 @@ import type { DesktopControl, DesktopFrame, DesktopTab } from "../src/crossdesk-
 import { WorkbenchViewer } from "../src/browser-socket";
 import type { ManagedBrowser } from "../src/managed-browser";
 import type { BrowserAuthorizations } from "../src/browser-authorization";
+import { CrossDeskDeviceRegistry } from "../src/crossdesk-device-registry";
+import { FakeClock } from "../src/legacy/foundation";
+import { CrossDeskApplicationCatalog } from "../src/crossdesk-application-catalog";
 
 function fake(id:string):DesktopControl {
   let mode="watch", token:string|undefined, frame=0, listener=()=>{};
@@ -83,6 +86,28 @@ test("desktop relay exposes only the registered target and preserves frame fenci
   await expect(hub.relay({desktopId:"node-a",op:"capture",generation:"old"})).rejects.toThrow();
 });
 
+test("cluster desktop relay exposes only the registered CrossDesk application catalog", async () => {
+  const targetHub = new DesktopSharingHub();
+  const target = fake("remote");
+  target.applicationCatalog = new CrossDeskApplicationCatalog(async (op, args) => {
+    if (op === "application.catalog") return {
+      applicationId: args.applicationId, generation: "app-v1", revision: "r1",
+      tools: [{ name: "editor.inspect", inputSchema: {}, effect: "read" }],
+    };
+    return { result: { structuredContent: { ok: true } } };
+  });
+  targetHub.add({ id: "remote", nodeId: "N", machineId: "machine.remote", surfaceId: "desktop.remote", desktop: target });
+  const source = new RemoteDesktop(request => targetHub.relay(request), {
+    accountId: "::mao-desktop", surfaceId: "desktop.remote", title: "Linux", platform: "linux", desktopId: "remote",
+  });
+  await source.enable();
+  const catalog = await source.applicationCatalog.discover("editor");
+  expect(catalog).toMatchObject({ applicationId: "editor", generation: "app-v1", revision: "r1" });
+  await expect(source.applicationCatalog.discover("../socket")).rejects.toMatchObject({ code: "CROSSDESK_APPLICATION_CATALOG_INVALID" });
+  await expect(targetHub.relay({ desktopId: "remote", op: "application.catalog", generation: "wrong", applicationId: "editor" }))
+    .rejects.toThrow("代次");
+});
+
 test("desktop relay rejects an old clustered connection epoch after gateway replacement", async()=>{
   const hub=new DesktopSharingHub();
   hub.add({id:"node-a",nodeId:"A",machineId:"machine.win",surfaceId:"desktop.win",connectionEpoch:2,desktop:fake("win")});
@@ -90,6 +115,102 @@ test("desktop relay rejects an old clustered connection epoch after gateway repl
   expect(bound).toMatchObject({connectionEpoch:2});
   await expect(hub.relay({desktopId:"node-a",op:"capture",generation:"win",connectionEpoch:1})).rejects.toThrow("连接代次");
   await expect(hub.relay({desktopId:"node-a",op:"capture",generation:"win",connectionEpoch:2})).resolves.toMatchObject({generation:"win"});
+});
+
+test("clustered desktop relay acquires and releases the durable human lease", async()=>{
+  const clock = new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const registry = new CrossDeskDeviceRegistry(":memory:", clock);
+  try {
+    const deviceRegistration = registry.register(
+      registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-27T00:00:00Z"}).token,
+      {platform:"win32",arch:"x64"},
+    );
+    const device = deviceRegistration.device;
+    registry.upsertDesktopProjection(device.deviceId, {
+      nodeId:"node-a", machineId:"machine-a", surfaceId:"desktop-a", title:"Windows",
+      platform:"win32", endpoint:"https://node.example.invalid/relay", token:"relay-secret",
+    });
+    const hub = new DesktopSharingHub({registry});
+    hub.add({id:"remote",deviceId:device.deviceId,machineId:"machine-a",surfaceId:"desktop-a",desktop:fake("win")});
+
+    const first = await hub.relay({desktopId:"remote",op:"takeover",generation:"win",holderId:"human-a"}) as {token:string};
+    expect(first.token).toBe("token-win");
+    clock.advance(20);
+    await hub.relay({desktopId:"remote",op:"heartbeat",generation:"win",token:first.token,holderId:"human-a"});
+    clock.advance(2);
+    expect(() => registry.acquireDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"human-b",kind:"human"})).toThrow("占用");
+    await expect(hub.relay({desktopId:"remote",op:"takeover",generation:"win",holderId:"human-b"})).rejects.toThrow("占用");
+
+    await hub.relay({desktopId:"remote",op:"handback",generation:"win",token:first.token,holderId:"human-a"});
+    const second = await hub.relay({desktopId:"remote",op:"takeover",generation:"win",holderId:"human-b"}) as {token:string};
+    expect(second.token).toBe("token-win");
+    await hub.relay({desktopId:"remote",op:"close",generation:"win"});
+    const third = await hub.relay({desktopId:"remote",op:"takeover",generation:"win",holderId:"human-a"}) as {token:string};
+    expect(third.token).toBe("token-win");
+    await hub.disable();
+    expect(registry.acquireDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"human-c",kind:"human"}).lease.holderId).toBe("human-c");
+  } finally {
+    registry.close();
+  }
+});
+
+test("clustered desktop relay fences input after durable projection revocation", async()=>{
+  const clock = new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const registry = new CrossDeskDeviceRegistry(":memory:", clock);
+  try {
+    const deviceRegistration = registry.register(
+      registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-27T00:00:00Z"}).token,
+      {platform:"linux",arch:"x64"},
+    );
+    const device = deviceRegistration.device;
+    registry.upsertDesktopProjection(device.deviceId, {
+      nodeId:"node-a", machineId:"machine-a", surfaceId:"desktop-a", title:"Linux",
+      platform:"linux", endpoint:"https://node.example.invalid/relay", token:"relay-secret",
+    });
+    const hub = new DesktopSharingHub({registry});
+    hub.add({id:"remote",deviceId:device.deviceId,machineId:"machine-a",surfaceId:"desktop-a",desktop:fake("linux")});
+    const lease = await hub.relay({desktopId:"remote",op:"takeover",generation:"linux",holderId:"human-a"}) as {token:string};
+
+    registry.revoke(device.deviceId);
+    await expect(hub.relay({desktopId:"remote",op:"input",generation:"linux",token:lease.token,
+      value:{type:"text",text:"must-fail"}})).rejects.toThrow("不存在");
+  } finally {
+    registry.close();
+  }
+});
+
+test("projected desktop leases are acquired by the target MAO relay", async () => {
+  const clock = new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const targetRegistry = new CrossDeskDeviceRegistry(":memory:", clock);
+  const sourceRegistry = new CrossDeskDeviceRegistry(":memory:", clock);
+  try {
+    const registration = targetRegistry.register(
+      targetRegistry.issue({clusterId:"cluster-a",expiresAt:"2026-12-27T00:00:00Z"}).token,
+      {platform:"win32",arch:"x64"},
+    );
+    targetRegistry.upsertDesktopProjection(registration.device.deviceId, {
+      nodeId:"target-node", machineId:"machine-a", surfaceId:"desktop-a", title:"Windows",
+      platform:"win32", endpoint:"https://target.example.invalid/api/v1/browser/desktop/relay", token:"target-relay",
+    });
+    const targetHub = new DesktopSharingHub({registry:targetRegistry});
+    targetHub.add({id:"target", deviceId:registration.device.deviceId, machineId:"machine-a", surfaceId:"desktop-a", desktop:fake("win")});
+    const remote = new RemoteDesktop(request => targetHub.relay(request), {
+      accountId:"::mao-desktop", surfaceId:"desktop-a", title:"Windows", platform:"win32",
+      desktopId:"target", holderId:"relay:source-node",
+    });
+    const sourceHub = new DesktopSharingHub({registry:sourceRegistry});
+    sourceHub.add({id:"target", endpoint:"https://target.example.invalid/api/v1/browser/desktop/relay",
+      deviceId:registration.device.deviceId, machineId:"machine-a", surfaceId:"desktop-a", desktop:remote});
+    await remote.enable();
+    const lease = await sourceHub.relay({desktopId:"target",op:"takeover",generation:"win"}) as {token:string};
+    expect(lease.token).toBe("token-win");
+    await expect(targetHub.relay({desktopId:"target",op:"takeover",generation:"win",holderId:"relay:other"})).rejects.toThrow("占用");
+    await sourceHub.relay({desktopId:"target",op:"handback",generation:"win",token:lease.token});
+    await expect(targetHub.relay({desktopId:"target",op:"takeover",generation:"win",holderId:"relay:other"})).resolves.toMatchObject({token:"token-win"});
+  } finally {
+    sourceRegistry.close();
+    targetRegistry.close();
+  }
 });
 
 test("remote HTTP desktop calls reject unsafe endpoints and bind the bearer token", async()=>{

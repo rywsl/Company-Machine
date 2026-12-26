@@ -50,7 +50,7 @@ export async function applicationProvider(source:Source,context:Context):Promise
   check(plan && recipe && recipe.revision===plan.revision && original && safeName(recipe.identity.name)
     && /^sha256:[a-f0-9]{64}$/.test(recipe.contract),"APPLICATION_NOT_APPROVED");
   const probe=structuredClone(recipe.identity);
-  const approved=hash([recipe.revision,recipe.contract,probe,recipe.lookup??null,recipe.enable]);
+  const approved=hash([recipe.revision,recipe.contract,probe,recipe.lookup??null,recipe.enable,recipe.crossdeskApplicationId??null]);
   const enable=structuredClone(recipe.enable);
   function verifySetting(observation:Observation,expected:boolean) {
     if (enable.type==="enable_checkbox")
@@ -77,7 +77,7 @@ export async function applicationProvider(source:Source,context:Context):Promise
     if (closed || !target || target.sourceGeneration!==original!.sourceGeneration ||
         epoch!==target.authorityEpoch) return "unavailable";
     const live=host.resolve(scope,source);
-    if (!live || hash([live.revision,live.contract,live.identity,live.lookup??null,live.enable])!==approved) return "revoked";
+    if (!live || hash([live.revision,live.contract,live.identity,live.lookup??null,live.enable,live.crossdeskApplicationId??null])!==approved) return "revoked";
     const result=await timed(live.authorize(step,target),4000);
     const after=desktop.source();
     return !closed && after?.sourceGeneration===target.sourceGeneration && after.authorityEpoch===epoch ? result : "unavailable";

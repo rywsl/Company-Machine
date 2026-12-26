@@ -1,8 +1,11 @@
 import type { BrowserInput } from "./managed-browser";
 import { desktopPlatformTitle, type DesktopControl, type DesktopFrame, type DesktopTab } from "./crossdesk-local";
+import { CrossDeskApplicationCatalog } from "./crossdesk-application-catalog";
+import type { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 
 export type DesktopRegistration = {
   id:string;
+  deviceId?:string;
   nodeId?:string;
   machineId?:string;
   surfaceId?:string;
@@ -20,6 +23,7 @@ export type RemoteDesktopRegistration = Omit<DesktopRegistration,"desktop"> & {
   connectionEpoch?:number;
 };
 export type DesktopProjectionSyncResult = { added:string[]; updated:string[]; removed:string[]; failed:Array<{id:string;message:string}> };
+type ClusterLease = { deviceId:string; machineId:string; surfaceId:string; holderId:string; epoch:number; token:string; expiresAt:string };
 
 /**
  * Routes a workbench desktop target to one local or remote CrossDesk control.
@@ -33,6 +37,9 @@ export class DesktopSharingHub implements DesktopControl {
   private readonly unsubs = new Map<string,()=>void>();
   private readonly projected = new Set<string>();
   private readonly projectedConfig = new Map<string,string>();
+  private readonly clusterLeases = new Map<string,ClusterLease>();
+
+  constructor(private readonly clusterLeaseOptions: { registry?: CrossDeskDeviceRegistry; deviceId?: string } = {}) {}
 
   add(registration:DesktopRegistration) {
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(registration.id)) throw new Error("桌面登记标识无效");
@@ -63,6 +70,7 @@ export class DesktopSharingHub implements DesktopControl {
       platform:registration.platform??"unknown",
       desktopId:registration.id,
       connectionEpoch:registration.connectionEpoch,
+      holderId:`relay:${registration.nodeId??registration.id}`,
     });
     this.add({...registration,desktop});
     return desktop;
@@ -72,6 +80,7 @@ export class DesktopSharingHub implements DesktopControl {
     const registration = this.entries.get(id);
     if (!registration) return false;
     registration.desktop.disable().catch(()=>undefined);
+    this.releaseClusterLease(id);
     this.entries.delete(id);
     this.unsubs.delete(id);
     this.projected.delete(id);
@@ -81,13 +90,34 @@ export class DesktopSharingHub implements DesktopControl {
     return true;
   }
 
+  private releaseClusterLease(targetId:string) {
+    const lease = this.clusterLeases.get(targetId);
+    const registry = this.clusterLeaseOptions.registry;
+    if (!lease || !registry) {
+      this.clusterLeases.delete(targetId);
+      return;
+    }
+    try {
+      registry.releaseDesktopLease(lease.deviceId, {
+        machineId: lease.machineId,
+        surfaceId: lease.surfaceId,
+        holderId: lease.holderId,
+        epoch: lease.epoch,
+        token: lease.token,
+      });
+    } catch {
+      // Expiry, revocation, or a newer epoch already fences this relay.
+    }
+    this.clusterLeases.delete(targetId);
+  }
+
   /** Reconcile authenticated desktop projections received from a trusted cluster source. */
   syncRemotes(registrations:ReadonlyArray<RemoteDesktopRegistration & {status?:"active"|"revoked"}>):DesktopProjectionSyncResult {
     const result:DesktopProjectionSyncResult={added:[],updated:[],removed:[],failed:[]};
     const desired=new Map(registrations.filter(item=>item.status!=="revoked").map(item=>[item.id,item]));
     for (const [id,registration] of desired) {
       const existing=this.entries.get(id);
-      const config=JSON.stringify({endpoint:registration.endpoint,token:registration.token,nodeId:registration.nodeId,machineId:registration.machineId,
+      const config=JSON.stringify({deviceId:registration.deviceId,endpoint:registration.endpoint,token:registration.token,nodeId:registration.nodeId,machineId:registration.machineId,
         surfaceId:registration.surfaceId,title:registration.title,platform:registration.platform,accountId:registration.accountId,connectionEpoch:registration.connectionEpoch});
       if (existing && !this.projected.has(id)) {
         result.failed.push({id,message:"桌面登记标识已被本地或静态远端占用"});
@@ -138,6 +168,43 @@ export class DesktopSharingHub implements DesktopControl {
     if (!registration) throw new Error("桌面目标不存在");
     const desktop=registration.desktop;
     const op=request.op;
+    const holderId = typeof request.holderId === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(request.holderId)
+      ? request.holderId : `relay:${id}`;
+    const registry = this.clusterLeaseOptions.registry;
+    const deviceId = registration.deviceId ?? (id === "local" ? this.clusterLeaseOptions.deviceId : undefined);
+    const machineId = registration.machineId;
+    const surfaceId = registration.surfaceId ?? id;
+    const acquireClusterLease = () => {
+      // A projected desktop belongs to another MAO process. Its target relay
+      // owns the target registry and must acquire the durable lease there.
+      // Claiming it against this node's registry would either fail because the
+      // device is absent or create a second, stale lease when registries share
+      // storage. Local/static registrations continue to use this registry.
+      if (registration.endpoint || !registry || !deviceId || !machineId || !surfaceId || !registry.get(deviceId)) return undefined;
+      const grant = registry.acquireDesktopLease(deviceId,{machineId,surfaceId,holderId,kind:"human"});
+      const lease:ClusterLease = {
+        deviceId,
+        machineId,
+        surfaceId,
+        holderId,
+        epoch: grant.lease.epoch,
+        token: grant.token,
+        expiresAt: grant.lease.expiresAt,
+      };
+      this.clusterLeases.set(id,lease);
+      return lease;
+    };
+    const renewClusterLease = () => {
+      if (registration.endpoint) return;
+      const lease = this.clusterLeases.get(id);
+      if (!lease || !registry) return;
+      const next = registry.renewDesktopLease(lease.deviceId,{machineId:lease.machineId,surfaceId:lease.surfaceId,holderId:lease.holderId,epoch:lease.epoch,token:lease.token});
+      lease.expiresAt = next.expiresAt;
+    };
+    // Keep cluster fencing in the same target-side relay path as memory control.
+    // A registered target cannot accept a write when its durable projection lease
+    // is missing, expired, replaced or owned by another MAO process.
+    const releaseOnFailure = () => this.releaseClusterLease(id);
     const tab=desktop.tab();
     if (op==="bind") {
       if (!tab) throw new Error("桌面未启用");
@@ -150,19 +217,43 @@ export class DesktopSharingHub implements DesktopControl {
       const frame=await desktop.frame();
       return {generation:frame.generation,width:frame.width,height:frame.height,frame:frame.frame,pixels:Buffer.from(frame.pixels).toString("base64")};
     }
-    if (op==="takeover") return desktop.claim(tab.accountId,tab.id,async()=>true);
-    if (op==="heartbeat") { desktop.renew(tab.accountId,tab.id,String(request.token??"")); return {}; }
+    if (op==="application.catalog" || op==="application.call") {
+      const catalog = desktop.applicationCatalog;
+      if (!catalog || typeof request.applicationId !== "string") throw new Error("远端应用 MCP 不可用");
+      if (op === "application.catalog") return await catalog.discover(request.applicationId);
+      if (typeof request.tool !== "string" || !request.input || typeof request.input !== "object" || Array.isArray(request.input)
+        || typeof request.applicationRevision !== "string" || typeof request.applicationGeneration !== "string") throw new Error("远端应用调用无效");
+      return await catalog.callTool(request.applicationId, request.tool, request.input as Record<string, unknown>, request.applicationRevision,
+        request.applicationGeneration, typeof request.requestId === "string" ? request.requestId : undefined);
+    }
+    if (op==="takeover") {
+      let lease:ClusterLease|undefined;
+      try {
+        lease = acquireClusterLease();
+        const result = await desktop.claim(tab.accountId,tab.id,async()=>true);
+        return result;
+      } catch (error) {
+        if (lease) releaseOnFailure();
+        throw error;
+      }
+    }
+    if (op==="heartbeat") {
+      try { renewClusterLease(); desktop.renew(tab.accountId,tab.id,String(request.token??"")); return {}; }
+      catch (error) { releaseOnFailure(); throw error; }
+    }
     if (op==="pause"||op==="clear"||op==="handback") {
-      await desktop.finishControl(tab.accountId,tab.id,String(request.token??""),op,async()=>true); return {};
+      try { await desktop.finishControl(tab.accountId,tab.id,String(request.token??""),op,async()=>true); return {}; }
+      finally { releaseOnFailure(); }
     }
     if (op==="input") {
       const value=request.value;
       if (!value || typeof value!=="object" || Array.isArray(value)) throw new Error("桌面输入无效");
       const frame=await desktop.frame();
       if (request.frame!==undefined && Number(request.frame)!==frame.frame) throw new Error("桌面观察已过期");
-      return {result:await desktop.input(tab.accountId,tab.id,String(request.token??""),value as BrowserInput,async()=>true)};
+      try { renewClusterLease(); return {result:await desktop.input(tab.accountId,tab.id,String(request.token??""),value as BrowserInput,async()=>true)}; }
+      catch (error) { releaseOnFailure(); throw error; }
     }
-    if (op==="close") return {};
+    if (op==="close") { releaseOnFailure(); return {}; }
     throw new Error("桌面操作不支持");
   }
 
@@ -209,6 +300,7 @@ export class DesktopSharingHub implements DesktopControl {
   }
   async disable(failed?:boolean) {
     await Promise.allSettled(this.list().map(({desktop}) => desktop.disable(failed)));
+    for (const id of [...this.clusterLeases.keys()]) this.releaseClusterLease(id);
   }
 }
 
@@ -237,10 +329,16 @@ export class RemoteDesktop implements DesktopControl {
   private token?:string;
   private changed=()=>{};
   private frameCache?:DesktopFrame;
-  constructor(private readonly call:RemoteDesktopCall, private readonly descriptor:{accountId:string;surfaceId:string;title:string;platform:string;desktopId?:string;connectionEpoch?:number}) {}
+  readonly applicationCatalog: CrossDeskApplicationCatalog;
+  constructor(private readonly call:RemoteDesktopCall, private readonly descriptor:{accountId:string;surfaceId:string;title:string;platform:string;desktopId?:string;connectionEpoch?:number;holderId?:string}) {
+    this.applicationCatalog = new CrossDeskApplicationCatalog(async (op, args) => {
+      if (this.mode !== "watch" || !this.generation) throw new Error("远端应用 MCP 不可用");
+      return this.request({ op, generation:this.generation, ...args });
+    });
+  }
   private connectionEpoch=0;
   private request(request:Record<string,unknown>) {
-    return this.call({...request,...(this.descriptor.desktopId ? {desktopId:this.descriptor.desktopId} : {}),...(this.connectionEpoch ? {connectionEpoch:this.connectionEpoch} : {})});
+    return this.call({...request,...(this.descriptor.desktopId ? {desktopId:this.descriptor.desktopId} : {}),...(this.descriptor.holderId ? {holderId:this.descriptor.holderId} : {}),...(this.connectionEpoch ? {connectionEpoch:this.connectionEpoch} : {})});
   }
   private fail() {
     this.token=undefined; this.generation=""; this.mode="failed"; this.frameCache=undefined; this.changed();

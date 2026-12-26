@@ -30,6 +30,7 @@ export type DesktopControl = {
   renew(account:string,tab:string,token:string):void;
   finishControl(account:string,tab:string,token:string,mode:"pause"|"clear"|"handback",current?:()=>Promise<boolean>):Promise<void>;
   input(account:string,tab:string,token:string,value:BrowserInput,current:()=>Promise<boolean>):Promise<unknown>;
+  applicationCatalog?: CrossDeskApplicationCatalog;
   relay?(request:Record<string,unknown>):Promise<Record<string,unknown>>;
   enable():Promise<void>;
   disable(failed?:boolean):Promise<void>;
@@ -171,6 +172,10 @@ export class LocalDesktop {
   private runtimeLifecycleHook?: RuntimeLifecycleHook;
   private runtimeLifecycleStarted = false;
   private deviceLease?: DeviceLease;
+  readonly applicationCatalog = new CrossDeskApplicationCatalog(async (op, args) => this.serial(async () => {
+    if (this.mode !== "watch" || this.handoff || this.token || this.agent) throw unavailable();
+    return await this.send(op, args) as unknown as Record<string, unknown>;
+  }));
   constructor(private release: Pick<CrossDeskRelease,"enable"|"disable">,
     private launch = startCrossDesk, private clock: Clock = new SystemClock()) {}
 
@@ -204,10 +209,6 @@ export class LocalDesktop {
     operate<T>(generation:string, authority:number, action:()=>Promise<T>):Promise<T>;
   } {
     this.agentAllowed = true;
-    const applicationCatalog = new CrossDeskApplicationCatalog(async (op, args) => this.serial(async () => {
-      if (this.mode !== "watch" || this.handoff || this.token || this.agent) throw unavailable();
-      return await this.send(op, args) as unknown as Record<string, unknown>;
-    }));
     return {
       source: () => this.mode === "watch" && !this.handoff && this.tab() ? {
         surfaceId:"desktop.local", sourceGeneration:this.generation, controlDomain:"desktop.local", authorityEpoch:this.authority,
@@ -230,7 +231,7 @@ export class LocalDesktop {
         if (generation!==this.generation || epoch!==this.authority) throw unavailable();
         return result;
       }),
-      applicationCatalog,
+      applicationCatalog:this.applicationCatalog,
     };
   }
 
