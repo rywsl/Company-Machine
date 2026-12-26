@@ -54,7 +54,7 @@
 
 ## 7. 验收测试
 
-- 验收：`backend/tests/test-windows.test.ts#Windows test processes hide console windows while the CrossDesk target remains visible`
+- 验收：`backend/tests/test-windows.test.ts#Windows test processes hide console windows including CrossDesk fixtures`
 - 验收：`backend/tests/test-windows.test.ts#test sources cannot spawn Node child processes without an explicit hidden-console option`
 - 验收：`backend/tests/test-windows.test.ts#standalone test helpers hide nested Bun launches outside the test preload`
 - 验收：`backend/tests/test-windows.test.ts#Bun acceptance uses exact repository-relative files and cannot select output copies`

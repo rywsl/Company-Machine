@@ -190,11 +190,11 @@ declare const Bun: {
   Glob: new (pattern: string) => { match(path: string): boolean; scanSync(root: string): Iterable<string> };
   YAML: { parse(source: string): unknown; stringify(value: unknown): string };
   spawnSync(argv: string[], options?: { cwd?: string; stdin?: "ignore" | Uint8Array; stdout?: "pipe" | "inherit"; stderr?: "pipe" | "inherit" | "ignore";
-    env?: Record<string, string | undefined>; timeout?: number }): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };
+    env?: Record<string, string | undefined>; timeout?: number; windowsHide?: boolean }): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };
   spawn(argv: string[], options: {
     cwd?: string; env?: Record<string, string | undefined>;
     stdout?: "pipe" | "ignore" | "inherit"; stderr?: "pipe" | "ignore" | "inherit"; stdin?: "pipe" | "ignore" | "inherit";
-    timeout?: number;
+    timeout?: number; windowsHide?: boolean;
   }): {
     stdout: ReadableStream<Uint8Array>; stderr: ReadableStream<Uint8Array>;
     stdin?: { write(value: string | Uint8Array): number; flush(): number | Promise<number>; end(): void };

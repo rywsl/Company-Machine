@@ -1,0 +1,33 @@
+// Runtime responsibility policy. The host supplies the authenticated author
+// frame and context state. Script output never supplies an actor or context.
+module script_responsibility.
+@input rel frame(release: string, entry: string, origin: string).
+@input rel authored(origin: string, release: string, entry: string, role: string, actor: string, context: string).
+@input rel context_state(mode: string).
+@input rel business_foreman(actor: string, context: string).
+@input rel phase(event: string).
+@input rel assessed(action: string).
+
+rel inside(action: string).
+inside("retry").
+inside("verify").
+inside("retry_script").
+inside("verify_repair").
+
+rel boundary(state: string, trigger: string).
+boundary("inside", A) :- assessed(A), inside(A).
+boundary("exit", A) :- assessed(A), !inside(A).
+
+rel author(role: string, actor: string, context: string).
+author(R, A, C) :- frame(V, E, O), authored(O, V, E, R, A, C).
+
+rel usable(mode: string).
+usable("resume").
+usable("rebuild").
+
+rel responsibility(role: string, actor: string, context: string, dispatch: string).
+responsibility(R, A, C, "script") :- boundary("inside", _), author(R, A, C), phase("initial").
+responsibility(R, A, C, M) :- boundary("exit", _), author(R, A, C), context_state(M), usable(M), phase("initial").
+responsibility("foreman", F, K, "escalate") :- boundary("exit", _), author("operator", _, _), business_foreman(F, K), context_state("unavailable"), phase("initial").
+responsibility("foreman", F, K, "foreman_inbox") :- boundary("exit", _), author("foreman", F, _), business_foreman(F, K), context_state("unavailable"), phase("initial").
+responsibility("foreman", F, K, "contain") :- boundary("exit", _), business_foreman(F, K), phase("contain").

@@ -36,6 +36,8 @@
 - 实现：`backend/src/operator-program.ts#OperatorProgram`
 - 实现：`backend/src/script-boundary.ts#compileScriptBoundary`
 - 实现：`backend/src/script-boundary.ts#decideScriptExit`
+- 实现：`backend/src/script-responsibility.ts#compileScriptResponsibility`
+- 实现：`backend/src/script-responsibility.ts#scriptResponsibility`
 - 实现：`backend/src/author-repair.ts#dispatchAuthorRepair`
 - 实现：`backend/src/machine-supervision.ts#scriptExitWrites`
 - 实现：`backend/src/machine-supervision.ts#recoverLocalRepairs`
@@ -161,6 +163,8 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 托管程序默认边界由 [MRL 规则](../mrl/machine/script-boundary.mrl) 和独立宿主合同共同决定。对来源、触发类型和两类剩余次数的 48 种组合校验唯一结果。来源未确认、策略版本变动或回执未决，均不允许自动继续。运行前和处理结果时复查未决调用。脚本报告的等待原因仅有 rate_limit、timeout、temporary_unavailable 和 dependency_unavailable 可自动退避，单次提示超过 15 分钟则交由责任方处理。累计两次介入后再次越界交厂长复核，变换错误名不会清空同一尝试的介入计数。
 
+责任策略入口单独编译 [MRL 规则](../mrl/machine/responsibility.mrl)，为脚本边界提供 authored、context_state、phase 和 assessed 的责任求值。它目前作为独立验证入口，不替换既有 48 格脚本边界表。编译时验证 Operator 编写、作者上下文不可用升级厂长和 Foreman 编写三条代表路径，运行求值要求恰好一个边界和一个责任主体。
+
 程序断点、越界事件和维修义务在同一事务登记。当前编写尝试可在 300 秒内提交修订。其他本业务编写上下文按修订追溯。发现跨业务编写来源时由当前业务厂长核实。未决回执只待核对。超期从工位升级厂长，厂长超期后转隔离复查，定时检查不反复发送新消息。业务完成不直接清偿缺陷。核销当前尝试提交的替代修订须在复查时有不同尝试、相同工位和入口、改变的代码、受管程序成功及业务验收产生的独立晋升证据。诊断数据不包含原作者的私有脚本输入或检查点。
 
 同业务其他尝试的脚本故障先回原工位。领取事务按编写上下文互斥，核对工位、业务、运行、尝试、绑定、当前授权和完整源文件。使用 rebuild 新建专用维修会话，独立请求目录只允许提交同一入口的候选修订或报告无法解决。不会向维修会话挂载采用方物料、原登录、生产邮箱或 Machine 授权。原生 Harness 仍有其宿主权限。原作者绑定失效或受托远端无法在当前主机还原时直接升级，拒绝自动改用其他工位或本地登录。领取后 30 秒内启动，维修与独立验证各至多 300 秒，受最初 900 秒总限约束。无法解决、迟到和失效分别登记，校验旧代次不能发布。候选修订和验证事件原子登记，历史生产状态保持不变。
@@ -216,6 +220,7 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 - 验收：`backend/tests/operator-program-delivery.test.ts#Operator dispatch exposes Inside services without MCU and preserves the Machine delivery gate on both stores`
 
 - 验收：`backend/tests/machine-proof.test.ts#the shipped Lean decision table is exactly the one evaluated and dispatched by MAO`
+- 验收：`backend/tests/machine-proof.test.ts#script responsibility routes authored, unavailable and Foreman-owned paths`
 - 验收：`backend/tests/operator-program.test.ts#an independent promoted trial discharges only the matching script repair on both stores`
 
 - 验收：`backend/tests/operator-program.test.ts#managed script decisions cover every frame and reject missing, overlapping and unsafe branches`

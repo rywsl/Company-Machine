@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { buildRuleProgram } from "../mrl/rules";
 import { scriptBoundary } from "../src/script-boundary";
+import { compileScriptResponsibility, scriptResponsibility } from "../src/script-responsibility";
 
 // Derive the domain separately so deleting an input from the runtime breaks the proof binding.
 function exportDecisions() {
@@ -47,6 +48,24 @@ test("the shipped Lean decision table is exactly the one evaluated and dispatche
   });
   expect(rejected.exitCode).not.toBe(0);
   expect(new TextDecoder().decode(rejected.stdout)).toContain("Trigger.unknown");
+});
+
+test("script responsibility routes authored, unavailable and Foreman-owned paths", () => {
+  const text = readFileSync("spec/mrl/machine/responsibility.mrl", "utf8");
+  const policy = compileScriptResponsibility(text.replaceAll("\r\n", "\n"));
+  expect(policy.revision).toBe(scriptResponsibility.revision);
+  const base = {
+    release: "release-1", entry: "main.ts", origin: "origin-1",
+    businessForeman: { actor: "foreman-1", context: "business-1" }, phase: "initial", assessed: "publish",
+  };
+  expect(policy.decide({ ...base, authored: { role: "operator", actor: "operator-1", context: "ctx-1" }, contextState: "resume" }))
+    .toMatchObject({ boundary: "exit", role: "operator", actor: "operator-1", context: "ctx-1", dispatch: "resume" });
+  expect(policy.decide({ ...base, authored: { role: "operator", actor: "operator-1", context: "ctx-1" }, contextState: "unavailable" }))
+    .toMatchObject({ role: "foreman", actor: "foreman-1", context: "business-1", dispatch: "escalate" });
+  expect(policy.decide({ ...base, authored: { role: "foreman", actor: "foreman-1", context: "ctx-foreman" }, contextState: "unavailable" }))
+    .toMatchObject({ role: "foreman", actor: "foreman-1", context: "business-1", dispatch: "foreman_inbox" });
+  expect(() => policy.decide({ ...base, authored: { role: "guest", actor: "guest-1", context: "ctx" }, contextState: "resume" }))
+    .toThrow("SCRIPT_RESPONSIBILITY_INVALID_FRAME");
 });
 
 import { compileResidentPolicy } from "../src/machine-lifecycle";
