@@ -108,7 +108,16 @@ export class InductiveKernel {
         error("MRL-IND-DUP", `duplicate constructor ${item.name}`);
       }
       names.add(item.name);
-      for (const field of item.fields) this.validateField(field, declaration.name);
+      const fieldNames = new Set<string>();
+      for (const field of item.fields) {
+        if (field.name !== undefined) {
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(field.name) || fieldNames.has(field.name)) {
+            error("MRL-IND-FIELD", `field name ${field.name} in ${item.name} is invalid or duplicated`);
+          }
+          fieldNames.add(field.name);
+        }
+        this.validateField(field, declaration.name);
+      }
     }
     this.declarations.set(declaration.name, declaration);
     for (const item of declaration.constructors) this.constructors.set(item.name, { declaration, constructor: item });

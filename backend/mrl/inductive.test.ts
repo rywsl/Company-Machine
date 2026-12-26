@@ -93,6 +93,13 @@ test("inductive declarations reject unknown and non-type field declarations", ()
     name: "BadValue",
     constructors: [{ name: "bad", fields: [{ type: parseDependentTerm("zero") }] }],
   }]))).toBe("MRL-IND-FIELD");
+  expect(codeOf(() => new InductiveKernel([{
+    name: "BadFieldName",
+    constructors: [{ name: "bad", fields: [
+      { name: "value", type: parseDependentTerm("Nat") },
+      { name: "value", type: parseDependentTerm("Nat") },
+    ] }],
+  }]))).toBe("MRL-IND-FIELD");
 });
 
 test("match and induction use nested bounded pattern coverage", () => {
