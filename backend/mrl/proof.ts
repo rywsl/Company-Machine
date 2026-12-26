@@ -60,7 +60,7 @@ export function proveClosedLoop(program: RuleProgram, facts: Record<string, Row[
   // Previously an out-of-range or empty key silently collapsed every row to
   // the same JSON key, allowing an ambiguous policy to appear unique.
   if (!validColumns(keyColumns)) add("MRL-PROOF-KEY-INVALID", "failed", "responsibility key columns must be non-empty non-negative integers", responsibilityRelation);
-  if (!validColumns(decisionKeyColumns)) add("MRL-PROOF-KEY-INVALID", "decision key columns must be non-empty non-negative integers", decisionRelation);
+  if (!validColumns(decisionKeyColumns)) add("MRL-PROOF-KEY-INVALID", "failed", "decision key columns must be non-empty non-negative integers", decisionRelation);
   for (const [name, index] of [[decisionRelation, actionColumn], [decisionRelation, stageColumn], [decisionRelation, deadlineColumn]] as const) {
     if (!Number.isSafeInteger(index) || index < 0) add("MRL-PROOF-KEY-INVALID", "failed", `${name} decision columns must be non-negative integers`, name);
   }
