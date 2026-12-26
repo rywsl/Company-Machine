@@ -1181,8 +1181,9 @@ export class AsyncOperatorCoordinator {
         active: async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id,claimId)});
       const calls = operatorMachines(this.options.authoredMachines, store, unit, claimed, claimId,
         async () => !signal.aborted && await store.ownsUnitRunClaim(unitRunId, claimId),
-        (event, data) => store.appendEvent(event, data), this.options.machineDevelopment && machineWorkspace ? {
-          service: this.options.machineDevelopment, workspace: { root: machineWorkspace, container: !local, target: local ? undefined : machineWorkspaceTarget },
+        (event, data) => store.appendEvent(event, data), this.options.machineDevelopment ? {
+          service: this.options.machineDevelopment,
+          ...(machineWorkspace && { workspace: { root: machineWorkspace, container: !local, target: local ? undefined : machineWorkspaceTarget } }),
         } : undefined,
         async ({ machine, caller, result, products }) => {
           const refs = await store.recordMachineOutputs({ machineId: machine.id, operatorId: caller.unitId, runId: caller.runId,
@@ -1454,8 +1455,9 @@ export class AsyncOperatorCoordinator {
       {
         const calls = operatorMachines(this.options.authoredMachines, store, unit, claimed, claimId,
           async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId),
-          (event, data) => store.appendEvent(event, data), this.options.machineDevelopment && machineWorkspace ? {
-            service: this.options.machineDevelopment, workspace: { root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined },
+          (event, data) => store.appendEvent(event, data), this.options.machineDevelopment ? {
+            service: this.options.machineDevelopment,
+            ...(machineWorkspace && { workspace: { root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined } }),
           } : undefined,
           async ({ machine, caller, result, products }) => {
             const refs = await store.recordMachineOutputs({ machineId: machine.id, operatorId: caller.unitId, runId: caller.runId,

@@ -247,7 +247,7 @@ export function operatorMachines(
   runtime: AuthoredMachineRuntime | undefined, store: SqliteStore | AsyncBusinessStore, unit: BusinessUnit,
   attempt: UnitRun, ownerToken: string, active: () => boolean | Promise<boolean>,
   log: (event: string, data: Record<string, unknown>) => unknown,
-  development?: { service: MachineDevelopment; workspace: MachineWorkspace },
+  development?: { service: MachineDevelopment; workspace?: MachineWorkspace },
   recordProducts?: (input: { machine: BusinessUnit; caller: AuthoredMachineCaller; requestId: string; result: AuthoredMachineResult; products: MachineProductDraft[] }) => Promise<void> | void,
   researchBrowser?: ResearchBrowserRuntime, task?: OperatorTaskContext, a2a?: A2AClient,
 ) {
@@ -318,7 +318,7 @@ export function operatorMachines(
       return result;
     }
     if (machineDevelopmentOperations.has(op)) {
-      if (!development) throw new FactoryError("MACHINE_DEVELOPMENT_FORBIDDEN", "此工位没有 Machine 开发工作区");
+      if (!development?.workspace) throw new FactoryError("MACHINE_DEVELOPMENT_FORBIDDEN", "此工位没有 Machine 开发工作区");
       if (!isMachineDevelopmentRead(op) && op !== "machine.dev.checkout") {
         await log("operator.machine.development.started", { ...eventScope, tool: op });
       }

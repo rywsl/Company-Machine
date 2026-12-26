@@ -336,7 +336,7 @@ export class OperatorCoordinator {
     const store = this.options.store;
     const active = () => !this.closed && !this.cancelledRuns.has(attempt.runId) && store.getUnitRunOwnerToken(attempt.id) === ownerToken
       && store.getUnitRun(attempt.runId, attempt.id)?.status === "running" && !store.unitSecretRestartPending(attempt.id, ownerToken);
-    const development = this.options.machineDevelopment && workspace ? { service: this.options.machineDevelopment, workspace } : undefined;
+    const development = this.options.machineDevelopment ? { service: this.options.machineDevelopment, ...(workspace && { workspace }) } : undefined;
     return operatorMachines(this.options.authoredMachines, store, unit, attempt, ownerToken, active, (event, data) => this.options.events.publish(event, data), development,
       async ({ machine, caller, result, products }) => {
         const refs = store.recordMachineOutputs({
