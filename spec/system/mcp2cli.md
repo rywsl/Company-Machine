@@ -34,7 +34,8 @@
 
 - 验收：`backend/tests/mcp2cli-ledger.test.ts#claim contention returns a classified lease conflict and preserves one active winner`
 - 验收：`backend/tests/mcp2cli-ledger.test.ts#event sequence preserves causal order when timestamps are identical`
-- 验收：`backend/tests/inside-capabilities.test.ts#external application loop records CrossDesk configuration, MCP production, repair fallback and MCP resume`\n- 验收：`backend/tests/external-app-process.test.ts#independent external app process closes CrossDesk to MCP and reconciles a lost reply`
+- 验收：`backend/tests/inside-capabilities.test.ts#external application loop records CrossDesk configuration, MCP production, repair fallback and MCP resume`
+- 验收：`backend/tests/external-app-process.test.ts#independent external app process closes CrossDesk to MCP and reconciles a lost reply`
 
 ## 8. 错误示范与正确示范
 
@@ -43,4 +44,5 @@
 ## 9. 风险与注意事项
 
 当前 hardening 已覆盖并发竞争、状态转换事务、事件因果序号、schema version 和对账证据摘要、独立外部应用进程的断连对账验收。
+
 
