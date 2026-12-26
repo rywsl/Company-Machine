@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { FactoryError } from "./legacy/errors";
 
 /** The optional proof toolchain is intentionally versioned independently from Bun. */
@@ -107,19 +107,24 @@ async function extract(archive: string, destination: string, format: Asset["arch
   const command = format === "zip" ? ["tar", "-xf", archive, "-C", destination] : ["tar", "-xzf", archive, "-C", destination];
   const child = Bun.spawn(command, { cwd: destination, stdin: "ignore", stdout: "ignore", stderr: "pipe", signal,
     ...(process.platform === "win32" ? { windowsHide: true } : {}) });
+  const stderr = child.stderr ? await new Response(child.stderr).text() : "";
   const code = await child.exited;
-  if (code !== 0) fail("无法解包 Lean 工具链发行包");
+  if (code !== 0) fail(`无法解包 Lean 工具链发行包${stderr.trim() ? `: ${stderr.trim().slice(0, 240)}` : ""}`);
 }
 
 export async function enableLeanRuntime(options: LeanRuntimeEnableOptions): Promise<LeanRuntimeStatus> {
-  const root = options.root;
+  const root = resolve(options.root);
   const asset = leanRuntimeAsset();
   if (!asset) return { state: "blocked", root, platform: `${process.platform}/${process.arch}`, reason: "当前平台没有固定的 Lean 工具链资产" };
   const signal = options.signal ?? new AbortController().signal;
   signal.throwIfAborted();
   const fetcher = options.fetcher ?? fetch;
   await mkdir(root, { recursive: true, mode: 0o700 });
-  const response = await fetcher(asset.url, { redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]) });
+  const response = await fetcher(asset.url, { redirect: "follow", signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]) });
+  const finalHost = new URL(response.url || asset.url).hostname.toLowerCase();
+  if (!["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"].includes(finalHost)) {
+    fail("Lean 工具链下载重定向到了未授权域名");
+  }
   if (!response.ok || !response.body) fail("Lean 工具链下载失败");
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (checkedDigest(bytes) !== asset.sha256) fail("Lean 工具链摘要校验失败");
@@ -129,19 +134,26 @@ export async function enableLeanRuntime(options: LeanRuntimeEnableOptions): Prom
     const archive = join(staging, asset.archive === "zip" ? "elan.zip" : "elan.tar.gz");
     await writeFile(archive, bytes, { mode: 0o600 });
     await extract(archive, staging, asset.archive, signal);
-    const source = join(staging, asset.executable);
-    if (!(await exists(source))) fail("Lean 工具链发行包缺少 elan 可执行文件");
-    const target = executable(root);
-    await copyFile(source, target);
-    if (process.platform !== "win32") await chmod(target, 0o700);
     const run = options.run ?? runCommand;
-    const version = await run([target, "--version"], { stdout: "pipe", stderr: "pipe", stdin: "ignore", ...(process.platform === "win32" ? { windowsHide: true } : {}) });
-    if (version.exitCode !== 0 || !new TextDecoder().decode(version.stdout).includes(elanVersion)) fail("elan 自检失败");
     const home = join(root, "elan-home");
     await mkdir(home, { recursive: true, mode: 0o700 });
     const elanEnv = { ...process.env, ELAN_HOME: home };
+    const source = join(staging, asset.executable);
+    if (!(await exists(source))) fail("Lean 工具链发行包缺少 elan-init 安装器");
+    const installer = await run([source, "-y", "--no-modify-path", "--default-toolchain", "none"], {
+      env: elanEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore",
+      ...(process.platform === "win32" ? { windowsHide: true } : {}),
+    });
+    if (installer.exitCode !== 0) fail("elan 安装器执行失败");
+    const target = join(home, "bin", process.platform === "win32" ? "elan.exe" : "elan");
+    if (!(await exists(target))) fail("elan 安装器没有生成可执行文件");
+    if (process.platform !== "win32") await chmod(target, 0o700);
+    const version = await run([target, "--version"], { env: elanEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore", ...(process.platform === "win32" ? { windowsHide: true } : {}) });
+    if (version.exitCode !== 0 || !new TextDecoder().decode(version.stdout).includes(elanVersion)) fail("elan 自检失败");
     const install = await run([target, "toolchain", "install", leanToolchain], { env: elanEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore", ...(process.platform === "win32" ? { windowsHide: true } : {}) });
     if (install.exitCode !== 0) fail("Lean 工具链安装失败");
+    const selected = await run([target, "default", leanToolchain], { env: elanEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore", ...(process.platform === "win32" ? { windowsHide: true } : {}) });
+    if (selected.exitCode !== 0) fail("Lean 工具链默认选择失败");
     const located = await run([target, "which", "lean"], { env: elanEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore", ...(process.platform === "win32" ? { windowsHide: true } : {}) });
     if (located.exitCode !== 0) fail("Lean 工具链缺少 lean 可执行文件");
     const lean = new TextDecoder().decode(located.stdout).trim();
