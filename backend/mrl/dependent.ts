@@ -11,7 +11,7 @@ import { MrlKernelError } from "./kernel";
 
 export type DTerm =
   | { kind: "var"; name: string }
-  | { kind: "sort"; level: 0 | 1 }
+  | { kind: "sort"; level: number }
   | { kind: "pi"; param: string; paramType: DTerm; body: DTerm }
   | { kind: "lam"; param: string; paramType: DTerm; body: DTerm }
   | { kind: "app"; fn: DTerm; arg: DTerm }
@@ -24,7 +24,7 @@ const depError = (code: string, message: string): never => {
   throw new MrlKernelError(code, message);
 };
 
-const sort = (level: 0 | 1): DTerm => ({ kind: "sort", level });
+const sort = (level: number): DTerm => ({ kind: "sort", level });
 const variable = (name: string): DTerm => ({ kind: "var", name });
 
 export const dependentPrelude: DependentGlobals = new Map<string, DTerm>([
@@ -95,7 +95,7 @@ class Parser {
       return value;
     }
     if (token === "Type0" || token === "Type") return sort(0);
-    if (token === "Type1") return sort(1);
+    if (/^Type[0-9]+$/.test(token)) return sort(Number(token.slice(4)));
     return variable(token);
   }
 }
@@ -164,7 +164,7 @@ export function dependentEqual(left: DTerm, right: DTerm): boolean {
   return JSON.stringify(normalizeDependent(left)) === JSON.stringify(normalizeDependent(right));
 }
 
-function typeLevel(term: DTerm, context: DependentContext, globals: DependentGlobals): 0 | 1 {
+function typeLevel(term: DTerm, context: DependentContext, globals: DependentGlobals): number {
   const inferred = inferDependentType(term, context, globals);
   const normalized = normalizeDependent(inferred);
   if (normalized.kind !== "sort") return depError("MRL-DEP-TYPE", "expected a universe-valued type");
@@ -173,8 +173,8 @@ function typeLevel(term: DTerm, context: DependentContext, globals: DependentGlo
 
 export function inferDependentType(term: DTerm, context: DependentContext = new Map(), globals: DependentGlobals = dependentPrelude): DTerm {
   if (term.kind === "sort") {
-    if (term.level === 1) return sort(1);
-    return sort(1);
+    if (!Number.isSafeInteger(term.level) || term.level < 0 || term.level >= Number.MAX_SAFE_INTEGER) return depError("MRL-DEP-UNIVERSE", "universe level must be a non-negative safe integer");
+    return sort(term.level + 1);
   }
   if (term.kind === "var") {
     const found = context.get(term.name) ?? globals.get(term.name);
@@ -189,7 +189,7 @@ export function inferDependentType(term: DTerm, context: DependentContext = new 
   if (term.kind === "pi") {
     const domainLevel = typeLevel(term.paramType, context, globals);
     const bodyLevel = typeLevel(term.body, new Map([...context, [term.param, term.paramType]]), globals);
-    return sort(Math.max(domainLevel, bodyLevel) as 0 | 1);
+    return sort(Math.max(domainLevel, bodyLevel));
   }
   if (term.kind === "lam") {
     typeLevel(term.paramType, context, globals);

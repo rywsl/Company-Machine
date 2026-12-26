@@ -108,7 +108,7 @@
 | `backend/tests/external-app-process.test.ts` | 独立外部应用进程的 CrossDesk 配置、应用故障、CrossDesk 修复、MCP 恢复、丢失客户端回执后的 effect evidence/reconcile，以及进程重启后 generation 变化、旧回执阻断和新实例空状态对账 |
 | `backend/tests/mcp2cli-ledger.test.ts` | mcp2cli 持久台账的 requestId 与 surface 幂等、并发 claim、late-claim 过期租约回收、server clock skew 拒绝、事务状态转换、事件 counter、schema version、provisional recovery、对账证据身份、独立 machine/operator/foreman 授权回调和 MCP/OpenAPI/GraphQL 统一 Catalog bridge |
 | `backend/mrl/kernel.test.ts` | MRL Kernel Stage 1 的模块/import、inductive、typed definition、归约、结构递归边界、函数签名应用类型检查、theorem equality 类型检查和 `by decide` Bool 边界验证 |
-| `backend/mrl/dependent.test.ts` | MRL Kernel Stage 3 依赖类型 vertical slice 的 Universe、Pi、lambda、应用、beta 归约、捕获避免和拒绝非法项 |
+| `backend/mrl/dependent.test.ts` | MRL Kernel Stage 3 依赖类型 vertical slice 的多级 Universe、Pi 层级、lambda、应用、beta 归约、捕获避免和非法 universe 拒绝 |
 | `backend/mrl/inductive.test.ts` | MRL Kernel Stage 5/8 的 Nat/Bool 构造器、字段类型声明验证、模式覆盖接入、嵌套子模式、分支绑定、直接递归归纳假设和受限归纳消去验证 |
 | `backend/mrl/implicit.test.ts` | MRL Kernel Stage 6 的隐式参数推断、预期结果约束、类型类实例解析、缺失/歧义实例与稳定边界诊断 |
 | `backend/mrl/pattern-coverage.test.ts` | MRL Kernel Stage 7 的有限构造器覆盖、嵌套模式、冗余分支、构造器元数和递归深度边界 |

@@ -48,11 +48,14 @@ the remaining stages are implemented and proven against the MAO policy corpus.
 ## Stage 3 dependent-type vertical slice
 
 `backend/mrl/dependent.ts` provides an isolated executable dependent lambda
-calculus slice. It supports `Type0` and `Type1`, dependent `Pi` types,
-annotated `fun` terms, applications, type inference, beta normalization and
-capture-avoiding substitution. The exported `DependentKernel` is intentionally
-small and deterministic. It does not claim complete Lean4 elaboration,
-universes, inductive elimination, tactics or proof automation.
+calculus slice. It supports finite numeric universe levels (`Type0`, `Type1`,
+and higher `TypeN` names), dependent `Pi` types whose level is the maximum of
+their domain and body levels, annotated `fun` terms, applications, type
+inference, beta normalization and capture-avoiding substitution. Universe
+levels must be non-negative safe integers. The exported `DependentKernel` is
+intentionally small and deterministic. It does not claim complete Lean4
+universe constraints, elaboration, inductive elimination, tactics or proof
+automation.
 
 ## Stage 4 proof-term elaborator vertical slice
 

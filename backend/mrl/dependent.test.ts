@@ -5,8 +5,23 @@ test("dependent kernel infers universes and Pi types", () => {
   const kernel = new DependentKernel();
   expect(kernel.infer(parseDependentTerm("Nat"))).toEqual({ kind: "sort", level: 0 });
   expect(kernel.infer(parseDependentTerm("Type0"))).toEqual({ kind: "sort", level: 1 });
+  expect(kernel.infer(parseDependentTerm("Type1"))).toEqual({ kind: "sort", level: 2 });
+  expect(kernel.infer(parseDependentTerm("Type2"))).toEqual({ kind: "sort", level: 3 });
   const identityType = parseDependentTerm("Pi (A:Type0) -> Pi (x:A) -> A");
   expect(kernel.infer(identityType)).toEqual({ kind: "sort", level: 1 });
+});
+
+test("dependent kernel computes Pi universes without truncating Type1", () => {
+  const kernel = new DependentKernel();
+  expect(kernel.infer(parseDependentTerm("Pi (A:Type1) -> A"))).toEqual({ kind: "sort", level: 2 });
+  expect(kernel.infer(parseDependentTerm("Pi (A:Type2) -> Pi (x:A) -> A"))).toEqual({ kind: "sort", level: 3 });
+});
+
+test("dependent kernel rejects invalid universe levels", () => {
+  const kernel = new DependentKernel();
+  expect(() => kernel.infer({ kind: "sort", level: -1 })).toThrow(/universe level/);
+  expect(() => kernel.infer({ kind: "sort", level: Number.MAX_SAFE_INTEGER + 1 })).toThrow(/universe level/);
+  expect(() => kernel.infer({ kind: "sort", level: Number.MAX_SAFE_INTEGER })).toThrow(/universe level/);
 });
 
 test("dependent kernel checks annotated lambda and beta reduces application", () => {

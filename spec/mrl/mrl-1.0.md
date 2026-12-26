@@ -1260,6 +1260,7 @@ set until its soundness and elaboration stages are accepted.
 | `MRL-KERNEL-UNBOUND` | kernel check | A term contains an unbound name |
 | MRL-DEP-SYNTAX | dependent kernel parse | Dependent-term syntax is invalid |
 | MRL-DEP-FUEL | dependent kernel normalization | Dependent normalization exceeded its bounded fuel |
+| MRL-DEP-UNIVERSE | dependent kernel check | A dependent universe level is negative or exceeds the safe integer bound |
 | MRL-DEP-TYPE | dependent kernel check | A dependent term has an invalid or mismatched type |
 | MRL-DEP-UNBOUND | dependent kernel check | A dependent term contains an unbound name |
 | MRL-DEP-APPLY | dependent kernel check | An application target is not a Pi type |
