@@ -1265,7 +1265,7 @@ set until its soundness and elaboration stages are accepted.
 | MRL-DEP-APPLY | dependent kernel check | An application target is not a Pi type |
 | MRL-IND-DECL | inductive kernel declaration | An inductive declaration is malformed |
 | MRL-IND-DUP | inductive kernel declaration | An inductive or constructor name is duplicated |
-| MRL-IND-FIELD | inductive kernel declaration | An inductive field type is unsupported |
+| MRL-IND-FIELD | inductive kernel declaration | An inductive field type is malformed, references an unknown type, or is not universe-valued |
 | MRL-IND-UNBOUND | inductive kernel check | An inductive term contains an unbound name |
 | MRL-IND-CONSTRUCTOR | inductive kernel check | A constructor name is unknown |
 | MRL-IND-ARITY | inductive kernel check | A constructor argument count is invalid |
