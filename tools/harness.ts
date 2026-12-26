@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,6 +37,17 @@ function acceptanceFiles(root: string): string[] {
     .filter((file) => file.endsWith(".test.ts"))
     .map((file) => exactBunTestPath(root, file, acceptanceRoots))
     .sort();
+}
+
+function optionalLeanEnvironment(root: string, env: NodeJS.ProcessEnv): void {
+  if (env.LEAN_EXE) return;
+  try {
+    const manifest = JSON.parse(readFileSync(join(root, ".factory", "lean", "manifest.json"), "utf8")) as { lean?: unknown };
+    if (typeof manifest.lean === "string" && existsSync(manifest.lean)) env.LEAN_EXE = manifest.lean;
+  } catch {
+    // Lean is an optional capability. A missing or invalid local manifest keeps
+    // the normal Bun-only verification path and never triggers a download.
+  }
 }
 
 function workerCount(): number {
@@ -109,6 +120,7 @@ async function acceptance(spec: Awaited<ReturnType<typeof inspectSpecifications>
   const directory = mkdtempSync(join(tmpdir(), "mao-acceptance-"));
   try {
     const env = prepareAcceptanceGitFixture(directory);
+    optionalLeanEnvironment(root, env);
     // Bound headless cases must be registered even when the optional desktop
     // suite is disabled. Use an existing browser or the verified local cache.
     const { resolveChrome } = await import("../backend/src/chrome-install");
