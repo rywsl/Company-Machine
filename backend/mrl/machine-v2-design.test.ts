@@ -56,3 +56,20 @@ test("mao-machine-v2 custom drift exits to the authored context with a finite re
   expect(result.rows.candidate).toEqual([["reconfigure", "waiting_agent", 60]]);
   expect(result.rows.responsibility).toEqual([["operator", "operator-2", "context-2", "resume"]]);
 });
+
+test("mao-machine-v2 unknown context states cannot lose ownership", () => {
+  const result = prove({
+    binding: [["custom", "operator"]],
+    step: [["checking_tools", "schema_changed"]],
+    owner: [["supervisor"]],
+    effect: [["none"]],
+    frame: [["release-3", "export.ts", "origin-3"]],
+    authored: [["origin-3", "release-3", "export.ts", "operator", "operator-3", "context-3"]],
+    business_foreman: [["foreman-1", "context-3"]],
+    phase: [["initial"]],
+    context_state: [["blocked_by_new_state"]],
+    proposed: [["custom", "export", "orders.export", "bound_order", 60]],
+    assessed: [["repair"]],
+  });
+  expect(result.rows.responsibility).toEqual([["foreman", "foreman-1", "context-3", "escalate"]]);
+});
