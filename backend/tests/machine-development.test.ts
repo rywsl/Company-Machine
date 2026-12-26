@@ -519,6 +519,61 @@ test("selected Machine commits ignore other disk edits but approval covers every
   } finally {store.close();await rm(root,{recursive:true,force:true,maxRetries:3});}
 });
 
+test("Machine configuration tasks persist through the lifecycle API and bind the published release", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-machine-lifecycle-api-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  try {
+    const system = store.createBusinessSystem({ name: "Lifecycle API" });
+    const foreman: MachineActor = { role: "foreman", id: "foreman-lifecycle", businessSystemId: system.id };
+    const service = new MachineDevelopment({
+      root,
+      store,
+      blob,
+      publish: async candidate => ({
+        imageDigest: `sha256:${candidate.commit.padEnd(64, "0")}`,
+        activate: () => {},
+        discard: async () => {},
+      }),
+    });
+    const created = await service.execute("machine.dev.create", { systemId: system.id, name: "Lifecycle Machine" }, foreman) as MachineDevelopmentRecord;
+    const args = { systemId: system.id, machineId: created.machineId };
+    const workspace = { root: join(root, "workspace"), container: false };
+    await mkdir(workspace.root, { recursive: true });
+    await writeFile(join(workspace.root, "main.ts"), "export const ready = true;\n");
+    await writeFile(join(workspace.root, "machine.web.json"), JSON.stringify({ internalPort: 3000, entrypoint: "main.ts" }));
+    const committed = await service.execute("machine.dev.commit", {
+      ...args, workspaceDir: ".", expectedHead: null, message: "Lifecycle source",
+    }, foreman, workspace) as { commit: string };
+    const request = await service.execute("machine.dev.request", {
+      ...args, scope: { path: "/lifecycle", onManagementPort: true, access: "machine", publishers: [] }, reason: "Lifecycle release",
+    }, foreman) as MachineDevelopmentRecord;
+    await service.execute("machine.dev.decide", {
+      ...args, requestId: request.state.pending!.id, decision: "approve", reason: "Approved scope",
+    }, foreman);
+    const now = Date.now();
+    const at = (seconds: number) => new Date(now + seconds * 1000).toISOString();
+    await service.execute("machine.lifecycle.create", {
+      ...args, taskId: "config-lifecycle-1", mode: "custom", now: at(0), claimBy: at(10), progressBy: at(20), totalDeadline: at(60),
+    }, foreman);
+    await expect(service.execute("machine.dev.publish", { ...args, commit: committed.commit }, foreman))
+      .rejects.toHaveProperty("code", "MACHINE_CONFIGURATION_REQUIRED");
+    await service.execute("machine.lifecycle.transition", { ...args, type: "start", at: at(10) }, foreman);
+    await service.execute("machine.lifecycle.transition", { ...args, type: "begin_testing", at: at(20) }, foreman);
+    await service.execute("machine.lifecycle.transition", { ...args, type: "approve", revision: committed.commit, at: at(20) }, foreman);
+    await service.execute("machine.lifecycle.transition", { ...args, type: "publish", releaseId: "release-lifecycle-1", at: at(20) }, foreman);
+    const published = await service.execute("machine.dev.publish", { ...args, commit: committed.commit }, foreman) as MachineDevelopmentRecord;
+    expect(published.state.active?.id).toBe("release-lifecycle-1");
+    const inspected = await service.execute("machine.lifecycle.inspect", args, foreman) as { task: { status: string; ref: string; releaseId?: string }; history: unknown[] };
+    expect(inspected.task).toMatchObject({ status: "published", releaseId: "release-lifecycle-1" });
+    expect(inspected.task.ref).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(inspected.history).toEqual([]);
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 test("Operator edits to Foreman-owned paths create a request that Foreman can merge", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-machine-code-request-"));
   const store = new SqliteStore(":memory:", ":memory:");

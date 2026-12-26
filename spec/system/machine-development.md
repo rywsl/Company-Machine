@@ -77,6 +77,8 @@ Web Machine 的厂长使用 `machine.policy.validate` 读取基线和候选检�
 
 厂长使用受信邮箱，开发型 Operator 通过 `machine.mjs` 和 `MAO_MACHINE_WORKSPACE` 工作。操作使用 `machine.dev.` 前缀，按 `systemId` 和目标 `machineId` 定位。
 
+配置监管使用 `machine.lifecycle.inspect`、`machine.lifecycle.create` 和 `machine.lifecycle.transition`。创建任务时明确 `taskId`、`mode=default|custom`、领取截止时间、进展截止时间和总截止时间。任务负责人从当前 Operator 或 Foreman 身份派生，不能在请求中伪造。`handoff` 只能把责任交给同一业务上下文的 Foreman。`approve` 固定 `revision`，`publish` 固定 `releaseId`。任务引用由 Machine、任务编号和交接代次计算，退役任务进入历史清单。存在配置任务的 Machine 只有在任务为 `published`、修订匹配待发布提交且发布编号未被占用时才能上线。
+
 | 操作 | 参数或结果 |
 |---|---|
 | `list`、`status` | 列出可见应用，查看申请、批准、发布历史和错误 |
@@ -85,6 +87,8 @@ Web Machine 的厂长使用 `machine.policy.validate` 读取基线和候选检�
 | `branch`、`history`、`diff` | 按 `branch` 和 `from` 建分支，按 `ref` 查历史，以 `from` 和 `to` 比较差异 |
 | `request`、`decide` | 请求含 `scope`、`reason`。厂长按 `requestId` 批准、拒绝或撤销范围，按 `codeRequestId` 批准或拒绝代码，记录原因 |
 | `publish`、`rollback` | 厂长指定 `commit` 发布，默认 `main`，按 `releaseId` 回滚 |
+| `machine.lifecycle.inspect` | 返回当前配置任务、稳定 `ref` 和已退役任务历史 |
+| `machine.lifecycle.create`、`machine.lifecycle.transition` | 创建或推进 `default/custom` 配置任务。事件包括 `start`、`begin_testing`、`approve`、`publish`、`fail`、`reconfigure`、`retire` 和 `handoff` |
 
 Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管理请求使用 JSON，写请求须带 `requestId`、`repoId`。GET `repositories` 查询可用性和公开授权元数据。POST `repositories` 创建隔离仓库，`tokens` 签发限时读令牌，明确指定 `write=true` 才允许写。POST `revoke` 按 `tokenId` 撤销。Git 客户端使用独立 Basic 密码令牌或 Bearer 令牌。
 
@@ -114,6 +118,7 @@ Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管
 Git 网关导入普通文件时保留 `100644` 和 `100755`，导出修订及生成 Machine 送审提交时按同一模式重建文件树。完整树导入可推导删除项，稀疏编辑仍需显式删除。支持 POSIX 权限的工作区按文件所有者的执行位记录变更，Windows 工作区沿用基线。历史目录缺少模式元数据的文件按普通文件读取。
 
 - `machine.web.json` 描述 `internalPort`、可选 `healthPath`、启动参数、`entrypoint`、`containerfile` 或固定摘要的 `image`，可声明 `tools`、`ownership` 和 `databaseSchema`。没有清单时优先 `Containerfile`，否则按默认 Bun 镜像和 `main.ts` 处理。
+- Machine 状态可包含 `configurationTask` 和 `configurationHistory`。任务状态只能按合同从 `draft` 经 `configuring`、`testing`、`approved` 到 `published`，失败、重新配置和退役均保留证据。任务责任人、截止时间、事件代次和发布绑定摘要不能由下游运行时自行覆盖。
 - `scope` 包括应用 `path`、`onManagementPort`、可选 `onSharedPort` 与独立 `port`、`access=machine|token`、`publishers` 及可选 `postgres{mode,resourceId}`。数据库模式为 `managed` 或 `binding`。仅用独立端口时可省略路径。已有路径未声明共享开关时沿用共享路径映射。
 - 厂长通过 `machine.gateway.settings.get` 读取 `mappingAddresses.path` 和 `mappingAddresses.port`。工厂范围执行轮可用 `machine.gateway.settings.configure` 指定 1 到 65535 的 `sharedPort` 或用 `null` 关闭共享监听。
 
@@ -153,6 +158,8 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 无权试运行返回 `MACHINE_REVISION_FORBIDDEN`。发布基线或归属变化以及缺少基线的历史修订返回 `MACHINE_REVISION_STALE`，需重新检出、合并并提交。依赖已发布数据库的修订返回 `MACHINE_TRIAL_DATABASE_UNAVAILABLE`。
 
 无效请求、范围和清单分别报 `MACHINE_DEVELOPMENT_INVALID`、`MACHINE_SCOPE_INVALID`、`MACHINE_MANIFEST_INVALID`。共享头或审批变化报 `MACHINE_DEVELOPMENT_CONFLICT`，无权发布报 `MACHINE_PUBLISH_APPROVAL`，数据库不兼容报 `MACHINE_DATABASE_SCHEMA_INCOMPATIBLE`。
+
+配置任务缺失、状态未完成、责任交接越界或发布绑定不一致分别报 `MACHINE_CONFIGURATION_UNAVAILABLE`、`MACHINE_CONFIGURATION_REQUIRED`、`MACHINE_CONFIGURATION_FORBIDDEN` 和 `MACHINE_CONFIGURATION_CONFLICT`。历史 Machine 没有配置任务字段时保持原有发布兼容路径。
 
 ## 7. 验收测试
 

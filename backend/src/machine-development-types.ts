@@ -127,6 +127,8 @@ export type MachineDevelopmentState = {
   /** Optional configuration gate. Legacy Machines omit this field and retain
    * the existing approval path until a real configuration task is created. */
   configurationTask?: import("./machine-lifecycle-contract").ConfigurationTask;
+  /** Retired configuration tasks remain auditable after a replacement task is created. */
+  configurationHistory?: import("./machine-lifecycle-contract").ConfigurationTask[];
   /** SQL owns the heads. CAS retains the Git object index and immutable source trees. */
   versions?: { refs: Record<string, string>; objectRoot: string };
   draftBases?: Record<string, { head: string; sharedBase: string | null }>;

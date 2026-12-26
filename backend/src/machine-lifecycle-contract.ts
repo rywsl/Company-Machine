@@ -91,7 +91,7 @@ export function createConfigurationTask(input: {
   releaseId?: string;
   mode?: "default" | "custom";
   owner: LifecycleOwner;
-  now?: string;
+  now: string;
   claimBy: string;
   progressBy: string;
   totalDeadline: string;
@@ -101,8 +101,7 @@ export function createConfigurationTask(input: {
   if (!identifier(input.id) || !identifier(input.machineId) || input.releaseId !== undefined && !identifier(input.releaseId)
     || !owner(input.owner) || input.mode !== undefined && !["default", "custom"].includes(input.mode)
     || !instant(input.claimBy) || !instant(input.progressBy) || !instant(input.totalDeadline)) invalid("task_fields");
-  const now = input.now ?? new Date().toISOString();
-  if (!instant(now) || Date.parse(input.claimBy) < Date.parse(now)) invalid("claim_deadline");
+  if (!instant(input.now) || Date.parse(input.claimBy) < Date.parse(input.now)) invalid("claim_deadline");
   checkDeadline(input.claimBy, input.progressBy, input.totalDeadline);
   if (input.incidentId !== undefined && !identifier(input.incidentId)) invalid("incident_id");
   if (input.evidence !== undefined && (!Array.isArray(input.evidence) || input.evidence.length > 128
@@ -124,9 +123,9 @@ export function createConfigurationTask(input: {
   };
 }
 
-export function configurationTaskRef(task: Pick<ConfigurationTask, "id" | "machineId" | "epoch">): string {
-  if (!identifier(task.id) || !identifier(task.machineId) || !Number.isSafeInteger(task.epoch) || task.epoch < 0) invalid("task_ref");
-  return digestBytes(canonicalBytes(["mao.machine-configuration-task/1", task.machineId, task.id, task.epoch]));
+export function configurationTaskRef(task: Pick<ConfigurationTask, "id" | "machineId">): string {
+  if (!identifier(task.id) || !identifier(task.machineId)) invalid("task_ref");
+  return digestBytes(canonicalBytes(["mao.machine-configuration-task/1", task.machineId, task.id]));
 }
 
 export function transitionConfigurationTask(task: ConfigurationTask, event: ConfigurationTaskEvent): ConfigurationTask {
@@ -137,8 +136,9 @@ export function transitionConfigurationTask(task: ConfigurationTask, event: Conf
   if (event.type === "handoff" && !actorCanOperate(task, event.actor)) invalid("handoff_actor_not_accountable");
   const next = event.type === "handoff" ? task.status : transitions[task.status][event.type];
   if (!next) invalid("transition");
-  if (Date.parse(event.at ?? task.nextWakeAt) > Date.parse(task.totalDeadline)) invalid("deadline_exceeded");
   const at = event.at ?? task.nextWakeAt;
+  if (Date.parse(at) < Date.parse(task.nextWakeAt)) invalid("event_before_next_wake");
+  if (Date.parse(at) > Date.parse(task.totalDeadline)) invalid("deadline_exceeded");
   const evidence = [...task.evidence, { type: event.type, at, actor: { ...event.actor }, ...(event.type === "fail" && { reason: event.reason }),
     ...(event.type === "reconfigure" && { reason: event.reason }), ...(event.type === "retire" && event.reason && { reason: event.reason }) }];
   if (event.type === "handoff") {

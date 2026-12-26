@@ -12,7 +12,14 @@ import {
 } from "./machine-development-types";
 import { MachineGit } from "./machine-git";
 import { webLifecycle } from "./machine-web-policy";
-import { lifecycleReadyForProduction } from "./machine-lifecycle-contract";
+import {
+  configurationTaskRef,
+  createConfigurationTask,
+  lifecycleReadyForProduction,
+  transitionConfigurationTask,
+  type ConfigurationTaskEvent,
+  type LifecycleOwner,
+} from "./machine-lifecycle-contract";
 import type { CommandLedger } from "./management-command";
 import type { AsyncStateDatabase } from "./state-database";
 import { readResourceTree, resourceTreeIndex, writeResourceTree } from "./resource-tree";
@@ -27,9 +34,11 @@ export type MachineDevelopmentRecord = { machineId: string; businessSystemId: st
 
 const readOperations = new Set(["machine.dev.list", "machine.dev.status", "machine.dev.history", "machine.dev.diff",
   "machine.instance.inspect",
+  "machine.lifecycle.inspect",
   "machine.policy.validate","machine.policy.simulate","machine.policy.diff","machine.policy.explain"]);
 const optionsRead = [...readOperations, "machine.dev.checkout"];
 const optionsWrite = ["machine.dev.create", "machine.dev.invite", "machine.dev.commit", "machine.dev.branch", "machine.dev.request", "machine.dev.decide", "machine.dev.publish", "machine.dev.rollback",
+  "machine.lifecycle.create", "machine.lifecycle.transition",
   "machine.policy.draft","machine.policy.publish","machine.policy.rollback",
   "machine.instance.stop","machine.instance.start","machine.instance.restart"];
 export const machineDevelopmentOperations = new Set([...optionsRead, ...optionsWrite]);
@@ -191,7 +200,7 @@ export class MachineDevelopment {
     if(optionsWrite.includes(op))await this.guard();
     const systemId = args.systemId ?? actor.businessSystemId;
     if (!machineIdentifier(systemId)) machineFailure("MACHINE_DEVELOPMENT_INVALID", "需要指定业务系统");
-    if (actor.role === "viewer" && !["machine.dev.list", "machine.dev.status"].includes(op)) {
+    if (actor.role === "viewer" && !["machine.dev.list", "machine.dev.status", "machine.lifecycle.inspect"].includes(op)) {
       machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "当前身份不能操作 Git 或上线审批");
     }
     if (op === "machine.dev.create") return this.create(args, actor, systemId);
@@ -215,6 +224,69 @@ export class MachineDevelopment {
       if (!canDevelop(actor, state)) machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "该 Machine 尚未授予当前 Operator 开发权限");
     }
     if (op === "machine.dev.status") return record;
+    if (op === "machine.lifecycle.inspect") {
+      const task = state.configurationTask;
+      return { machineId,
+        task: task && { ...task, ref: configurationTaskRef(task) },
+        history: (state.configurationHistory ?? []).map(item => ({ ...item, ref: configurationTaskRef(item) })),
+      };
+    }
+    if (op === "machine.lifecycle.create") {
+      if (state.configurationTask && state.configurationTask.status !== "retired") {
+        machineFailure("MACHINE_CONFIGURATION_CONFLICT", "当前 Machine 已有未结束的配置任务");
+      }
+      if (state.configurationTask) {
+        state.configurationHistory = [...(state.configurationHistory ?? []), state.configurationTask].slice(-64);
+      }
+      const taskId = detail(args.taskId ?? args.id, 192, "需要配置任务编号");
+      const context = lifecycleContext(actor, args.context, machineId);
+      const task = createConfigurationTask({
+        id: taskId,
+        machineId,
+        mode: args.mode === undefined ? undefined : args.mode as "default" | "custom",
+        owner: context,
+        now: this.store.timestamp(),
+        claimBy: detail(args.claimBy, 64, "需要领取截止时间"),
+        progressBy: detail(args.progressBy, 64, "需要进展截止时间"),
+        totalDeadline: detail(args.totalDeadline, 64, "需要总截止时间"),
+        incidentId: args.incidentId === undefined ? undefined : detail(args.incidentId, 192, "故障编号无效"),
+        evidence: args.evidence as Record<string, unknown>[] | undefined,
+      });
+      state.configurationTask = task;
+      await this.update(machineId, row, state, actor, unit.projectId);
+      return { machineId, task: { ...task, ref: configurationTaskRef(task) } };
+    }
+    if (op === "machine.lifecycle.transition") {
+      const task = state.configurationTask;
+      if (!task) machineFailure("MACHINE_CONFIGURATION_UNAVAILABLE", "当前 Machine 没有配置任务");
+      const type = args.type;
+      if (!["start", "begin_testing", "approve", "publish", "fail", "reconfigure", "retire", "handoff"].includes(type as string)) {
+        machineFailure("MACHINE_CONFIGURATION_INVALID", "配置任务事件无效");
+      }
+      const event: ConfigurationTaskEvent = {
+        type: type as ConfigurationTaskEvent["type"],
+        actor: lifecycleContext(actor, task.accountableOwner.context, machineId),
+        ...(args.at !== undefined && { at: detail(args.at, 64, "事件时间无效") }),
+        ...(type === "approve" && { revision: detail(args.revision, 192, "需要配置修订编号") }),
+        ...(type === "publish" && { releaseId: detail(args.releaseId, 192, "需要发布编号") }),
+        ...(type === "fail" && { reason: detail(args.reason, 1500, "需要失败原因") }),
+        ...(type === "reconfigure" && { reason: detail(args.reason, 1500, "需要重新配置原因") }),
+        ...(type === "retire" && args.reason !== undefined && { reason: detail(args.reason, 1500, "需要退役原因") }),
+        ...(type === "handoff" && {
+          target: lifecycleContext({ role: "foreman", id: detail(args.targetActor, 192, "需要接手 Foreman 编号") },
+            args.targetContext ?? `business:${systemId}`, machineId),
+          reason: detail(args.reason, 1500, "需要交接原因"),
+        }),
+      } as ConfigurationTaskEvent;
+      if (event.type === "handoff" && event.target.context !== `business:${systemId}`
+        && !event.target.context.startsWith(`business:${systemId}:`)) {
+        machineFailure("MACHINE_CONFIGURATION_FORBIDDEN", "配置任务只能交给同一业务的 Foreman");
+      }
+      const next = transitionConfigurationTask(task, event);
+      state.configurationTask = next;
+      await this.update(machineId, row, state, actor, unit.projectId);
+      return { machineId, task: { ...next, ref: configurationTaskRef(next) } };
+    }
     if (op.startsWith("machine.instance.")) {
       this.requireForeman(actor);
       if (!this.options.instance || !state.approval || !state.active)
@@ -509,6 +581,9 @@ export class MachineDevelopment {
     if (state.configurationTask && !lifecycleReadyForProduction(state.configurationTask)) {
       machineFailure("MACHINE_CONFIGURATION_REQUIRED", "Machine 配置任务尚未完成验收，不能发布");
     }
+    if (state.configurationTask && state.configurationTask.machineId !== machineId) {
+      machineFailure("MACHINE_CONFIGURATION_INVALID", "配置任务未绑定当前 Machine");
+    }
     if (state.webIntent?.desired==="stopped") machineFailure("MACHINE_STOPPED","实例已人工停止，请明确启动后再发布");
     const previous = op === "machine.dev.rollback" ? state.releases.find(item => item.id === args.releaseId) : undefined;
     if (op === "machine.dev.rollback" && !previous) machineFailure("MACHINE_DEVELOPMENT_INVALID", "找不到可回滚的 Machine 版本");
@@ -543,6 +618,15 @@ export class MachineDevelopment {
     const {lifecycle}=webLifecycle(runtime,pinned?inherited?.lifecycle:args.lifecycle,pinned);
     const candidate = { machineId, businessSystemId, projectId, commit, sourceRef, scope: approval.scope, runtime, lifecycle,
       expectedImageDigest: previous?.imageDigest ?? (restored && restored.commit === commit ? restored.imageDigest : undefined) };
+    if (op === "machine.dev.publish" && state.configurationTask?.revision !== undefined
+      && state.configurationTask.revision !== commit) {
+      machineFailure("MACHINE_CONFIGURATION_CONFLICT", "配置任务批准的修订与待发布提交不一致");
+    }
+    const releaseId = op === "machine.dev.publish" && state.configurationTask?.releaseId
+      ? state.configurationTask.releaseId : `release-${randomUuid()}`;
+    if (state.releases.some(item => item.id === releaseId)) {
+      machineFailure("MACHINE_CONFIGURATION_CONFLICT", "配置任务绑定的发布编号已经存在");
+    }
     let prepared: MachinePublishPrepared;
     await this.guard();
     try {
@@ -560,7 +644,7 @@ export class MachineDevelopment {
     }
     const imageDigest = prepared.imageDigest;
     const release = { machineId, businessSystemId, projectId, commit, sourceRef, scope: approval.scope, runtime, lifecycle, imageDigest,
-      id: `release-${randomUuid()}`, approvalId: approval.id, publishedBy: actor.id, publishedAt: this.store.timestamp() };
+      id: releaseId, approvalId: approval.id, publishedBy: actor.id, publishedAt: this.store.timestamp() };
     try {
       if (!/^sha256:[0-9a-f]{64}$/.test(imageDigest) || candidate.expectedImageDigest && candidate.expectedImageDigest !== imageDigest) {
         machineFailure("MACHINE_IMAGE_MISMATCH", "候选镜像与期望摘要不符");
@@ -597,6 +681,15 @@ export class MachineDevelopment {
 
 function canDevelop(actor: MachineActor, state: MachineDevelopmentState) {
   return actor.role !== "operator" || state.editors.includes(actor.id) || state.approval?.scope.publishers.includes(actor.id) === true;
+}
+
+function lifecycleContext(actor: Pick<MachineActor, "role" | "id">, value: unknown, machineId: string): LifecycleOwner {
+  if (actor.role !== "operator" && actor.role !== "foreman" || !machineIdentifier(actor.id)) {
+    machineFailure("MACHINE_CONFIGURATION_FORBIDDEN", "当前身份不能负责配置任务");
+  }
+  const context = value === undefined ? `machine:${machineId}` : detail(value, 192, "配置上下文无效");
+  if (!machineIdentifier(context)) machineFailure("MACHINE_CONFIGURATION_INVALID", "配置上下文无效");
+  return { role: actor.role, actor: actor.id, context };
 }
 
 function detail(value: unknown, max: number, error: string, multiline = false) {

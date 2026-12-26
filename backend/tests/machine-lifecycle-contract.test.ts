@@ -39,6 +39,7 @@ test("operator configuration failures hand off to the business Foreman with a ne
   expect(task.accountableOwner).toEqual(foreman);
   expect(task.epoch).toBe(previousEpoch + 1);
   expect(task.executor).toBeUndefined();
+  expect(configurationTaskRef(task)).toBe(configurationTaskRef({ id: "config-2", machineId: "machine-orders" }));
   expect(task.evidence.map(item => item.type)).toEqual(["start", "fail", "handoff", "handoff_reason"]);
 });
 
