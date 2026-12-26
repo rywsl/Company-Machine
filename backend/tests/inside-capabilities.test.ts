@@ -532,6 +532,7 @@ if(process.platform==="win32" && process.env.MAO_CROSSDESK_TEST_WINDOW && proces
       expect(await app.changes()).toEqual([{status:"confirmed"}]);
     }finally{await app.close();}
   });
+  // @optional-acceptance requires the real Windows CrossDesk fixture pair.
   test("a CrossDesk Windows test window gates the real application MCP handshake and direct reads",{timeout:25_000},async()=>{
     const app=await appFixture(true,true);
     try{

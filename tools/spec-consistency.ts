@@ -18,6 +18,17 @@ export interface AcceptanceCase {
   passed: boolean;
 }
 
+function optionalAcceptanceCases(root: string, files: Set<string>): Set<string> {
+  const result = new Set<string>();
+  for (const file of files) {
+    const source = read(root, file);
+    for (const match of source.matchAll(/\/\/\s*@optional-acceptance\b[^\r\n]*\r?\n\s*test\(\s*["']([^"']+)["']/g)) {
+      result.add(file + "::" + match[1]);
+    }
+  }
+  return result;
+}
+
 function read(root: string, path: string): string {
   return readFileSync(join(root, path), "utf8");
 }
@@ -95,6 +106,7 @@ export async function inspectSpecifications(api: API, root: string) {
   return {
     problems,
     bindings,
+    optionalCases: optionalAcceptanceCases(root, mappedFiles),
     mappedFiles,
     kernelCodes,
     diagnosticRules,
@@ -165,7 +177,7 @@ export function parseAcceptanceReport(root: string, source: string): AcceptanceC
   return cases;
 }
 
-export function acceptanceProblems(spec: { mappedFiles: Set<string>; bindings: Pick<Awaited<ReturnType<typeof inspectComponents>>, "cases"> }, cases: AcceptanceCase[]): string[] {
+export function acceptanceProblems(spec: { mappedFiles: Set<string>; bindings: Pick<Awaited<ReturnType<typeof inspectComponents>>, "cases">; optionalCases?: Set<string> }, cases: AcceptanceCase[]): string[] {
   const failures = cases.filter((item) => !item.passed).map(({ file, name }) => `${file}::${name} 失败或跳过`);
   const results = new Map<string, Map<string, number>>();
   for (const { file, name, passed } of cases) {
@@ -177,10 +189,15 @@ export function acceptanceProblems(spec: { mappedFiles: Set<string>; bindings: P
     if (passed) fileResults.set(name, (fileResults.get(name) ?? 0) + 1);
   }
   for (const { spec: document, file, name } of spec.bindings.cases) {
-    if (!results.get(file)?.has(name)) failures.push(document + ": 绑定用例未通过或未执行 " + file + "#" + name);
+    if (!results.get(file)?.has(name) && !spec.optionalCases?.has(file + "::" + name)) {
+      failures.push(document + ": 绑定用例未通过或未执行 " + file + "#" + name);
+    }
   }
   for (const file of spec.mappedFiles) {
-    if (!results.has(file)) failures.push(`${file} 没有执行任何验收用例`);
+    const bindings = spec.bindings.cases.filter(item => item.file === file);
+    const requiresResult = bindings.length === 0
+      || bindings.some(item => !spec.optionalCases?.has(file + "::" + item.name));
+    if (requiresResult && !results.has(file)) failures.push(`${file} 没有执行任何验收用例`);
   }
   for (const file of results.keys()) {
     if (!spec.mappedFiles.has(file)) failures.push(`${file} 缺少活动验收映射`);

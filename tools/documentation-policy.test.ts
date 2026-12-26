@@ -113,6 +113,17 @@ test("a passing sibling or a same-named test in a different file cannot cover a 
   expect(acceptanceProblems(spec, skipped).join()).toContain("绑定用例未通过或未执行");
 });
 
+test("allows a documented conditional acceptance binding to be absent without allowing a failed run", () => {
+  const file = "backend/tests/conditional.test.ts";
+  const spec = {
+    mappedFiles: new Set([file]),
+    bindings: { cases: [{ spec: doc, file, name: "needs fixture" }] },
+    optionalCases: new Set([file + "::needs fixture"]),
+  };
+  expect(acceptanceProblems(spec, [])).toEqual([]);
+  expect(acceptanceProblems(spec, [{ file, name: "needs fixture", passed: false }]).join()).toContain("失败或跳过");
+});
+
 test("checks navigable Markdown and HTML targets without treating fenced examples as links", () => {
   const { root, write } = fixture();
   const index = "spec/system/README.md";

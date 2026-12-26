@@ -169,6 +169,7 @@ test("a desktop-only workbench streams a real frame format, gates input on sourc
 import {startCrossDesk} from "../src/crossdesk-local";
 
 if (process.platform === "win32" && process.env.MAO_CROSSDESK_TEST_HOST && process.env.MAO_CROSSDESK_TEST_WINDOW) {
+  // @optional-acceptance requires the real Windows CrossDesk fixture pair.
   test("the fork host captures and changes only the dedicated Windows test window over Bun IPC", {timeout:25_000}, async()=>{
     const fixture = Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW!],{stdin:"ignore",stdout:"pipe",stderr:"inherit",windowsHide:true});
     const reader = fixture.stdout.getReader();
@@ -321,6 +322,7 @@ test("window semantics preserve model indices and conflicts without granting inp
 
 if (process.platform==="win32" && process.env.MAO_CROSSDESK_TEST_HOST && process.env.MAO_CROSSDESK_TEST_WINDOW &&
     process.env.MAO_MCU_TEST_MODULE && process.env.MAO_MCU_TEST_LIBRARY && process.env.MAO_MCU_TEST_ORT) {
+  // @optional-acceptance requires the native MCU and CrossDesk fixture environment.
   test("the native MCU model observes an authorized CrossDesk window and retains geometric controls",{timeout:50000},async()=>{
     const {createMaoV62Host}=await import(pathToFileURL(process.env.MAO_MCU_TEST_MODULE!).href);
     const child=Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW!],{stdin:"ignore",stdout:"pipe",stderr:"inherit",windowsHide:true});
@@ -457,6 +459,7 @@ test("signed host upgrades preflight before activation and only fall back to a f
 });
 
 if(process.env.MAO_CROSSDESK_PREFLIGHT_HOST){
+  // @optional-acceptance requires a staged CrossDesk host release.
   test("the distribution binary can pass preflight without opening a desktop session",{timeout:10000},async()=>{
     const {preflightHost}=await import("../src/crossdesk-release");
     const signal=new AbortController().signal;
