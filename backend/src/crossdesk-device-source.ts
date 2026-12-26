@@ -19,7 +19,14 @@ function parseEndpoint(value: string): URL {
 function validRegistration(value: unknown): value is RemoteDesktopRegistration {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const item = value as Record<string, unknown>;
-  if (!["id", "nodeId", "machineId", "surfaceId", "endpoint", "token", "platform"].every(key => typeof item[key] === "string" && item[key])) return false;
+  if (!["id", "deviceId", "clusterId", "nodeId", "machineId", "surfaceId", "endpoint", "token", "platform"].every(key => typeof item[key] === "string" && item[key])) return false;
+  if (item.id !== item.deviceId || !/^[A-Za-z0-9_.:-]{1,128}$/.test(String(item.id))
+    || !/^[A-Za-z0-9_.:-]{1,128}$/.test(String(item.clusterId))
+    || !/^[A-Za-z0-9_.:-]{1,128}$/.test(String(item.nodeId))
+    || !/^[A-Za-z0-9_.:-]{1,128}$/.test(String(item.machineId))
+    || !/^[A-Za-z0-9_.:-]{1,128}$/.test(String(item.surfaceId))
+    || typeof item.token !== "string" || item.token.length < 1 || item.token.length > 512) return false;
+  if (item.status !== undefined && item.status !== "active") return false;
   if (item.title !== undefined && typeof item.title !== "string") return false;
   if (item.accountId !== undefined && typeof item.accountId !== "string") return false;
   if (item.connectionEpoch !== undefined && (!Number.isSafeInteger(item.connectionEpoch) || Number(item.connectionEpoch) < 1)) return false;
@@ -47,6 +54,14 @@ export function crossDeskProjectionSource(peer: CrossDeskProjectionPeer, fetcher
     }
     const projections = (body as { projections: unknown[] }).projections;
     if (projections.length > 512 || projections.some(item => !validRegistration(item))) throw new FactoryError("CROSSDESK_PROJECTION_INVALID", "集群桌面投影回执无效");
-    return projections as RemoteDesktopRegistration[];
+    const seen = new Set<string>();
+    const selected = projections.filter(item => {
+      const value = item as Record<string, unknown>;
+      if (value.clusterId !== peer.clusterId || seen.has(String(value.id))) return false;
+      seen.add(String(value.id));
+      return true;
+    });
+    if (selected.length !== projections.length) throw new FactoryError("CROSSDESK_PROJECTION_INVALID", "集群桌面投影归属或标识重复");
+    return selected as RemoteDesktopRegistration[];
   };
 }

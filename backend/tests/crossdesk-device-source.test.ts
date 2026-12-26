@@ -26,3 +26,16 @@ test("CrossDesk projection source rejects malformed relay entries and unsafe pee
   const source = crossDeskProjectionSource({ endpoint: "https://mao-peer.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-123456", clusterId: "cluster-a" }, async () => Response.json({ projections: [{ id: "bad" }] }));
   await expect(source()).rejects.toMatchObject({ code: "CROSSDESK_PROJECTION_INVALID" });
 });
+
+test("CrossDesk projection source fences cross-cluster, duplicate and inactive relay entries", async () => {
+  const source = crossDeskProjectionSource({ endpoint: "https://mao-peer.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-123456", clusterId: "cluster-a" }, async () => Response.json({ projections: [{
+    id: "desktop:one", deviceId: "desktop:one", clusterId: "cluster-b", nodeId: "node-a", machineId: "machine-a", surfaceId: "surface-a",
+    title: "Windows", platform: "win32", endpoint: "https://node.example.invalid/relay", token: "relay-token", status: "active", connectionEpoch: 1,
+  }] }));
+  await expect(source()).rejects.toMatchObject({ code: "CROSSDESK_PROJECTION_INVALID" });
+  const duplicate = crossDeskProjectionSource({ endpoint: "https://mao-peer.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-123456", clusterId: "cluster-a" }, async () => Response.json({ projections: [
+    { id: "desktop:one", deviceId: "desktop:one", clusterId: "cluster-a", nodeId: "node-a", machineId: "machine-a", surfaceId: "surface-a", title: "Windows", platform: "win32", endpoint: "https://node.example.invalid/relay", token: "relay-token", status: "active", connectionEpoch: 1 },
+    { id: "desktop:one", deviceId: "desktop:one", clusterId: "cluster-a", nodeId: "node-b", machineId: "machine-b", surfaceId: "surface-b", title: "Linux", platform: "linux", endpoint: "https://node.example.invalid/relay", token: "relay-token", status: "active", connectionEpoch: 1 },
+  ] }));
+  await expect(duplicate()).rejects.toMatchObject({ code: "CROSSDESK_PROJECTION_INVALID" });
+});
