@@ -67,7 +67,7 @@
 
 ## 3. 接口
 
-厂长使用 `machine.instance.inspect` 查看已批准 Web Machine 的发布版本、控制代次、期望状态、观测状态、实例标识、运行后端和策略摘要。操作 `machine.instance.stop`、`machine.instance.start`、`machine.instance.restart` 都需要 `requestId` 和读取到的 `expectedGeneration`，由现有业务与项目权限、管理写入权和状态版本检查共同约束。
+厂长使用 `machine.instance.inspect` 查看已批准 Web Machine 的发布版本、控制代次、期望状态、观测状态、实例标识、运行后端和策略摘要。运行中还返回由 `machineId → releaseId → instanceId → generation` 计算的 `instanceRef`，用于把桌面、应用 MCP、工具调用和运行回执绑定到同一实例代次，不能用进程名、端口或裸 `instanceId` 代替。操作 `machine.instance.stop`、`machine.instance.start`、`machine.instance.restart` 都需要 `requestId` 和读取到的 `expectedGeneration`，由现有业务与项目权限、管理写入权和状态版本检查共同约束。
 
 Web Machine 的厂长使用 `machine.policy.validate` 读取基线和候选检查图。`simulate` 只求值一个 `frame{stage,outcome}`，`diff` 返回当前版、候选版和差异。`draft` 绑定提交、作者、当前审批和活动版本。`publish` 核对提交和摘要后按普通发布流程启动候选。`explain` 读取已发布策略的有效图和决策。`rollback` 同时恢复原代码和策略。以上操作使用 `machine.policy.` 前缀，受业务、项目和厂长回合约束。
 

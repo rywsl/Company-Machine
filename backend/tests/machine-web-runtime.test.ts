@@ -29,7 +29,7 @@ test("Web Machine manual stops survive controller restart and stale requests can
     const actor={role:"foreman" as const,id:"foreman",businessSystemId:system.id};
     const {machineId}=await app.machineWeb.development.execute("machine.dev.create",{name:"Orders"},actor) as MachineDevelopmentRecord;
     const run=(op:string,args:Record<string,unknown>={})=>app.machineWeb.development.execute("machine."+op,{machineId,...args},actor,workspace);
-    const inspect=()=>run("instance.inspect") as Promise<{generation:string;instanceId?:string;observed:string}>;
+    const inspect=()=>run("instance.inspect") as Promise<{generation:string;instanceId?:string;instanceRef?:string;observed:string}>;
     const status=()=>fetch(new URL("/orders/test",app.server.url),{headers:{accept:"application/json"}}).then(async r=>{
       await r.body?.cancel();return r.status;
     });
@@ -41,6 +41,7 @@ test("Web Machine manual stops survive controller restart and stale requests can
     await run("dev.publish");
     const first=await inspect();
     expect(first).toMatchObject({desired:"running",observed:"ready",provider:"local"});
+    expect(first.instanceRef).toMatch(/^sha256:[0-9a-f]{64}$/);
     expect(await status()).toBe(200);
     const stop={requestId:"stop",expectedGeneration:first.generation};
     const stopped=await run("instance.stop",stop) as Awaited<ReturnType<typeof inspect>>;
@@ -56,10 +57,13 @@ test("Web Machine manual stops survive controller restart and stale requests can
     const next=await run("instance.start",start) as Awaited<ReturnType<typeof inspect>>;
     expect(next.observed).toBe("ready");
     expect(next.instanceId).not.toBe(first.instanceId);
+    expect(next.instanceRef).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(next.instanceRef).not.toBe(first.instanceRef);
     const restart={requestId:"restart",expectedGeneration:next.generation};
     const replacement=await run("instance.restart",restart) as Awaited<ReturnType<typeof inspect>>;
     expect(replacement.observed).toBe("ready");
     expect(replacement.instanceId).not.toBe(next.instanceId);
+    expect(replacement.instanceRef).not.toBe(next.instanceRef);
     expect(await run("instance.restart",restart)).toEqual(replacement);
     await expect(run("instance.stop",stop)).rejects.toHaveProperty("code","MACHINE_DEVELOPMENT_CONFLICT");
     expect(await status()).toBe(200);

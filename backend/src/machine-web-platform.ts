@@ -5,6 +5,7 @@ import type { SqliteStore } from "./db";
 import type { CommandLedger } from "./management-command";
 import { FactoryError } from "./legacy/errors";
 import { MachineDevelopment, machineBasePath, machinePort, type MachineDevelopmentRecord, type MachinePublishCandidate, type MachineScope } from "./machine-development";
+import { machineInstanceRef } from "./machine-development-types";
 import { MachinePostgres } from "./machine-postgres";
 import { MachineWebGateway, type MachineGatewayRoute } from "./machine-web-gateway";
 import { startMachineWebInstance, type StartWebInstance, type WebInstance } from "./machine-web-instance";
@@ -109,8 +110,10 @@ export class MachineWebPlatform {
     const observed=this.unresolved.has(id) || this.staleCleanup ? "reconciling" :
       desired==="stopped" ? (running || draining || this.preparations.has(id) ? "stopping" : "stopped") :
       ready ? "ready" : draining ? "stopping" : this.restoreRetries.has(id) ? "failed" : "starting";
-    return {machineId:id,releaseId:active.id,generation:webIntent?.generation??active.id,desired,observed,
-      ...(running && {instanceId:running.instance.instanceId,provider:running.instance.provider}),
+    const generation=webIntent?.generation??active.id;
+    const instanceId=running?.instance.instanceId;
+    return {machineId:id,releaseId:active.id,generation,desired,observed,
+      ...(instanceId && {instanceId,instanceRef:machineInstanceRef(id,active.id,instanceId,generation),provider:running.instance.provider}),
       policy:active.lifecycle?.revision,requestId:webIntent?.requestId,runtimeError:this.problems.get(id)};
   }
 

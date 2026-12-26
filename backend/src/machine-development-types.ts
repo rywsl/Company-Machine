@@ -61,6 +61,17 @@ export const machineWorkspaceTarget = "/factory/machine-workspace";
 export const machineWorkspaceEnv = "MAO_MACHINE_WORKSPACE";
 export type MachineWorkspace = { root: string; container: boolean; target?: string };
 
+/** Stable identity for one concrete Machine runtime generation. The digest
+ * binds the logical Machine, published release, host instance and control
+ * generation so callers cannot treat a process name or a bare generation as
+ * a portable instance reference. */
+export function machineInstanceRef(machineId: string, releaseId: string, instanceId: string, generation: string): string {
+  if (![machineId, releaseId, instanceId, generation].every(machineIdentifier)) {
+    machineFailure("MACHINE_INSTANCE_INVALID", "Machine 实例身份字段无效");
+  }
+  return digestBytes(canonicalBytes(["mao.machine-instance/1", machineId, releaseId, instanceId, generation]));
+}
+
 export type MachinePublishCandidate = {
   machineId: string;
   businessSystemId: string;
