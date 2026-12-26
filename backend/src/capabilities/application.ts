@@ -83,7 +83,7 @@ export async function applicationProvider(source:Source,context:Context):Promise
     registeredBridge=undefined;
     registeredCrossdeskApplicationId=undefined;
     if (applicationId && host.desktop.clearApplicationProvider) {
-      host.desktop.clearApplicationProvider(applicationId);
+      try { host.desktop.clearApplicationProvider(applicationId); } catch { /* cleanup must not mask the primary failure */ }
     }
     await closeProvider(bridge);
   };

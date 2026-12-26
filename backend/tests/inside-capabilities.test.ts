@@ -592,7 +592,7 @@ test("application provider closes a registered CrossDesk bridge when handshake f
     open:async()=>({read:async()=>({input:{width:1,height:1,rgb:new Uint8Array([0,0,0])},sourceSequence:1,sourceGeneration:state.sourceGeneration,independent:true,elements:[]}),dispatch:async()=>true,close:async()=>{}}),
     operate:async(_generation:string,_epoch:number,work:()=>Promise<unknown>)=>work(),
     registerApplicationProvider:(id:string,provider:Provider)=>{registered=provider; expect(id).toBe("identity");},
-    clearApplicationProvider:(id:string)=>{cleared=id;},
+    clearApplicationProvider:(id:string)=>{cleared=id;throw new Error("host revoke failed");},
     applicationCatalog:{provider:async(id:string)=>{expect(id).toBe("identity");expect(registered).toBe(bridge);return proxy;},discover:async()=>{throw new Error("unused");},callTool:async()=>({})},
   };
   const source={id:"app",machine:"desktop",protocol:"mcp" as const,allow:{identity:{effect:"read" as const,surface:"cli" as const}},
