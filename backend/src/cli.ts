@@ -93,6 +93,10 @@ export const factoryCommands = {
     "ensure-ready",
     "doctor [--image REPOSITORY@sha256:DIGEST]",
   ],
+  lean: [
+    "status [--root PATH]",
+    "ensure [--root PATH]",
+  ],
   storage: [
     "status [--json]",
     "verify [--json]",
@@ -329,6 +333,20 @@ async function runCommand(argv: string[]): Promise<number> {
       return 0;
     }
     throw new CliUsageError(usage("management"));
+  }
+  if (command === "lean") {
+    if (!["status", "ensure"].includes(args[0] ?? "") || args.some((item, index) => item === "--root" && (!args[index + 1] || args[index + 1]!.startsWith("--")))) {
+      throw new CliUsageError(usage("lean"));
+    }
+    const root = value(args, "--root") ?? join(process.env.FACTORY_ROOT ?? ".factory", "lean");
+    const { enableLeanRuntime, leanRuntimeStatus } = await import("./lean-runtime");
+    if (args[0] === "status") {
+      console.log(JSON.stringify(await leanRuntimeStatus(root), null, 2));
+      return 0;
+    }
+    if (process.env.MAO_LEAN_ENABLE !== "1") throw new Error("Lean 工具链未启用，请设置 MAO_LEAN_ENABLE=1 后显式执行 ensure");
+    console.log(JSON.stringify(await enableLeanRuntime({ root }), null, 2));
+    return 0;
   }
   if (command === "maintenance") {
     const directory = process.env.MAO_MAINTENANCE_DIR;
