@@ -79,6 +79,41 @@ export class MachineDevelopment {
     if (row && unit?.kind === "machine" && unit.status !== "archived") return this.decode(row, unit);
   }
 
+  /** Apply a supervisor-owned runtime transition for a concrete adapter.
+   * The accountable owner remains the lifecycle owner, while the write is
+   * fenced by the Machine revision and the management ledger. */
+  async transitionRuntimeLifecycle(machineId: string, type: MachineRuntimeLifecycleEvent["type"], details: {
+    configurationRef?: string; releaseId?: string; incidentId?: string; reason?: string;
+  } = {}): Promise<import("./machine-lifecycle-contract").MachineRuntimeLifecycle | undefined> {
+    const row = await this.row(machineId);
+    const unit = row && await this.store.getBusinessUnit(machineId);
+    if (!row || !unit || unit.kind !== "machine" || unit.status === "archived") return;
+    const state = JSON.parse(row.state) as MachineDevelopmentState;
+    const runtime = state.runtimeLifecycle;
+    if (!runtime) return;
+    const event = {
+      type,
+      actor: { ...runtime.accountableOwner },
+      expectedGeneration: runtime.generation,
+      ...(details.configurationRef && { configurationRef: details.configurationRef }),
+      ...(details.releaseId && { releaseId: details.releaseId }),
+      ...(details.incidentId && { incidentId: details.incidentId }),
+      ...(details.reason && { reason: details.reason }),
+    } as MachineRuntimeLifecycleEvent;
+    const next = transitionMachineRuntimeLifecycle(runtime, event);
+    state.runtimeLifecycle = next;
+    const ledgerActor: MachineActor = { role: "foreman", id: "machine-supervisor", businessSystemId: unit.businessSystemId, projectId: unit.projectId };
+    const changes = await this.commitState(machineId, row.revision, state, ledgerActor, async db => {
+      const result = await db.query(`UPDATE machine_development SET state=?,revision=revision+1 WHERE machine_id=? AND revision=?
+        AND EXISTS (SELECT 1 FROM business_units u JOIN business_systems s ON s.id=u.business_system_id
+          WHERE u.id=? AND u.kind='machine' AND u.status<>'archived' AND s.status='active')`)
+        .run(JSON.stringify(state), machineId, row.revision, machineId);
+      return result.changes ?? 0;
+    });
+    if (!changes) machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "Machine 运行生命周期已发生变化，请读取最新状态后重试");
+    return next;
+  }
+
   async list(systemId?: string) {
     const sql = `SELECT m.* FROM machine_development m JOIN business_units u ON u.id=m.machine_id
       JOIN business_systems s ON s.id=m.business_system_id
@@ -700,7 +735,20 @@ export class MachineDevelopment {
       prepared = await this.options.publish(candidate,async()=>{
         if (actor.active && !await actor.active()) return false;
         await this.guard();
-        return Number((await this.row(machineId))?.revision)===Number(row.revision);
+        const current = await this.row(machineId);
+        if (!current) return false;
+        if (Number(current.revision) === Number(row.revision)) return true;
+        // The Web supervisor persists start/ready transitions in the same
+        // Machine row while the release is being prepared. Those transitions
+        // are fenced independently by runtime generation and must not make an
+        // otherwise unchanged publish appear stale.
+        if (!state.runtimeLifecycle) return false;
+        const stripRuntime = (value: string) => {
+          const parsed = JSON.parse(value) as MachineDevelopmentState;
+          const { runtimeLifecycle: _runtimeLifecycle, runtimeLifecycleHistory: _runtimeLifecycleHistory, ...rest } = parsed;
+          return JSON.stringify(rest);
+        };
+        return stripRuntime(current.state) === stripRuntime(JSON.stringify(state));
       });
     }
     catch (error) {
@@ -722,7 +770,14 @@ export class MachineDevelopment {
       delete state.webIntent;
       state.releases.push(release);
       state.error = undefined;
-      await this.saveVersions(git, record, row, actor);
+      const latest = await this.get(machineId);
+      const latestRow = await this.row(machineId);
+      if (latest?.state.runtimeLifecycle) {
+        state.runtimeLifecycle = latest.state.runtimeLifecycle;
+        state.runtimeLifecycleHistory = latest.state.runtimeLifecycleHistory;
+      }
+      record.state = state;
+      await this.saveVersions(git, record, latestRow ?? row, actor);
     } catch (error) {
       await prepared.discard();
       throw error;

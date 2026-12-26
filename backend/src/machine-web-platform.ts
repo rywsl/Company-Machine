@@ -28,6 +28,8 @@ const cleanupDecision = cleanupPolicy.disposition("stopped","unknown",false);
 const tokenKey = (id: string) => "machine_web_token_" + createHash("sha256").update(id).digest("hex");
 const keyFor = (c: MachinePublishCandidate) => JSON.stringify([c.commit,c.sourceRef,c.runtime,machineBasePath(c.scope),
   c.scope.postgres??null,c.lifecycle??null]);
+const runtimeConfigurationRef = (candidate: MachinePublishCandidate) => candidate.configurationTaskRef
+  ?? `sha256:${createHash("sha256").update(JSON.stringify(["mao.machine-web-runtime/1",candidate.machineId,candidate.commit,candidate.sourceRef])).digest("hex")}`;
 
 export class MachineWebPlatform {
   readonly gateway: MachineWebGateway;
@@ -97,7 +99,18 @@ export class MachineWebPlatform {
     if (apply) {
       this.restoreRetries.delete(id);
       await this.drainPrior(record);
-      if (record.state.webIntent?.desired==="running") await this.reconcile();
+      if (record.state.webIntent?.desired === "stopped") {
+        const lifecycle = (await this.development.get(id))?.state.runtimeLifecycle;
+        if (lifecycle?.kind === "web") {
+          if (["ready", "degraded", "blocked", "starting"].includes(lifecycle.status)) {
+            await this.development.transitionRuntimeLifecycle(id, "stop").catch(() => undefined);
+          }
+          const current = (await this.development.get(id))?.state.runtimeLifecycle;
+          if (current?.kind === "web" && current.status === "stopping") {
+            await this.development.transitionRuntimeLifecycle(id, "stopped").catch(() => undefined);
+          }
+        }
+      } else if (record.state.webIntent?.desired === "running") await this.reconcile();
     }
     const latest=await this.development.get(id);
     if (!latest?.state.active || !latest.state.approval) throw new FactoryError("MACHINE_UNAVAILABLE","Machine 已停用");
@@ -155,7 +168,26 @@ export class MachineWebPlatform {
       const reuse = old && key === old.key && await old.instance.alive();
       if (old && key === old.key && !reuse) await old.instance.close();
       if (candidate && !reuse) {
+        const lifecycle = (await this.development.get(id))?.state.runtimeLifecycle;
+        if (lifecycle?.kind === "web") {
+          if (lifecycle.status === "retired") throw new FactoryError("MACHINE_CONFIGURATION_INVALID", "Machine 运行生命周期已退役");
+          if (["ready", "degraded", "blocked"].includes(lifecycle.status)) {
+            await this.development.transitionRuntimeLifecycle(id, "stop");
+            await this.development.transitionRuntimeLifecycle(id, "stopped");
+          } else if (lifecycle.status === "starting") {
+            await this.development.transitionRuntimeLifecycle(id, "degrade", { reason: "重新启动前清理未完成的运行代次" });
+          } else if (lifecycle.status === "stopping") {
+            await this.development.transitionRuntimeLifecycle(id, "stopped");
+          }
+          const current = (await this.development.get(id))?.state.runtimeLifecycle;
+          if (current && current.status !== "starting") await this.development.transitionRuntimeLifecycle(id, "start");
+        }
         created = await this.start(candidate,async()=>!this.closing && this.running.get(id)===old && (!current || await current()));
+        if (lifecycle?.kind === "web") {
+          await this.development.transitionRuntimeLifecycle(id, "ready", {
+            configurationRef: runtimeConfigurationRef(candidate),
+          });
+        }
         this.unresolved.delete(id);
       }
       const instance = created ?? (reuse ? old.instance : undefined);
@@ -171,7 +203,13 @@ export class MachineWebPlatform {
         if (complete) return;
         complete = true;
         prepared.discard();
-        try { await created?.close(); } finally { release(); }
+        try {
+          if (created && (await this.development.get(id))?.state.runtimeLifecycle?.kind === "web") {
+            await this.development.transitionRuntimeLifecycle(id, "stop").catch(() => undefined);
+            await this.development.transitionRuntimeLifecycle(id, "stopped").catch(() => undefined);
+          }
+          await created?.close();
+        } finally { release(); }
       };
       return {imageDigest:instance?.imageDigest ?? "", discard, activate:() => {
         if (complete) return;
@@ -186,7 +224,12 @@ export class MachineWebPlatform {
         release();
       }};
     } catch (error) {
-      try { await created?.close(); } finally { release(); }
+      try {
+        if (created && (await this.development.get(id))?.state.runtimeLifecycle?.kind === "web") {
+          await this.development.transitionRuntimeLifecycle(id, "degrade", { reason: error instanceof Error ? error.message : "Machine 启动失败" }).catch(() => undefined);
+        }
+        await created?.close();
+      } finally { release(); }
       if (error instanceof FactoryError && error.code==="INSTANCE_UNCONFIRMED") this.nextCleanup = 0;
       this.problems.set(id, error instanceof FactoryError ? error.message : "Machine 端口、路径或运行时不可用");
       throw error;
@@ -211,6 +254,10 @@ export class MachineWebPlatform {
   }
 
   private async remove(id: string) {
+    const lifecycle = (await this.development.get(id))?.state.runtimeLifecycle;
+    if (lifecycle?.kind === "web" && lifecycle.status !== "retired") {
+      await this.development.transitionRuntimeLifecycle(id, "retire", { reason: "Machine 发布或授权已撤销" }).catch(() => undefined);
+    }
     const disconnected = this.postgres.revoke(id);
     const release = await this.lock();
     try {

@@ -74,6 +74,39 @@ test("Web Machine manual stops survive controller restart and stale requests can
   }
 });
 
+test("Web Machine supervisor binds runtime lifecycle to start, stop and restart", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-web-runtime-lifecycle-"));
+  const workspace = { root: join(root, "workspace"), container: false };
+  const app = startServer({ storageRoot: root, dbPath: join(root, "state.db"), legacyPath: join(root, "legacy.db"),
+    runtime: new LocalProvider(), port: 0, dispatchWork: false });
+  try {
+    const system = app.store.createBusinessSystem({ name: "Lifecycle" });
+    const actor = { role: "foreman" as const, id: "foreman", businessSystemId: system.id };
+    const { machineId } = await app.machineWeb.development.execute("machine.dev.create", { name: "Orders" }, actor) as MachineDevelopmentRecord;
+    const run = (op: string, args: Record<string, unknown> = {}) => app.machineWeb.development.execute("machine." + op, { machineId, ...args }, actor, workspace);
+    await mkdir(workspace.root);
+    await writeFile(join(workspace.root, "main.ts"), 'Bun.serve({port:3000,fetch:()=>new Response("ok")})');
+    await run("dev.commit", { workspaceDir: ".", expectedHead: null, message: "Serve orders" });
+    const request = await run("dev.request", { reason: "Orders", scope: { path: "/orders", onManagementPort: true, access: "machine", publishers: [] } }) as MachineDevelopmentRecord;
+    await run("dev.decide", { decision: "approve", requestId: request.state.pending!.id, reason: "Approved" });
+    const deadline = new Date(Date.now() + 60_000).toISOString();
+    await run("runtime.create", { runtimeId: "web-runtime", kind: "web", totalDeadline: deadline });
+    await run("dev.publish");
+    const inspect = () => run("runtime.inspect") as Promise<{ runtime?: { status: string; configurationRef?: string; generation: number } }>;
+    expect(await inspect()).toMatchObject({ runtime: { status: "ready", generation: 0 } });
+    expect((await inspect()).runtime?.configurationRef).toMatch(/^sha256:[0-9a-f]{64}$/);
+    const instance = await run("instance.inspect") as { generation: string };
+    await run("instance.stop", { requestId: "stop", expectedGeneration: instance.generation });
+    expect(await inspect()).toMatchObject({ runtime: { status: "stopped", generation: 0 } });
+    const stopped = await run("instance.inspect") as { generation: string };
+    await run("instance.start", { requestId: "start", expectedGeneration: stopped.generation });
+    expect(await inspect()).toMatchObject({ runtime: { status: "ready", generation: 1 } });
+  } finally {
+    await app.shutdown();
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test("Foreman validates, simulates and publishes pinned Web Machine probes before admission and rollback",{timeout:30_000},async()=>{
   const root=mkdtempSync(join(tmpdir(),"mao-web-policy-"));
   const workspace={root:join(root,"workspace"),container:false};
