@@ -1,0 +1,46 @@
+// 发布时固定的 MRL 边界与责任选择示例。一次评价只接受一个脚本执行帧。
+// 权威来源、当前角色和上下文状态由 MAO 绑定，脚本不能提供这些事实。
+module script_responsibility.
+@input rel frame(release: string, entry: string, origin: string).
+@input rel authored(origin: string, release: string, entry: string, role: string, actor: string, context: string).
+@input rel context_state(mode: string).
+@input rel business_foreman(actor: string, context: string).
+@input rel phase(event: string).
+@input rel proposed(policy: string, step: string, operation: string, target: string, elapsed_s: int).
+@input rel assessed(action: string).
+
+// custom 只增加预先确认过的动作。实际授予权限仍由宿主复查。
+rel permits(policy: string, step: string, operation: string, target: string, within_s: int).
+permits("default", "read", "orders.inspect", "bound_order", 30).
+permits("custom", "read", "orders.inspect", "bound_order", 30).
+permits("custom", "export", "orders.export", "bound_order", 45).
+rel admissible(policy: string, step: string, operation: string, target: string, elapsed_s: int).
+admissible(P,S,A,T,N) :- proposed(P,S,A,T,N), permits(P,S,A,T,L), N >= 0, N < L.
+
+rel inside(action: string).
+inside("retry_script").
+inside("verify").
+rel boundary(state: string, trigger: string).
+boundary("inside","permitted") :- admissible(_,_,_,_,_).
+boundary("exit","out_of_scope") :- proposed(P,S,A,T,N), !admissible(P,S,A,T,N).
+boundary("inside",A) :- assessed(A), inside(A).
+boundary("exit",A) :- assessed(A), !inside(A).
+
+// 作者绑定精确到当前执行的修订、入口与来源记录。当前运行者不参与选人。
+rel author(role: string, actor: string, context: string).
+author(R,A,C) :- frame(V,E,O), authored(O,V,E,R,A,C).
+rel usable(mode: string).
+usable("resume").
+usable("rebuild").
+// Any context state outside the explicit usable set is a handoff boundary.
+// This keeps a newly introduced blocked, expired, or unavailable state from
+// silently losing its accountable owner.
+rel unusable(mode: string).
+unusable(M) :- context_state(M), !usable(M).
+rel responsibility(role: string, actor: string, context: string, dispatch: string).
+responsibility(R,A,C,"script") :- boundary("inside",_), author(R,A,C), phase("initial").
+responsibility(R,A,C,M) :- boundary("exit",_), author(R,A,C), context_state(M), usable(M), phase("initial").
+responsibility("foreman",F,K,"escalate") :- boundary("exit",_), author("operator",_,_), business_foreman(F,K), unusable(_), phase("initial").
+responsibility("foreman",F,K,"escalate") :- boundary("exit",_), author("operator",_,_), business_foreman(F,K), phase("escalate").
+responsibility("foreman",F,K,"foreman_inbox") :- boundary("exit",_), author("foreman",F,_), business_foreman(F,K), context_state("unavailable"), phase("initial").
+responsibility("foreman",F,K,"contain") :- boundary("exit",_), business_foreman(F,K), phase("contain").
