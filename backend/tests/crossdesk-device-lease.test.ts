@@ -176,3 +176,22 @@ test("CrossDesk bootstrap rejects invalid endpoint and token before network acce
   }, fetcher).start()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_INVALID" });
   expect(calls).toBe(0);
 });
+
+test("CrossDesk bootstrap fences a projection to the configured desktop Machine", async () => {
+  const requests: Request[] = [];
+  const lease = new CrossDeskDeviceBootstrapLease({
+    endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/register",
+    token: "invite-token-123456", platform: "win32", arch: "x64", expectedMachineId: "machine.expected",
+    projection: { nodeId: "node-a", machineId: "machine.other", surfaceId: "desktop.a", title: "Windows",
+      endpoint: "https://node.example.invalid/relay", token: "relay-token" },
+  }, async (input, init) => {
+    const request = new Request(input, init);
+    requests.push(request);
+    return request.url.endsWith("/register")
+      ? Response.json({ deviceId: "desktop:bound", authToken: "z".repeat(32), endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/heartbeat" }, { status: 201 })
+      : Response.json({ status: "active" });
+  });
+  await expect(lease.start()).rejects.toMatchObject({ code: "CROSSDESK_MACHINE_BINDING_CONFLICT" });
+  expect(requests.map(request => request.url.endsWith("/register"))).toEqual([true]);
+  lease.stop();
+});

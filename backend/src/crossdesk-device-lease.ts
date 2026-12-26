@@ -22,6 +22,8 @@ export type CrossDeskDeviceBootstrap = {
   platform: string;
   arch: string;
   intervalMs?: number;
+  /** Internal binding fence supplied by MAO when a desktop Machine is known. */
+  expectedMachineId?: string;
   /** Optional self projection. Omit this field to preserve registration-only bootstrap. */
   projection?: CrossDeskDeviceProjectionBootstrap;
 };
@@ -91,7 +93,10 @@ export async function registerCrossDeskDevice(input: CrossDeskDeviceBootstrap, f
 }
 
 async function registerCrossDeskProjection(registration: CrossDeskDeviceRegistration, projection: CrossDeskDeviceProjectionBootstrap,
-  platform: string, fetcher: typeof fetch): Promise<void> {
+  platform: string, fetcher: typeof fetch, expectedMachineId?: string): Promise<void> {
+  if (expectedMachineId !== undefined && projection.machineId !== expectedMachineId) {
+    throw new FactoryError("CROSSDESK_MACHINE_BINDING_CONFLICT", "CrossDesk 投影的 Machine 与本机桌面 Machine 不一致");
+  }
   // Validate the server-provided heartbeat endpoint before deriving the
   // projection route. This prevents a malformed registration response from
   // receiving the device credentials over an insecure or remote HTTP URL.
@@ -141,7 +146,7 @@ export class CrossDeskDeviceBootstrapLease {
       const registration = this.registration ?? await registerCrossDeskDevice(this.bootstrap, this.fetcher);
       this.registration = registration;
       if (this.bootstrap.projection) {
-        await registerCrossDeskProjection(registration, this.bootstrap.projection, this.bootstrap.platform, this.fetcher);
+        await registerCrossDeskProjection(registration, this.bootstrap.projection, this.bootstrap.platform, this.fetcher, this.bootstrap.expectedMachineId);
       }
       this.current = new CrossDeskDeviceLease({ deviceId: registration.deviceId, authToken: registration.authToken,
         intervalMs: registration.intervalMs,

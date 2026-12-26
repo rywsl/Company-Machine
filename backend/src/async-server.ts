@@ -460,7 +460,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       onRevoked: onCrossDeskDeviceRevoked,
     }));
   }
-  else if (options.crossdeskDeviceBootstrap) desktop.setDeviceLease(new CrossDeskDeviceBootstrapLease(options.crossdeskDeviceBootstrap, globalThis.fetch, onCrossDeskDeviceRevoked));
+  else if (options.crossdeskDeviceBootstrap) {
+    const machineId = (options.env ?? process.env).MAO_DESKTOP_MACHINE_ID;
+    desktop.setDeviceLease(new CrossDeskDeviceBootstrapLease({ ...options.crossdeskDeviceBootstrap, ...(machineId && { expectedMachineId: machineId }) }, globalThis.fetch, onCrossDeskDeviceRevoked));
+  }
   const desktopHub = new DesktopSharingHub({ registry: crossdeskDevices });
   desktopHub.add({id:"local",machineId:(options.env ?? process.env).MAO_DESKTOP_MACHINE_ID,surfaceId:"desktop.local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
