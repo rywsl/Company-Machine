@@ -10,4 +10,5 @@ export * from "./proof";
 export * from "./factory";
 export * from "./kernel";
 export * from "./dependent";
+export * from "./inductive";
 export * from "./proof-terms";

@@ -52,3 +52,13 @@ definitionally checked `rfl`, and a restricted `Eq.rec` transport term. The
 or a stable `MRL-PROOF-*` diagnostic. This is an executable proof-term slice,
 not a complete elaborator, tactic framework, inductive theorem prover or claim
 of Lean4 compatibility.
+
+## Stage 5 inductive data and eliminator vertical slice
+
+`backend/mrl/inductive.ts` adds finite inductive declarations, constructor
+checking, exact constructor coverage and a restricted eliminator/proof-term
+surface. The built-in `Nat` and `Bool` declarations cover recursive and
+nullary constructors. `InductiveKernel.eliminate` checks all branches before
+normalizing a constructor case. General dependent pattern elaboration,
+recursive induction hypotheses and Lean4's full recursor generation remain
+future work.

@@ -1261,6 +1261,18 @@ set until its soundness and elaboration stages are accepted.
 | MRL-DEP-TYPE | dependent kernel check | A dependent term has an invalid or mismatched type |
 | MRL-DEP-UNBOUND | dependent kernel check | A dependent term contains an unbound name |
 | MRL-DEP-APPLY | dependent kernel check | An application target is not a Pi type |
+| MRL-IND-DECL | inductive kernel declaration | An inductive declaration is malformed |
+| MRL-IND-DUP | inductive kernel declaration | An inductive or constructor name is duplicated |
+| MRL-IND-FIELD | inductive kernel declaration | An inductive field type is unsupported |
+| MRL-IND-UNBOUND | inductive kernel check | An inductive term contains an unbound name |
+| MRL-IND-CONSTRUCTOR | inductive kernel check | A constructor name is unknown |
+| MRL-IND-ARITY | inductive kernel check | A constructor argument count is invalid |
+| MRL-IND-TYPE | inductive kernel check | An inductive term or constructor field has an invalid type |
+| MRL-IND-SCRUTINEE | inductive kernel check | An eliminator scrutinee is not a known inductive value |
+| MRL-IND-PATTERN | inductive kernel check | An eliminator pattern is invalid |
+| MRL-IND-COVERAGE | inductive kernel check | An eliminator has duplicate or missing constructor branches |
+| MRL-IND-BRANCH | inductive kernel check | Inductive branches have incompatible types |
+| MRL-IND-FUEL | inductive kernel normalization | Inductive normalization exceeded its bounded fuel |
 | MRL-PROOF-ELABORATION | proof elaborator | A proof term needs an expected proposition or cannot be elaborated |
 | MRL-PROOF-UNBOUND | proof elaborator | A proof variable is not present in the proof context |
 | MRL-PROOF-TYPE | proof elaborator | A proof term type does not match its proposition |
