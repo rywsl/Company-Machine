@@ -118,9 +118,9 @@
 | `backend/mrl/pattern-coverage.test.ts` | MRL Kernel Stage 7 的有限构造器覆盖、嵌套模式、冗余分支、构造器元数和递归深度边界 |
 | `backend/mrl/proof-terms.test.ts` | MRL Kernel Stage 4 proof-term/elaborator vertical slice 的变量、lambda、应用、`rfl`、`Eq.rec`、theorem API 与稳定失败诊断 |
 | `backend/mrl/universe.test.ts` | MRL Kernel Stage 6 universe arithmetic 的显式 level、`max` 归一化、累积排序与参数上下文验证 |
-| `backend/tests/crossdesk-device-registry.test.ts` | CrossDesk 一次性设备引导凭据、平台范围、持久登记、撤销和重启恢复、设备令牌一次性回执、心跳续租、投影租约、确定性冲突仲裁、控制面事件台账与令牌不泄漏 |
+| `backend/tests/crossdesk-device-registry.test.ts` | CrossDesk 一次性设备引导凭据、平台范围、持久登记、撤销和重启恢复、设备令牌一次性回执、心跳续租、活动投影绑定的租约、确定性冲突仲裁、投影删除/过期时的租约清理、控制面事件台账与令牌不泄漏 |
 | `backend/tests/crossdesk-device-source.test.ts` | MAO 节点间受管理员 Bearer 保护的 relay-projections 读取、集群筛选、地址校验、恶意投影回执拒绝，以及多 peer 相同回执合并和冲突拒绝 |
-| `backend/tests/crossdesk-device-route.test.ts` | 同步 MAO HTTP 路由允许设备令牌完成注册和自身桌面投影，不把设备请求误判为缺少 MAO Bearer，同时拒绝伪造凭据 |
+| `backend/tests/crossdesk-device-route.test.ts` | 同步和异步 MAO HTTP 路由允许设备令牌完成注册、自身桌面投影和 lease acquire/renew/release，不把设备请求误判为缺少 MAO Bearer；同步 relay-projections 与 browser desktop relay 验证管理员 Bearer、投影脱敏和目标中继行为，同时拒绝伪造凭据 |
 | `backend/tests/crossdesk-device-lease.test.ts` | 宿主持有注册回执的内存心跳客户端、首个心跳失败阻止 LocalDesktop ready、撤销停止续租、传输重试和桌面停用清理 |
 | `backend/tests/crossdesk-application-catalog.test.ts` | 受控主机通过 CrossDesk pipe 发现受限 application MCP tools/resources/prompts，校验应用身份、代次、目录边界并通过同一传输调用 |
 | `backend/tests/desktop-sharing.test.ts` | 多桌面目录登记与按目标路由、远端桌面只读观看、显式接管、输入和交还、投影 reconcile、重复标识与同一 Machine surface 冲突拒绝、relay 凭据轮换时连接代次推进并撤销旧写租约、旧帧回放退休和坏节点隔离、按 Machine 解析本机或集群应用 MCP catalog/provider，并验证远端 application observe/dispatch 修复代次 |
@@ -363,3 +363,4 @@
 ## 9. 风险与注意事项
 
 旧的阶段表和测试数量仅用于历史追踪。真实数据库、容器、浏览器与官方 Harness 的验证需要对应环境、镜像或凭据，按[开发指南](../../docs/zh-CN/development.md)单独执行。
+
