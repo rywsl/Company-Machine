@@ -26,6 +26,18 @@ async function cli() {
   }
   const dry = args.includes("--dry-run");
   if (dry) args.splice(args.indexOf("--dry-run"), 1);
+  const apply = args.includes("--apply");
+  if (apply) args.splice(args.indexOf("--apply"), 1);
+  const take = key => {
+    const index = args.indexOf(key);
+    if (index < 0) return undefined;
+    const value = args[index + 1];
+    if (!value || value.startsWith("--")) throw Error("Invalid option");
+    args.splice(index, 2);
+    return value;
+  };
+  const requestId = take("--request-id");
+  const revision = take("--revision");
   let input = Object.create(null);
   if (args.length === 1 && args[0] === "--stdin") {
     let text = "";
@@ -46,7 +58,14 @@ async function cli() {
       input[key] = inputSchema.properties[key].type === "string" ? value : JSON.parse(value);
     }
   }
-  return call("call", { id, input, dry });
+  const described = await call("describe", { id });
+  if (described.effect === "write") {
+    if (!dry && (!apply || !requestId || !revision)) throw Error("Write requires --apply --request-id and --revision");
+    if (revision && revision !== described.revision) throw Error("Stale revision");
+  } else if (apply || requestId || revision) {
+    throw Error("Write options are only valid for write actions");
+  }
+  return call("call", { id, input, dry, ...(apply && {apply}), ...(requestId && {requestId}), ...(revision && {revision}) });
 }
 
 async function serve() {
@@ -86,7 +105,11 @@ async function serve() {
         reply({ content:[{type:"text",text:JSON.stringify(data)}], structuredContent:data });
       }
       else if (method === "tools/call") {
-        const receipt = await call("call",{id:params.name, input:params.arguments ?? {}});
+        const meta = params?._meta && typeof params._meta === "object" ? params._meta : {};
+        const receipt = await call("call",{id:params.name, input:params.arguments ?? {},
+          ...(typeof meta["mao/revision"] === "string" && {revision:meta["mao/revision"]}),
+          ...(meta["mao/apply"] === true && {apply:true}),
+          ...(typeof meta["mao/requestId"] === "string" && {requestId:meta["mao/requestId"]})});
         const data = receipt.data;
         const value = receipt.protocol === "mcp" ? { content:data.content, structuredContent:data.structuredContent }
           : { content:[{type:"text",text:JSON.stringify(data)}], structuredContent:{ data } };
