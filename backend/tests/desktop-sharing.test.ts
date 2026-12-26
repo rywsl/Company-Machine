@@ -41,12 +41,22 @@ test("desktop sharing hub exposes every registered desktop and routes explicit t
   expect(hub.tabs()).toEqual([]);
 });
 
+test("a stale clustered desktop target cannot fall back to another selected desktop", async () => {
+  const hub = new DesktopSharingHub();
+  hub.add({ id: "node-a", nodeId: "A", machineId: "machine.win", desktop: fake("win") });
+  hub.add({ id: "node-b", nodeId: "B", machineId: "machine.mac", desktop: fake("mac") });
+  await expect(hub.frame()).resolves.toMatchObject({ generation: "win" });
+  await expect(hub.frame().then(() => hub.controlStatus("::mao-desktop", "stale"))).resolves.toBe("free");
+  await expect(hub.claim("::mao-desktop", "stale", async () => true)).rejects.toThrow("桌面目标不存在");
+  await expect(hub.finishControl("::mao-desktop", "stale", "token", "handback", async () => true)).rejects.toThrow("桌面目标不存在");
+});
+
 test("remote desktop adapter keeps viewing passive and requires a fresh explicit lease for input", async()=>{
   const calls:Record<string,unknown>[]=[];
   const remote=new RemoteDesktop(async request=>{
     calls.push(request);
     if(request.op==="bind")return {generation:"remote-g1"};
-    if(request.op==="capture")return {width:1,height:1,frame:1,pixels:Buffer.from([4,5,6,0]).toString("base64")};
+    if(request.op==="capture")return {generation:"remote-g1",width:1,height:1,frame:1,pixels:Buffer.from([4,5,6,0]).toString("base64")};
     if(request.op==="takeover")return {token:"human-1"};
     return {};
   },{accountId:"::mao-desktop",surfaceId:"desktop.mac",title:"macOS",platform:"darwin"});
@@ -97,11 +107,21 @@ test("remote relay loss retires the target and cannot leave a stale tab visible"
   const remote=new RemoteDesktop(async request=>{
     if(request.op==="bind")return {generation:"g"};
     if(lost)throw Error("offline");
-    return {width:1,height:1,frame:1,pixels:Buffer.from([1,2,3,0]).toString("base64")};
+    return {generation:"g",width:1,height:1,frame:1,pixels:Buffer.from([1,2,3,0]).toString("base64")};
   },{accountId:"::mao-desktop",surfaceId:"desktop.win",title:"Windows",platform:"windows"});
   await remote.enable();
   lost=true;
   await expect(remote.frame()).rejects.toThrow("offline");
+  expect(remote.status()).toBe("failed");
+  expect(remote.tab()).toBeUndefined();
+});
+
+test("remote desktop rejects a frame returned for a replaced generation", async () => {
+  const remote = new RemoteDesktop(async request => {
+    if (request.op === "bind") return { generation: "g-current" };
+    return { generation: "g-old", width: 1, height: 1, frame: 1, pixels: Buffer.from([1, 2, 3, 0]).toString("base64") };
+  }, { accountId: "::mao-desktop", surfaceId: "desktop.win", title: "Windows", platform: "win32" });
+  await expect(remote.enable()).rejects.toThrow("代次");
   expect(remote.status()).toBe("failed");
   expect(remote.tab()).toBeUndefined();
 });

@@ -92,7 +92,7 @@ export class DesktopSharingHub implements DesktopControl {
     if (!tab || typeof request.generation!=="string" || request.generation!==tab.id) throw new Error("桌面代次无效");
     if (op==="capture") {
       const frame=await desktop.frame();
-      return {width:frame.width,height:frame.height,frame:frame.frame,pixels:Buffer.from(frame.pixels).toString("base64")};
+      return {generation:frame.generation,width:frame.width,height:frame.height,frame:frame.frame,pixels:Buffer.from(frame.pixels).toString("base64")};
     }
     if (op==="takeover") return desktop.claim(tab.accountId,tab.id,async()=>true);
     if (op==="heartbeat") { desktop.renew(tab.accountId,tab.id,String(request.token??"")); return {}; }
@@ -120,7 +120,9 @@ export class DesktopSharingHub implements DesktopControl {
   private target(account?:string,tab?:string) {
     if (account && tab) {
       const match=this.list().find(({desktop})=>desktop.matches(account,tab));
-      if (match) return match.desktop;
+      // An explicit target is a hard routing boundary. Never fall back to the
+      // currently selected desktop when a stale or disconnected tab is named.
+      return match?.desktop;
     }
     return this.selected ? this.entries.get(this.selected)?.desktop : undefined;
   }
@@ -136,12 +138,12 @@ export class DesktopSharingHub implements DesktopControl {
     return target.frame();
   }
   checkHumanControl(account:string,tab:string,token:string) { return this.select(account,tab).checkHumanControl(account,tab,token); }
-  claim(account:string,tab:string,current:()=>Promise<boolean>) { return this.select(account,tab).claim(account,tab,current); }
+  async claim(account:string,tab:string,current:()=>Promise<boolean>) { return this.select(account,tab).claim(account,tab,current); }
   renew(account:string,tab:string,token:string) { return this.select(account,tab).renew(account,tab,token); }
-  finishControl(account:string,tab:string,token:string,mode:"pause"|"clear"|"handback",current?:()=>Promise<boolean>) {
+  async finishControl(account:string,tab:string,token:string,mode:"pause"|"clear"|"handback",current?:()=>Promise<boolean>) {
     return this.select(account,tab).finishControl(account,tab,token,mode,current);
   }
-  input(account:string,tab:string,token:string,value:BrowserInput,current:()=>Promise<boolean>) {
+  async input(account:string,tab:string,token:string,value:BrowserInput,current:()=>Promise<boolean>) {
     return this.select(account,tab).input(account,tab,token,value,current);
   }
   // A disconnected peer must not prevent the local desktop or healthy peers
@@ -215,7 +217,7 @@ export class RemoteDesktop implements DesktopControl {
     try { result=await this.request({op:"capture",generation:this.generation}); }
     catch(error) { return this.unavailable(error); }
     const width=Number(result.width),height=Number(result.height),frame=Number(result.frame);
-    if (!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||!Number.isSafeInteger(frame)||width<1||height<1||frame<1||typeof result.pixels!=="string") throw new Error("远端桌面画面无效");
+    if (result.generation !== this.generation || !Number.isSafeInteger(width)||!Number.isSafeInteger(height)||!Number.isSafeInteger(frame)||width<1||height<1||frame<1||typeof result.pixels!=="string") throw new Error("远端桌面画面代次无效");
     const pixels=Buffer.from(result.pixels,"base64");
     if (pixels.length!==width*height*4) throw new Error("远端桌面画面长度无效");
     const value=this.frameCache={width,height,frame,pixels,generation:this.generation};
