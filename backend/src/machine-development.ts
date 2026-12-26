@@ -15,8 +15,13 @@ import { webLifecycle } from "./machine-web-policy";
 import {
   configurationTaskRef,
   createConfigurationTask,
+  createMachineRuntimeLifecycle,
   lifecycleReadyForProduction,
+  machineRuntimeLifecycleRef,
   transitionConfigurationTask,
+  transitionMachineRuntimeLifecycle,
+  type MachineCapabilityKind,
+  type MachineRuntimeLifecycleEvent,
   type ConfigurationTaskEvent,
   type LifecycleOwner,
 } from "./machine-lifecycle-contract";
@@ -35,10 +40,12 @@ export type MachineDevelopmentRecord = { machineId: string; businessSystemId: st
 const readOperations = new Set(["machine.dev.list", "machine.dev.status", "machine.dev.history", "machine.dev.diff",
   "machine.instance.inspect",
   "machine.lifecycle.inspect",
+  "machine.runtime.inspect",
   "machine.policy.validate","machine.policy.simulate","machine.policy.diff","machine.policy.explain"]);
 const optionsRead = [...readOperations, "machine.dev.checkout"];
 const optionsWrite = ["machine.dev.create", "machine.dev.invite", "machine.dev.commit", "machine.dev.branch", "machine.dev.request", "machine.dev.decide", "machine.dev.publish", "machine.dev.rollback",
   "machine.lifecycle.create", "machine.lifecycle.transition",
+  "machine.runtime.create", "machine.runtime.transition",
   "machine.policy.draft","machine.policy.publish","machine.policy.rollback",
   "machine.instance.stop","machine.instance.start","machine.instance.restart"];
 export const machineDevelopmentOperations = new Set([...optionsRead, ...optionsWrite]);
@@ -230,6 +237,65 @@ export class MachineDevelopment {
         task: task && { ...task, ref: configurationTaskRef(task) },
         history: (state.configurationHistory ?? []).map(item => ({ ...item, ref: configurationTaskRef(item) })),
       };
+    }
+    if (op === "machine.runtime.inspect") {
+      const runtime = state.runtimeLifecycle;
+      return { machineId,
+        runtime: runtime && { ...runtime, ref: machineRuntimeLifecycleRef(runtime) },
+        history: (state.runtimeLifecycleHistory ?? []).map(item => ({ ...item, ref: machineRuntimeLifecycleRef(item) })),
+      };
+    }
+    if (op === "machine.runtime.create") {
+      if (state.runtimeLifecycle && state.runtimeLifecycle.status !== "retired") {
+        machineFailure("MACHINE_CONFIGURATION_CONFLICT", "当前 Machine 已有未退役的运行生命周期");
+      }
+      if (state.runtimeLifecycle) state.runtimeLifecycleHistory = [...(state.runtimeLifecycleHistory ?? []), state.runtimeLifecycle].slice(-64);
+      const kind = args.kind;
+      if (!["web", "desktop", "inside", "application_mcp", "native_app", "local"].includes(kind as string)) {
+        machineFailure("MACHINE_CONFIGURATION_INVALID", "运行能力类型无效");
+      }
+      const activeConfigurationTask = state.configurationTask && state.configurationTask.status !== "retired"
+        ? state.configurationTask : undefined;
+      const configurationRef = args.configurationRef === undefined
+        ? activeConfigurationTask && configurationTaskRef(activeConfigurationTask)
+        : detail(args.configurationRef, 192, "配置引用无效");
+      if (activeConfigurationTask && configurationRef !== configurationTaskRef(activeConfigurationTask)) {
+        machineFailure("MACHINE_CONFIGURATION_CONFLICT", "运行生命周期必须绑定当前配置任务");
+      }
+      const runtime = createMachineRuntimeLifecycle({
+        id: detail(args.runtimeId ?? args.id, 192, "需要运行生命周期编号"), machineId, kind: kind as MachineCapabilityKind,
+        owner: lifecycleContext(actor, args.context, machineId), now: this.store.timestamp(),
+        totalDeadline: detail(args.totalDeadline, 64, "需要运行生命周期截止时间"),
+        configurationRef,
+        releaseId: args.releaseId === undefined ? undefined : detail(args.releaseId, 192, "发布编号无效"),
+      });
+      state.runtimeLifecycle = runtime;
+      await this.update(machineId, row, state, actor, unit.projectId);
+      return { machineId, runtime: { ...runtime, ref: machineRuntimeLifecycleRef(runtime) } };
+    }
+    if (op === "machine.runtime.transition") {
+      const runtime = state.runtimeLifecycle;
+      if (!runtime) machineFailure("MACHINE_CONFIGURATION_UNAVAILABLE", "当前 Machine 没有运行生命周期");
+      const type = args.type;
+      if (!["start", "ready", "degrade", "block", "stop", "stopped", "retire", "handoff"].includes(type as string)) {
+        machineFailure("MACHINE_CONFIGURATION_INVALID", "运行生命周期事件无效");
+      }
+      const event: MachineRuntimeLifecycleEvent = {
+        type: type as MachineRuntimeLifecycleEvent["type"], actor: lifecycleContext(actor, runtime.accountableOwner.context, machineId),
+        expectedGeneration: Number(args.expectedGeneration), ...(args.at !== undefined && { at: detail(args.at, 64, "事件时间无效") }),
+        ...(type === "ready" && { configurationRef: detail(args.configurationRef, 192, "配置引用无效") }),
+        ...(type === "ready" && args.releaseId !== undefined && { releaseId: detail(args.releaseId, 192, "发布编号无效") }),
+        ...(type === "degrade" && { reason: detail(args.reason, 1500, "需要降级原因") }),
+        ...(type === "block" && { incidentId: detail(args.incidentId, 192, "需要故障编号"), reason: detail(args.reason, 1500, "需要阻塞原因") }),
+        ...(type === "handoff" && { target: lifecycleContext({ role: "foreman", id: detail(args.targetActor, 192, "需要接手 Foreman 编号") }, args.targetContext ?? `business:${systemId}`, machineId), reason: detail(args.reason, 1500, "需要交接原因") }),
+      } as MachineRuntimeLifecycleEvent;
+      if (event.type === "ready" && runtime.configurationRef && event.configurationRef !== runtime.configurationRef) {
+        machineFailure("MACHINE_CONFIGURATION_CONFLICT", "运行就绪引用必须匹配运行生命周期配置引用");
+      }
+      const next = transitionMachineRuntimeLifecycle(runtime, event);
+      state.runtimeLifecycle = next;
+      await this.update(machineId, row, state, actor, unit.projectId);
+      return { machineId, runtime: { ...next, ref: machineRuntimeLifecycleRef(next) } };
     }
     if (op === "machine.lifecycle.create") {
       if (state.configurationTask && state.configurationTask.status !== "retired") {

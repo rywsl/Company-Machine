@@ -40,6 +40,35 @@ export type ConfigurationTaskEvent =
   | { type: "retire"; actor: LifecycleOwner; at?: string; reason?: string }
   | { type: "handoff"; actor: LifecycleOwner; target: LifecycleOwner; at?: string; reason: string };
 
+/** Common runtime lifecycle for every Machine-backed capability.  Web,
+ * desktop, Inside and application-MCP adapters use the same contract even
+ * when their concrete supervisors differ. */
+export type MachineCapabilityKind = "web" | "desktop" | "inside" | "application_mcp" | "native_app" | "local";
+export type MachineRuntimeStatus = "declared" | "starting" | "ready" | "degraded" | "blocked" | "stopping" | "stopped" | "retired";
+export type MachineRuntimeLifecycle = {
+  id: string;
+  machineId: string;
+  kind: MachineCapabilityKind;
+  status: MachineRuntimeStatus;
+  accountableOwner: LifecycleOwner;
+  generation: number;
+  configurationRef?: string;
+  releaseId?: string;
+  incidentId?: string;
+  nextWakeAt: string;
+  totalDeadline: string;
+  evidence: Record<string, unknown>[];
+};
+export type MachineRuntimeLifecycleEvent =
+  | { type: "start"; actor: LifecycleOwner; expectedGeneration: number; at?: string }
+  | { type: "ready"; actor: LifecycleOwner; expectedGeneration: number; configurationRef: string; releaseId?: string; at?: string }
+  | { type: "degrade"; actor: LifecycleOwner; expectedGeneration: number; reason: string; at?: string }
+  | { type: "block"; actor: LifecycleOwner; expectedGeneration: number; incidentId: string; reason: string; at?: string }
+  | { type: "stop"; actor: LifecycleOwner; expectedGeneration: number; at?: string }
+  | { type: "stopped"; actor: LifecycleOwner; expectedGeneration: number; at?: string }
+  | { type: "retire"; actor: LifecycleOwner; expectedGeneration: number; reason?: string; at?: string }
+  | { type: "handoff"; actor: LifecycleOwner; expectedGeneration: number; target: LifecycleOwner; reason: string; at?: string };
+
 const statuses = new Set<ConfigurationStatus>([
   "draft", "configuring", "testing", "approved", "published", "failed", "reconfigure_required", "retired",
 ]);
@@ -52,6 +81,17 @@ const transitions: Record<ConfigurationStatus, Partial<Record<ConfigurationTaskE
   published: { reconfigure: "reconfigure_required", retire: "retired" },
   failed: { start: "configuring", reconfigure: "reconfigure_required", retire: "retired" },
   reconfigure_required: { start: "configuring", retire: "retired" },
+  retired: {},
+};
+
+const runtimeTransitions: Record<MachineRuntimeStatus, Partial<Record<MachineRuntimeLifecycleEvent["type"], MachineRuntimeStatus>>> = {
+  declared: { start: "starting", retire: "retired" },
+  starting: { ready: "ready", degrade: "degraded", block: "blocked", stop: "stopping", handoff: "starting", retire: "retired" },
+  ready: { degrade: "degraded", block: "blocked", stop: "stopping", handoff: "ready", retire: "retired" },
+  degraded: { start: "starting", block: "blocked", stop: "stopping", handoff: "degraded", retire: "retired" },
+  blocked: { start: "starting", stop: "stopping", handoff: "blocked", retire: "retired" },
+  stopping: { stopped: "stopped", block: "blocked" },
+  stopped: { start: "starting", retire: "retired" },
   retired: {},
 };
 
@@ -80,7 +120,7 @@ function checkDeadline(claimBy: string, progressBy: string, totalDeadline: strin
   if (!(claim <= progress && progress <= total)) invalid("deadline_order");
 }
 
-function actorCanOperate(task: ConfigurationTask, actor: LifecycleOwner): boolean {
+function actorCanOperate(task: Pick<ConfigurationTask, "accountableOwner">, actor: LifecycleOwner): boolean {
   return actor.role === task.accountableOwner.role && actor.actor === task.accountableOwner.actor
     && actor.context === task.accountableOwner.context;
 }
@@ -158,5 +198,70 @@ export function transitionConfigurationTask(task: ConfigurationTask, event: Conf
 
 export function lifecycleReadyForProduction(task: ConfigurationTask): boolean {
   return task.status === "published" && !!task.releaseId && !!task.revision;
+}
+
+export function machineRuntimeLifecycleRef(record: Pick<MachineRuntimeLifecycle, "id" | "machineId" | "kind">): string {
+  if (!identifier(record.id) || !identifier(record.machineId) || !["web", "desktop", "inside", "application_mcp", "native_app", "local"].includes(record.kind)) {
+    invalid("runtime_lifecycle_ref");
+  }
+  return digestBytes(canonicalBytes(["mao.machine-runtime-lifecycle/1", record.machineId, record.kind, record.id]));
+}
+
+export function createMachineRuntimeLifecycle(input: {
+  id: string;
+  machineId: string;
+  kind: MachineCapabilityKind;
+  owner: LifecycleOwner;
+  now: string;
+  totalDeadline: string;
+  configurationRef?: string;
+  releaseId?: string;
+  evidence?: Record<string, unknown>[];
+}): MachineRuntimeLifecycle {
+  if (!identifier(input.id) || !identifier(input.machineId) || !owner(input.owner)
+    || !["web", "desktop", "inside", "application_mcp", "native_app", "local"].includes(input.kind)
+    || !instant(input.now) || !instant(input.totalDeadline) || Date.parse(input.totalDeadline) < Date.parse(input.now)
+    || input.configurationRef !== undefined && !/^sha256:[0-9a-f]{64}$/.test(input.configurationRef)
+    || input.releaseId !== undefined && !identifier(input.releaseId)) invalid("runtime_lifecycle_fields");
+  return {
+    id: input.id, machineId: input.machineId, kind: input.kind, status: "declared", accountableOwner: { ...input.owner },
+    generation: 0, nextWakeAt: input.now, totalDeadline: input.totalDeadline,
+    ...(input.configurationRef && { configurationRef: input.configurationRef }), ...(input.releaseId && { releaseId: input.releaseId }),
+    evidence: input.evidence ? input.evidence.map(item => ({ ...item })) : [],
+  };
+}
+
+export function transitionMachineRuntimeLifecycle(record: MachineRuntimeLifecycle, event: MachineRuntimeLifecycleEvent): MachineRuntimeLifecycle {
+  if (!identifier(record.id) || !identifier(record.machineId) || !owner(record.accountableOwner)
+    || !Number.isSafeInteger(record.generation) || record.generation < 0 || !runtimeTransitions[record.status]
+    || !instant(record.nextWakeAt) || !instant(record.totalDeadline)) invalid("runtime_lifecycle_state");
+  if (!owner(event.actor) || !Number.isSafeInteger(event.expectedGeneration) || event.expectedGeneration !== record.generation
+    || !instant(event.at ?? record.nextWakeAt)) invalid("runtime_lifecycle_event");
+  if (!actorCanOperate(record, event.actor)) invalid("runtime_actor_not_accountable");
+  const next = runtimeTransitions[record.status][event.type];
+  if (!next) invalid("runtime_transition");
+  const at = event.at ?? record.nextWakeAt;
+  if (Date.parse(at) < Date.parse(record.nextWakeAt)) invalid("runtime_event_before_next_wake");
+  if (Date.parse(at) > Date.parse(record.totalDeadline)) invalid("runtime_deadline_exceeded");
+  if (event.type === "ready" && !/^sha256:[0-9a-f]{64}$/.test(event.configurationRef)) invalid("runtime_configuration_ref");
+  if (event.type === "ready" && record.configurationRef && event.configurationRef !== record.configurationRef) invalid("runtime_configuration_mismatch");
+  if (event.type === "block" && (!identifier(event.incidentId) || !event.reason)) invalid("runtime_block_evidence");
+  if ((event.type === "degrade" || event.type === "block" || event.type === "handoff") && !event.reason) invalid("runtime_reason");
+  const evidence = [...record.evidence, { type: event.type, at, actor: { ...event.actor }, ...(event.type === "block" && { incidentId: event.incidentId }), ...("reason" in event && event.reason && { reason: event.reason }) }];
+  if (event.type === "handoff") {
+    if (!owner(event.target) || event.target.role !== "foreman") invalid("runtime_handoff_target");
+    return { ...record, accountableOwner: { ...event.target }, nextWakeAt: at, evidence };
+  }
+  const generation = event.type === "start" && ["stopped", "degraded", "blocked"].includes(record.status) ? record.generation + 1 : record.generation;
+  if (event.type === "ready" && event.expectedGeneration !== generation) invalid("runtime_generation");
+  return {
+    ...record, status: next, generation, nextWakeAt: at, evidence,
+    ...(event.type === "ready" && { configurationRef: event.configurationRef, ...(event.releaseId && { releaseId: event.releaseId }) }),
+    ...(event.type === "block" && { incidentId: event.incidentId }),
+  };
+}
+
+export function machineRuntimeReadyForUse(record: MachineRuntimeLifecycle): boolean {
+  return record.status === "ready" && !!record.configurationRef && Number.isSafeInteger(record.generation);
 }
 

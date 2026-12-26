@@ -26,6 +26,10 @@
 - 实现：`backend/src/machine-lifecycle-contract.ts#createConfigurationTask`
 - 实现：`backend/src/machine-lifecycle-contract.ts#transitionConfigurationTask`
 - 实现：`backend/src/machine-lifecycle-contract.ts#configurationTaskRef`
+- 实现：`backend/src/machine-lifecycle-contract.ts#createMachineRuntimeLifecycle`
+- 实现：`backend/src/machine-lifecycle-contract.ts#transitionMachineRuntimeLifecycle`
+- 实现：`backend/src/machine-lifecycle-contract.ts#machineRuntimeReadyForUse`
+- 实现：`backend/src/machine-development.ts#execute`
 - 实现：`backend/src/machine-development-types.ts#MachineDevelopmentState`
 - 实现：`backend/src/machine-git-local.ts#LocalMachineGit`
 - 实现：`backend/src/machine-git-store.ts#MachineRevisionStore`
@@ -79,6 +83,8 @@ Web Machine 的厂长使用 `machine.policy.validate` 读取基线和候选检�
 
 配置监管使用 `machine.lifecycle.inspect`、`machine.lifecycle.create` 和 `machine.lifecycle.transition`。创建任务时明确 `taskId`、`mode=default|custom`、领取截止时间、进展截止时间和总截止时间。任务负责人从当前 Operator 或 Foreman 身份派生，不能在请求中伪造。`handoff` 只能把责任交给同一业务上下文的 Foreman。`approve` 固定 `revision`，`publish` 固定 `releaseId`。任务引用由 Machine 和任务编号计算，交接 epoch 用于事件 fencing，退役任务进入历史清单。存在配置任务的 Machine 只有在任务为 `published`、修订匹配待发布提交且发布编号未被占用时才能上线。发布版本会携带同一 `configurationTaskRef`，实例检查结果和后续运行回执应沿用该引用。
 
+Web、桌面、Inside、应用 MCP、本机原生应用和其他本机 Machine 能力共用运行时生命周期合同。每个能力记录 `kind`、责任人、generation、配置引用、可选 release 和证据。启动、就绪、降级、阻塞、停止、退役和责任交接都必须核对当前 generation、责任人和截止时间。存在活动 `configurationTask` 时，`machine.runtime.create` 在省略 `configurationRef` 时自动绑定该任务的 `configurationTaskRef`，显式提供的摘要必须一致。`ready` 只在配置引用经过摘要校验且不改变已有摘要时成立，旧 generation 不能恢复或写入新实例。
+
 | 操作 | 参数或结果 |
 |---|---|
 | `list`、`status` | 列出可见应用，查看申请、批准、发布历史和错误 |
@@ -89,6 +95,7 @@ Web Machine 的厂长使用 `machine.policy.validate` 读取基线和候选检�
 | `publish`、`rollback` | 厂长指定 `commit` 发布，默认 `main`，按 `releaseId` 回滚 |
 | `machine.lifecycle.inspect` | 返回当前配置任务、稳定 `ref` 和已退役任务历史 |
 | `machine.lifecycle.create`、`machine.lifecycle.transition` | 创建或推进 `default/custom` 配置任务。事件包括 `start`、`begin_testing`、`approve`、`publish`、`fail`、`reconfigure`、`retire` 和 `handoff` |
+| `machine.runtime.inspect`、`machine.runtime.create`、`machine.runtime.transition` | 管理所有 Machine capability kind 的统一运行生命周期、generation、配置引用、责任交接和历史记录 |
 
 Git 网关单独提供 `/git/<repo>.git` 和管理员接口 `/api/v1/git/`。管理请求使用 JSON，写请求须带 `requestId`、`repoId`。GET `repositories` 查询可用性和公开授权元数据。POST `repositories` 创建隔离仓库，`tokens` 签发限时读令牌，明确指定 `write=true` 才允许写。POST `revoke` 按 `tokenId` 撤销。Git 客户端使用独立 Basic 密码令牌或 Bearer 令牌。
 
@@ -166,6 +173,9 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/machine-lifecycle-contract.test.ts#configuration tasks keep a bounded lifecycle and only publish approved revisions`
 - 验收：`backend/tests/machine-lifecycle-contract.test.ts#operator configuration failures hand off to the business Foreman with a new epoch`
 - 验收：`backend/tests/machine-lifecycle-contract.test.ts#a Foreman-authored task cannot be handed to an Operator and expired deadlines are fenced`
+- 验收：`backend/tests/machine-lifecycle-contract.test.ts#all Machine capability kinds share a generation-fenced runtime lifecycle`
+- 验收：`backend/tests/machine-lifecycle-contract.test.ts#runtime lifecycle blocks unsafe recovery and preserves Foreman accountability`
+- 验收：`backend/tests/machine-lifecycle-contract.test.ts#runtime ready keeps an existing configuration digest stable`
 
 - 验收：`backend/tests/machine-web-runtime.test.ts#Web Machine manual stops survive controller restart and stale requests cannot restart the replacement`
 

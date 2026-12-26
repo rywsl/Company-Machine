@@ -131,6 +131,9 @@ export type MachineDevelopmentState = {
   configurationTask?: import("./machine-lifecycle-contract").ConfigurationTask;
   /** Retired configuration tasks remain auditable after a replacement task is created. */
   configurationHistory?: import("./machine-lifecycle-contract").ConfigurationTask[];
+  /** Shared runtime lifecycle for the active Web, desktop, Inside or app MCP capability. */
+  runtimeLifecycle?: import("./machine-lifecycle-contract").MachineRuntimeLifecycle;
+  runtimeLifecycleHistory?: import("./machine-lifecycle-contract").MachineRuntimeLifecycle[];
   /** SQL owns the heads. CAS retains the Git object index and immutable source trees. */
   versions?: { refs: Record<string, string>; objectRoot: string };
   draftBases?: Record<string, { head: string; sharedBase: string | null }>;

@@ -2,7 +2,11 @@ import { expect, test } from "bun:test";
 import {
   configurationTaskRef,
   createConfigurationTask,
+  createMachineRuntimeLifecycle,
   lifecycleReadyForProduction,
+  machineRuntimeLifecycleRef,
+  machineRuntimeReadyForUse,
+  transitionMachineRuntimeLifecycle,
   transitionConfigurationTask,
 } from "../src/machine-lifecycle-contract";
 
@@ -52,5 +56,57 @@ test("a Foreman-authored task cannot be handed to an Operator and expired deadli
   expect(codeOf(() => transitionConfigurationTask(task, { type: "start", actor: operator, at: times.claimBy }))).toBe("MACHINE_CONFIGURATION_INVALID");
   expect(codeOf(() => transitionConfigurationTask(task, { type: "start", actor: foreman, at: "2026-12-26T01:01:00.000Z" }))).toBe("MACHINE_CONFIGURATION_INVALID");
   expect(codeOf(() => transitionConfigurationTask(task, { type: "handoff", actor: foreman, target: operator, reason: "delegate", at: times.claimBy }))).toBe("MACHINE_CONFIGURATION_INVALID");
+});
+
+test("all Machine capability kinds share a generation-fenced runtime lifecycle", () => {
+  const owner = { role: "foreman" as const, actor: "foreman-a", context: "business-a" };
+  const now = "2026-12-26T00:00:00.000Z";
+  const readyRef = "sha256:" + "a".repeat(64);
+  for (const kind of ["web", "desktop", "inside", "application_mcp", "native_app", "local"] as const) {
+    let record = createMachineRuntimeLifecycle({ id: `runtime-${kind}`, machineId: "machine-orders", kind, owner, now, totalDeadline: times.totalDeadline });
+    expect(machineRuntimeLifecycleRef(record)).toMatch(/^sha256:[0-9a-f]{64}$/);
+    record = transitionMachineRuntimeLifecycle(record, { type: "start", actor: owner, expectedGeneration: 0, at: times.claimBy });
+    record = transitionMachineRuntimeLifecycle(record, { type: "ready", actor: owner, expectedGeneration: 0, configurationRef: readyRef, releaseId: "release-1", at: times.progressBy });
+    expect(machineRuntimeReadyForUse(record)).toBe(true);
+    expect(record.status).toBe("ready");
+    expect(() => transitionMachineRuntimeLifecycle(record, { type: "degrade", actor: owner, expectedGeneration: 99, reason: "stale", at: times.progressBy })).toThrow();
+  }
+});
+
+test("runtime readiness cannot replace its bound configuration revision", () => {
+  const owner = { role: "foreman" as const, actor: "foreman-a", context: "business-a" };
+  const first = "sha256:" + "a".repeat(64);
+  const second = "sha256:" + "b".repeat(64);
+  let record = createMachineRuntimeLifecycle({ id: "runtime-bound", machineId: "machine-orders", kind: "desktop", owner,
+    now: times.now, totalDeadline: times.totalDeadline, configurationRef: first });
+  record = transitionMachineRuntimeLifecycle(record, { type: "start", actor: owner, expectedGeneration: 0, at: times.claimBy });
+  expect(() => transitionMachineRuntimeLifecycle(record, { type: "ready", actor: owner, expectedGeneration: 0,
+    configurationRef: second, at: times.progressBy })).toThrow();
+});
+
+test("runtime lifecycle blocks unsafe recovery and preserves Foreman accountability", () => {
+  const operator = { role: "operator" as const, actor: "operator-a", context: "ctx-a" };
+  const foreman = { role: "foreman" as const, actor: "foreman-a", context: "business-a" };
+  let record = createMachineRuntimeLifecycle({ id: "runtime-1", machineId: "machine-orders", kind: "desktop", owner: operator,
+    now: times.now, totalDeadline: times.totalDeadline });
+  record = transitionMachineRuntimeLifecycle(record, { type: "start", actor: operator, expectedGeneration: 0, at: times.claimBy });
+  record = transitionMachineRuntimeLifecycle(record, { type: "block", actor: operator, expectedGeneration: 0, incidentId: "incident-1", reason: "crossdesk_lost", at: times.progressBy });
+  record = transitionMachineRuntimeLifecycle(record, { type: "handoff", actor: operator, expectedGeneration: 0, target: foreman, reason: "operator_unresolved", at: times.progressBy });
+  expect(record.accountableOwner).toEqual(foreman);
+  expect(() => transitionMachineRuntimeLifecycle(record, { type: "start", actor: operator, expectedGeneration: 0, at: times.progressBy })).toThrow();
+});
+
+test("runtime ready keeps an existing configuration digest stable", () => {
+  const owner = { role: "foreman" as const, actor: "foreman-a", context: "business-a" };
+  const firstRef = "sha256:" + "a".repeat(64);
+  const secondRef = "sha256:" + "b".repeat(64);
+  let record = createMachineRuntimeLifecycle({ id: "runtime-config", machineId: "machine-orders", kind: "desktop", owner,
+    now: times.now, totalDeadline: times.totalDeadline, configurationRef: firstRef });
+  record = transitionMachineRuntimeLifecycle(record, { type: "start", actor: owner, expectedGeneration: 0, at: times.claimBy });
+  expect(() => transitionMachineRuntimeLifecycle(record, { type: "ready", actor: owner, expectedGeneration: 0,
+    configurationRef: secondRef, at: times.progressBy })).toThrow();
+  record = transitionMachineRuntimeLifecycle(record, { type: "ready", actor: owner, expectedGeneration: 0,
+    configurationRef: firstRef, at: times.progressBy });
+  expect(record.configurationRef).toBe(firstRef);
 });
 
