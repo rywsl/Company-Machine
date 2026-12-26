@@ -1,10 +1,16 @@
 import { expect, test } from "bun:test";
+import { MrlKernelError } from "./kernel";
 import { parseDependentTerm } from "./dependent";
 import {
   ImplicitElaborator,
   type ImplicitDeclaration,
   type TypeClassInstance,
 } from "./implicit";
+
+function errorCode(run: () => unknown): string {
+  try { run(); } catch (error) { return error instanceof MrlKernelError ? error.code : "unexpected"; }
+  return "none";
+}
 
 const identity: ImplicitDeclaration = {
   name: "identity",
@@ -66,18 +72,18 @@ test("Stage 6 reports stable missing and ambiguous instance diagnostics", () => 
     result: { kind: "var", name: "A" },
   };
   const missing = new ImplicitElaborator({ declarations: [declaration], classes: [{ name: "Default" }] });
-  expect(() => missing.elaborate("needsDefault zero")).toThrow(/no instance of Default/);
+  expect(errorCode(() => missing.elaborate("needsDefault zero"))).toBe("MRL-ELAB-MISSING-INSTANCE");
 
   const instances: TypeClassInstance[] = [
     { name: "first", className: "Default", target: { kind: "var", name: "Nat" }, value: { kind: "var", name: "zero" } },
     { name: "second", className: "Default", target: { kind: "var", name: "Nat" }, value: { kind: "var", name: "zero" } },
   ];
   const ambiguous = new ImplicitElaborator({ declarations: [declaration], classes: [{ name: "Default" }], instances });
-  expect(() => ambiguous.elaborate("needsDefault zero")).toThrow(/multiple instances of Default/);
+  expect(errorCode(() => ambiguous.elaborate("needsDefault zero"))).toBe("MRL-ELAB-AMBIGUOUS-INSTANCE");
 });
 
 test("Stage 6 rejects unsolved and arity errors", () => {
   const elaborator = new ImplicitElaborator({ declarations: [identity] });
-  expect(() => elaborator.elaborateCall("identity", [])).toThrow(/missing explicit argument x/);
+  expect(errorCode(() => elaborator.elaborateCall("identity", []))).toBe("MRL-ELAB-ARITY");
   expect(() => elaborator.elaborateCall("identity", [{ kind: "var", name: "missing" }])).toThrow(/unbound name missing/);
 });
