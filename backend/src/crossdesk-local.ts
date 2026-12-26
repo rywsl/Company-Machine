@@ -58,17 +58,23 @@ export function startCrossDesk(executable:string): Pipe {
   const session = randomUuid();
   const target = randomUuid();
   let closed = false;
+  let pending = Buffer.alloc(0);
   async function receive() {
-    const chunks:Uint8Array[] = [];
-    let count = 0;
+    const limit = 96 * 1024 * 1024;
     for (;;) {
+      const end = pending.indexOf(10);
+      if (end >= 0) {
+        const line = pending.subarray(0, end);
+        pending = pending.subarray(end + 1);
+        if (!line.length) continue;
+        try { return JSON.parse(line.toString("utf8")) as Reply; }
+        catch { throw unavailable(); }
+      }
+      if (pending.length > limit) throw unavailable();
       const part = await reader.read();
-      if (part.done || (count += part.value.length) > 96 * 1024 * 1024) throw unavailable();
-      const end = part.value.indexOf(10);
-      chunks.push(part.value);
-      if (end < 0) continue;
-      if (end !== part.value.length-1) throw unavailable();
-      return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Reply;
+      if (part.done) throw unavailable();
+      pending = Buffer.concat([pending, Buffer.from(part.value)]);
+      if (pending.length > limit) throw unavailable();
     }
   }
   async function close() {
