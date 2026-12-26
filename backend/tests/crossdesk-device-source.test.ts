@@ -79,3 +79,27 @@ test("CrossDesk projection sources retain healthy peers during a partial outage"
   ], async () => { throw new Error("peer unavailable"); });
   await expect(allDown()).rejects.toThrow("peer unavailable");
 });
+
+test("CrossDesk projection sources do not mask invalid or unauthorized peer receipts", async () => {
+  const registration = {
+    id: "desktop:healthy", deviceId: "desktop:healthy", clusterId: "cluster-a", nodeId: "node-a",
+    machineId: "machine-a", surfaceId: "surface-a", title: "Windows", platform: "win32",
+    endpoint: "https://node.example.invalid/relay", token: "relay-token", status: "active" as const,
+    connectionEpoch: 3,
+  };
+  const peers = [
+    { endpoint: "https://mao-bad.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-a-123456", clusterId: "cluster-a" },
+    { endpoint: "https://mao-good.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-b-123456", clusterId: "cluster-a" },
+  ] as const;
+  const malformed = crossDeskProjectionSources(peers, async input =>
+    new URL(String(input)).hostname === "mao-bad.example.invalid"
+      ? Response.json({ projections: [{ id: "malformed" }] })
+      : Response.json({ projections: [registration] }));
+  await expect(malformed()).rejects.toMatchObject({ code: "CROSSDESK_PROJECTION_INVALID" });
+
+  const unauthorized = crossDeskProjectionSources(peers, async input =>
+    new URL(String(input)).hostname === "mao-bad.example.invalid"
+      ? Response.json({ code: "FORBIDDEN_ROLE" }, { status: 403 })
+      : Response.json({ projections: [registration] }));
+  await expect(unauthorized()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_FORBIDDEN" });
+});

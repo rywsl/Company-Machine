@@ -47,10 +47,23 @@ export function crossDeskProjectionSource(peer: CrossDeskProjectionPeer, fetcher
   return async () => {
     const target = new URL(url.href);
     target.searchParams.set("clusterId", peer.clusterId);
-    const response = await fetcher(target, { method: "GET", headers: { authorization: "Bearer " + peer.token, accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(5_000) });
+    let response: Response;
+    try {
+      response = await fetcher(target, { method: "GET", headers: { authorization: "Bearer " + peer.token, accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(5_000) });
+    } catch (error) {
+      throw new FactoryError("CROSSDESK_DEVICE_HEARTBEAT_FAILED", `集群桌面投影读取失败: ${error instanceof Error ? error.message : String(error)}`, {
+        cause: error instanceof Error ? error.message : String(error),
+      });
+    }
     const body = await response.json().catch(() => undefined);
-    if (!response.ok || !body || typeof body !== "object" || Array.isArray(body) || !Array.isArray((body as Record<string, unknown>).projections)) {
-      throw new FactoryError(response.status === 401 || response.status === 403 ? "CROSSDESK_DEVICE_FORBIDDEN" : "CROSSDESK_DEVICE_HEARTBEAT_FAILED", "集群桌面投影读取失败");
+    if (response.status === 401 || response.status === 403) {
+      throw new FactoryError("CROSSDESK_DEVICE_FORBIDDEN", "集群桌面投影读取失败");
+    }
+    if (!response.ok) {
+      throw new FactoryError("CROSSDESK_DEVICE_HEARTBEAT_FAILED", "集群桌面投影读取失败");
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body) || !Array.isArray((body as Record<string, unknown>).projections)) {
+      throw new FactoryError("CROSSDESK_PROJECTION_INVALID", "集群桌面投影回执无效");
     }
     const projections = (body as { projections: unknown[] }).projections;
     if (projections.length > 512 || projections.some(item => !validRegistration(item))) throw new FactoryError("CROSSDESK_PROJECTION_INVALID", "集群桌面投影回执无效");
@@ -83,6 +96,10 @@ export function crossDeskProjectionSources(peers: readonly CrossDeskProjectionPe
     // control-plane outage without taking healthy desktops offline for a
     // partial outage.
     const settled = await Promise.allSettled(sources.map(source => source()));
+    const fatal = settled.find((item): item is PromiseRejectedResult => item.status === "rejected"
+      && item.reason instanceof FactoryError
+      && ["CROSSDESK_PROJECTION_INVALID", "CROSSDESK_DEVICE_FORBIDDEN", "CROSSDESK_DEVICE_INVALID"].includes(item.reason.code));
+    if (fatal) throw fatal.reason;
     const lists = settled.filter((item): item is PromiseFulfilledResult<RemoteDesktopRegistration[]> => item.status === "fulfilled")
       .map(item => item.value);
     if (!lists.length) {
