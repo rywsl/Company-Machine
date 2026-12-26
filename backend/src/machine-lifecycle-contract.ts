@@ -182,6 +182,11 @@ export function transitionConfigurationTask(task: ConfigurationTask, event: Conf
   const evidence = [...task.evidence, { type: event.type, at, actor: { ...event.actor }, ...(event.type === "fail" && { reason: event.reason }),
     ...(event.type === "reconfigure" && { reason: event.reason }), ...(event.type === "retire" && event.reason && { reason: event.reason }) }];
   if (event.type === "handoff") {
+    // Published and retired tasks are terminal from the configuration
+    // supervisor's perspective. Allowing a handoff here would mutate the
+    // accountable owner and epoch after publication, leaving a supposedly
+    // frozen release with a new unresolved responsibility chain.
+    if (task.status === "published" || task.status === "retired") invalid("transition");
     if (!owner(event.target) || event.target.role !== "foreman" || !event.reason) invalid("handoff_target");
     return { ...task, accountableOwner: { ...event.target }, executor: undefined, writer: undefined,
       nextWakeAt: task.progressBy, epoch: task.epoch + 1, evidence: [...evidence, { type: "handoff_reason", reason: event.reason }] };
@@ -266,5 +271,19 @@ export function transitionMachineRuntimeLifecycle(record: MachineRuntimeLifecycl
 
 export function machineRuntimeReadyForUse(record: MachineRuntimeLifecycle): boolean {
   return record.status === "ready" && !!record.configurationRef && Number.isSafeInteger(record.generation);
+}
+
+/**
+ * Return whether a lifecycle record has crossed a persisted supervision
+ * boundary.  This is deliberately pure so both control planes can run the
+ * same check without starting a Machine or calling an external provider.
+ * Terminal configuration and runtime records are excluded.  A due wake or a
+ * total deadline is enough to require a durable Foreman supervision task.
+ */
+export function lifecycleNeedsSupervision(record: Pick<ConfigurationTask, "status" | "nextWakeAt" | "totalDeadline"> | Pick<MachineRuntimeLifecycle, "status" | "nextWakeAt" | "totalDeadline">, now: string): boolean {
+  if (!instant(now) || !instant(record.nextWakeAt) || !instant(record.totalDeadline)) return false;
+  if (record.status === "retired" || record.status === "published" || record.status === "stopped") return false;
+  const at = Date.parse(now);
+  return Date.parse(record.nextWakeAt) <= at || Date.parse(record.totalDeadline) <= at;
 }
 

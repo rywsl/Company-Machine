@@ -5,6 +5,7 @@ import type { SqliteStore } from "./db";
 import type { CommandLedger } from "./management-command";
 import { FactoryError } from "./legacy/errors";
 import { MachineDevelopment, machineBasePath, machinePort, type MachineDevelopmentRecord, type MachinePublishCandidate, type MachineScope } from "./machine-development";
+import { configurationTaskRef, lifecycleNeedsSupervision, machineRuntimeLifecycleRef } from "./machine-lifecycle-contract";
 import { machineInstanceRef } from "./machine-development-types";
 import { MachinePostgres } from "./machine-postgres";
 import { MachineWebGateway, type MachineGatewayRoute } from "./machine-web-gateway";
@@ -351,7 +352,46 @@ export class MachineWebPlatform {
   reconcile(): Promise<void> {
     if (!this.managementPort || this.closing) return Promise.resolve();
     this.checkRetired();
-    return this.recovery ??= this.recover().finally(() => { this.recovery = undefined; });
+    return this.recovery ??= this.superviseLifecycles().then(() => this.recover()).finally(() => { this.recovery = undefined; });
+  }
+
+  /**
+   * Durable watchdog for every Machine capability lifecycle.  Runtime hooks
+   * record transitions, while this control-plane pass guarantees that a
+   * missed wake or deadline creates an accountable Foreman task instead of
+   * leaving a record indefinitely unattended.  The store's idempotent
+   * supervision enqueue collapses repeated ticks to one inbox.
+   */
+  async superviseLifecycles(now = this.options.store.timestamp()): Promise<void> {
+    if (this.closing) return;
+    const tasks: { key: string; body: string; metadata: Record<string, unknown> }[] = [];
+    for (const record of await this.development.list()) {
+      const task = record.state.configurationTask;
+      if (task && lifecycleNeedsSupervision(task, now)) {
+        const ref = configurationTaskRef(task);
+        tasks.push({
+          key: `configuration:${record.machineId}:${ref}:${task.epoch}`,
+          body: `Machine 配置生命周期已到期或错过检查点。请由负责的 ${task.accountableOwner.role} ${task.accountableOwner.actor} 处理，确认前不要继续配置或发布。`,
+          metadata: { source: "machine-lifecycle", kind: "configuration", machineId: record.machineId,
+            business_system_id: record.businessSystemId, ...(record.projectId && { project_id: record.projectId }),
+            taskRef: ref, epoch: task.epoch, accountableOwner: task.accountableOwner,
+            nextWakeAt: task.nextWakeAt, totalDeadline: task.totalDeadline },
+        });
+      }
+      const runtime = record.state.runtimeLifecycle;
+      if (runtime && lifecycleNeedsSupervision(runtime, now)) {
+        const ref = machineRuntimeLifecycleRef(runtime);
+        tasks.push({
+          key: `runtime:${record.machineId}:${ref}:${runtime.generation}`,
+          body: `Machine 运行生命周期已到期或错过检查点。请由负责的 ${runtime.accountableOwner.role} ${runtime.accountableOwner.actor} 处理，确认前不要恢复写入或重启。`,
+          metadata: { source: "machine-lifecycle", kind: "runtime", machineId: record.machineId,
+            business_system_id: record.businessSystemId, ...(record.projectId && { project_id: record.projectId }),
+            runtimeRef: ref, generation: runtime.generation, accountableOwner: runtime.accountableOwner,
+            nextWakeAt: runtime.nextWakeAt, totalDeadline: runtime.totalDeadline },
+        });
+      }
+    }
+    if (tasks.length) await this.options.store.enqueueSupervisionTasks("machine-runtime", tasks);
   }
 
   private async recover() {

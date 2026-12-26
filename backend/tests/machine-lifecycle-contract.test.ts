@@ -8,6 +8,7 @@ import {
   machineRuntimeReadyForUse,
   transitionMachineRuntimeLifecycle,
   transitionConfigurationTask,
+  lifecycleNeedsSupervision,
 } from "../src/machine-lifecycle-contract";
 
 const times = {
@@ -56,6 +57,21 @@ test("a Foreman-authored task cannot be handed to an Operator and expired deadli
   expect(codeOf(() => transitionConfigurationTask(task, { type: "start", actor: operator, at: times.claimBy }))).toBe("MACHINE_CONFIGURATION_INVALID");
   expect(codeOf(() => transitionConfigurationTask(task, { type: "start", actor: foreman, at: "2026-12-26T01:01:00.000Z" }))).toBe("MACHINE_CONFIGURATION_INVALID");
   expect(codeOf(() => transitionConfigurationTask(task, { type: "handoff", actor: foreman, target: operator, reason: "delegate", at: times.claimBy }))).toBe("MACHINE_CONFIGURATION_INVALID");
+});
+
+test("published and retired configuration tasks cannot reopen accountability through handoff", () => {
+  let published = createConfigurationTask({ id: "config-terminal-published", machineId: "machine-orders", owner: foreman, ...times });
+  published = transitionConfigurationTask(published, { type: "start", actor: foreman, at: times.claimBy });
+  published = transitionConfigurationTask(published, { type: "begin_testing", actor: foreman, at: times.progressBy });
+  published = transitionConfigurationTask(published, { type: "approve", actor: foreman, revision: "revision-terminal", at: times.progressBy });
+  published = transitionConfigurationTask(published, { type: "publish", actor: foreman, releaseId: "release-terminal", at: times.progressBy });
+  expect(() => transitionConfigurationTask(published, { type: "handoff", actor: foreman, target: foreman, reason: "late", at: times.progressBy }))
+    .toThrow();
+
+  let retired = createConfigurationTask({ id: "config-terminal-retired", machineId: "machine-orders", owner: foreman, ...times });
+  retired = transitionConfigurationTask(retired, { type: "retire", actor: foreman, reason: "superseded", at: times.claimBy });
+  expect(() => transitionConfigurationTask(retired, { type: "handoff", actor: foreman, target: foreman, reason: "late", at: times.progressBy }))
+    .toThrow();
 });
 
 test("all Machine capability kinds share a generation-fenced runtime lifecycle", () => {
@@ -112,5 +128,14 @@ test("runtime ready keeps an existing configuration digest stable", () => {
   record = transitionMachineRuntimeLifecycle(record, { type: "ready", actor: owner, expectedGeneration: 0,
     configurationRef: firstRef, at: times.progressBy });
   expect(record.configurationRef).toBe(firstRef);
+});
+
+test("lifecycle supervision is due only for non-terminal missed wakes or deadlines", () => {
+  const now = "2026-12-26T02:00:00.000Z";
+  expect(lifecycleNeedsSupervision({ status: "configuring", nextWakeAt: "2026-12-26T01:00:00.000Z", totalDeadline: "2026-12-26T03:00:00.000Z" }, now)).toBe(true);
+  expect(lifecycleNeedsSupervision({ status: "testing", nextWakeAt: "2026-12-26T03:00:00.000Z", totalDeadline: "2026-12-26T03:00:00.000Z" }, now)).toBe(false);
+  expect(lifecycleNeedsSupervision({ status: "published", nextWakeAt: "2026-12-26T00:00:00.000Z", totalDeadline: "2026-12-26T01:00:00.000Z" }, now)).toBe(false);
+  expect(lifecycleNeedsSupervision({ status: "ready", nextWakeAt: "2026-12-26T03:00:00.000Z", totalDeadline: "2026-12-26T01:00:00.000Z" }, now)).toBe(true);
+  expect(lifecycleNeedsSupervision({ status: "stopped", nextWakeAt: "2026-12-26T00:00:00.000Z", totalDeadline: "2026-12-26T01:00:00.000Z" }, now)).toBe(false);
 });
 
