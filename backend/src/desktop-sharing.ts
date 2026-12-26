@@ -44,6 +44,10 @@ export class DesktopSharingHub implements DesktopControl {
   add(registration:DesktopRegistration) {
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(registration.id)) throw new Error("桌面登记标识无效");
     if (this.entries.has(registration.id)) throw new Error("桌面登记标识已存在");
+    if (registration.machineId && registration.surfaceId && this.list().some(item =>
+      item.machineId === registration.machineId && item.surfaceId === registration.surfaceId)) {
+      throw new Error("同一 Machine 桌面表面已登记");
+    }
     this.entries.set(registration.id,registration);
     const notify = () => {
       // A clustered target is disposable once its authenticated relay dies.
@@ -136,6 +140,11 @@ export class DesktopSharingHub implements DesktopControl {
           conflicts.set(previous,"同一 Machine 桌面表面存在冲突投影");
           conflicts.set(id,"同一 Machine 桌面表面存在冲突投影");
         } else surfaces.set(surface,id);
+      if (surface && this.list().some(existing => !this.projected.has(existing.id)
+        && existing.machineId && existing.surfaceId
+        && `${existing.machineId}\u0000${existing.surfaceId}` === surface)) {
+        conflicts.set(id,"同一 Machine 桌面表面已被本机或静态桌面登记");
+      }
       }
     }
     for (const [id,message] of conflicts) {
@@ -200,7 +209,9 @@ export class DesktopSharingHub implements DesktopControl {
    */
   applicationCatalogForMachine(machineId:string):CrossDeskApplicationCatalog {
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(machineId)) throw new Error("桌面 Machine 标识无效");
-    const registration = this.list().find(item => item.machineId === machineId || item.id === machineId);
+    const matches = this.list().filter(item => item.machineId === machineId || item.id === machineId);
+    if (matches.length > 1) throw new Error("桌面 Machine 标识不唯一");
+    const registration = matches[0];
     const catalog = registration?.desktop.applicationCatalog;
     if (!registration || !catalog || !registration.desktop.tab()) throw new Error("桌面应用 MCP 不可用");
     return catalog;
@@ -219,7 +230,9 @@ export class DesktopSharingHub implements DesktopControl {
    * a source is moved to another MAO node. */
   applicationBindingForMachine(machineId:string):DesktopApplicationBinding {
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(machineId)) throw new Error("桌面 Machine 标识无效");
-    const registration = this.list().find(item => item.machineId === machineId || item.id === machineId);
+    const matches = this.list().filter(item => item.machineId === machineId || item.id === machineId);
+    if (matches.length > 1) throw new Error("桌面 Machine 标识不唯一");
+    const registration = matches[0];
     const binding = registration?.desktop.applicationBinding?.();
     if (!registration || !binding || !registration.desktop.tab()) throw new Error("桌面应用 Machine 不可用");
     return binding;
@@ -458,7 +471,12 @@ export class RemoteDesktop implements DesktopControl {
   private connectionEpoch=0;
   private applicationEpoch=0;
   private request(request:Record<string,unknown>) {
-    return this.call({...request,...(this.descriptor.desktopId ? {desktopId:this.descriptor.desktopId} : {}),...(this.descriptor.holderId ? {holderId:this.descriptor.holderId} : {}),...(this.connectionEpoch ? {connectionEpoch:this.connectionEpoch} : {})});
+    const requestId = typeof request.requestId === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(request.requestId)
+      ? request.requestId : undefined;
+    const holder = this.descriptor.holderId && request.op === "application.call" && requestId
+      ? `${this.descriptor.holderId.slice(0, 60)}:${requestId.slice(0, 60)}`
+      : this.descriptor.holderId;
+    return this.call({...request,...(this.descriptor.desktopId ? {desktopId:this.descriptor.desktopId} : {}),...(holder ? {holderId:holder} : {}),...(this.connectionEpoch ? {connectionEpoch:this.connectionEpoch} : {})});
   }
   private fail() {
     this.token=undefined; this.generation=""; this.applicationEpoch=0; this.mode="failed"; this.frameCache=undefined; this.changed();

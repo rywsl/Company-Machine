@@ -126,6 +126,41 @@ test("sync app exposes authenticated relay projections and browser desktop relay
   }
 });
 
+test("sync app exposes redacted CrossDesk desktop events to administrators with cursor pagination", async () => {
+  const oldToken = process.env.MAO_AUTH_TOKEN;
+  const oldCsrf = process.env.MAO_CSRF_TOKEN;
+  process.env.MAO_AUTH_TOKEN = "cluster-event-route-token";
+  process.env.MAO_CSRF_TOKEN = "cluster-event-route-csrf";
+  const registry = new CrossDeskDeviceRegistry(":memory:");
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", crossdeskDevices: registry, dispatchWork: false });
+  try {
+    const registration = registry.register(
+      registry.issue({ clusterId: "cluster-events", expiresAt: "2027-01-01T00:00:00.000Z" }).token,
+      { platform: "linux", arch: "x64" },
+    );
+    registry.upsertDesktopProjection(registration.device.deviceId, {
+      nodeId: "node-events", machineId: "machine-events", surfaceId: "desktop-events", title: "Linux",
+      platform: "linux", endpoint: "https://node.example.invalid/relay", token: "relay-secret",
+    });
+    const headers = { authorization: "Bearer cluster-event-route-token" };
+    const first = await app.fetch(new Request("https://mao.example/api/v1/crossdesk/devices/events?clusterId=cluster-events&limit=1", { headers }));
+    expect(first.status).toBe(200);
+    const firstBody = await first.json() as { events: Array<{ id: string; kind: string; token?: string }> };
+    expect(firstBody.events).toHaveLength(1);
+    expect(firstBody.events[0]).toMatchObject({ kind: "device_registered" });
+    expect(firstBody.events[0]).not.toHaveProperty("token");
+    const next = await app.fetch(new Request(`https://mao.example/api/v1/crossdesk/devices/events?clusterId=cluster-events&after=${encodeURIComponent(firstBody.events[0]!.id)}`, { headers }));
+    expect((await next.json() as { events: Array<{ kind: string }> }).events[0]).toMatchObject({ kind: "projection_upserted" });
+    const denied = await app.fetch(new Request("https://outside.example/api/v1/crossdesk/devices/events?clusterId=cluster-events"));
+    expect(denied.status).toBe(401);
+  } finally {
+    await app.shutdown();
+    registry.close();
+    if (oldToken === undefined) delete process.env.MAO_AUTH_TOKEN; else process.env.MAO_AUTH_TOKEN = oldToken;
+    if (oldCsrf === undefined) delete process.env.MAO_CSRF_TOKEN; else process.env.MAO_CSRF_TOKEN = oldCsrf;
+  }
+});
+
 test("async app permits authenticated CrossDesk self projection without an MAO bearer", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-crossdesk-device-route-"));
   const registry = new CrossDeskDeviceRegistry(":memory:");

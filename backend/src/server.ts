@@ -584,6 +584,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     : options.desktopProjectionClusterId
       ? () => crossdeskDevices.listDesktopRelayRegistrations(options.desktopProjectionClusterId!)
       : undefined);
+  const crossdeskSweepTimer = setInterval(() => {
+    try { crossdeskDevices.sweepExpired(); } catch { /* shutdown or a fenced store will close the timer below */ }
+  }, 5_000);
+  (crossdeskSweepTimer as ReturnType<typeof setInterval> & { unref?: () => void }).unref?.();
   let desktopProjectionTimer: ReturnType<typeof setInterval> | undefined;
   let desktopProjectionSyncGeneration = 0;
   if (desktopProjectionSource) {
@@ -4257,6 +4261,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     // remote desktop that has already been disabled and removed.
     desktopProjectionSyncGeneration++;
     if (desktopProjectionTimer) clearInterval(desktopProjectionTimer);
+    clearInterval(crossdeskSweepTimer);
     perceptionRuntime?.close();
     unsubscribeAuthorization();
     unsubscribeForemanQueue();

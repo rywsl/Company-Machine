@@ -228,7 +228,7 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 
 设备注册台账由 `CrossDeskDeviceRegistry` 持久化。管理员通过 `/api/v1/crossdesk/devices/invite` 或异步等价入口签发一次性引导凭据，目标端只提交该凭据、平台和架构到 `/api/v1/crossdesk/devices/register`。注册成功后凭据立即核销，平台不符、过期、重复消费和已撤销设备均拒绝。管理员可通过 `revoke` 使设备失效，重启后登记状态和撤销状态保持不变。桌面投影必须绑定活动设备，校验 HTTPS 或本机回环中继地址、节点和 Machine 标识。管理员可以写入或读取投影元数据，已登记设备只能通过 `projection/self` 携带自身设备令牌写入自己的投影，任何公开读取都不返回中继凭据。设备也可以使用自身令牌调用 `lease/acquire`、`lease/renew` 和 `lease/release`，变更活动投影对应的单写者桌面租约。租约凭据只在 acquire 回执中返回，续租和释放必须带当前 holder、epoch 和令牌。
 
-控制面同时持久化 CrossDesk 桌面事件台账。设备注册、撤销、投影更新或删除、投影和租约过期、租约领取、续租和释放均写入事件，状态变更与事件在同一 SQLite 事务内提交。事件只含集群、设备、Machine、surface、holder、epoch 与时间等可审计元数据，不保存 relay token、设备令牌、输入内容或画面。通过 `CrossDeskDeviceRegistry.listDesktopEvents` 可按集群、设备或 Machine 查询有界事件序列，并用 `after` 事件 ID 游标继续分页，重启后仍可回读。`sweepExpired()` 与 `tick()` 可由控制面定时调用，原子清理过期投影和租约并避免重复事件。事件台账用于故障复盘和责任核对，不替代当前投影与租约状态。
+控制面同时持久化 CrossDesk 桌面事件台账。设备注册、撤销、投影更新或删除、投影和租约过期、租约领取、续租和释放均写入事件，状态变更与事件在同一 SQLite 事务内提交。事件只含集群、设备、Machine、surface、holder、epoch 与时间等可审计元数据，不保存 relay token、设备令牌、输入内容或画面。通过 `CrossDeskDeviceRegistry.listDesktopEvents` 或管理员保护的 `GET /api/v1/crossdesk/devices/events`（异步控制面使用对应 `/api/async` 路径）可按集群、设备或 Machine 查询有界事件序列，并用 `after` 事件 ID 游标继续分页，重启后仍可回读。`sweepExpired()` 与 `tick()` 可由控制面定时调用，原子清理过期投影和租约并避免重复事件。事件台账用于故障复盘和责任核对，不替代当前投影与租约状态。
 
 Machine 监管器按固定周期巡检配置任务与运行生命周期的 `nextWakeAt` 和 `totalDeadline`。非终态记录错过检查点或超过期限时，控制面以稳定键写入一条 Foreman supervision 任务，包含 Machine、配置或运行生命周期引用、当前 epoch/generation、责任人和时间边界。重复巡检只复用原任务，不能重复派单。任务未被领取前不得恢复写入或重启，确保任何自定义生命周期都不会落入无人负责状态。
 

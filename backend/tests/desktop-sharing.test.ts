@@ -454,6 +454,43 @@ test("hub rejects duplicate projection ids and conflicting Machine surfaces inst
   expect(hub.list().map(item=>item.id)).toEqual(["local"]);
 });
 
+test("hub rejects a projected surface that collides with a local or static desktop", () => {
+  const hub = new DesktopSharingHub();
+  hub.add({ id: "local", machineId: "machine.a", surfaceId: "desktop.a", desktop: fake("local") });
+  const result = hub.syncRemotes([{
+    id: "remote", nodeId: "N", machineId: "machine.a", surfaceId: "desktop.a",
+    endpoint: "https://node.example.invalid/relay", token: "secret", platform: "linux",
+  }]);
+  expect(result.added).toEqual([]);
+  expect(result.failed).toEqual([{ id: "remote", message: "同一 Machine 桌面表面已被本机或静态桌面登记" }]);
+  expect(hub.list().map(item => item.id)).toEqual(["local"]);
+});
+
+test("Machine-scoped application routes reject ambiguous multi-surface registrations", () => {
+  const hub = new DesktopSharingHub();
+  hub.add({ id: "desktop-a", machineId: "machine.a", surfaceId: "surface.a", desktop: fake("a") });
+  hub.add({ id: "desktop-b", machineId: "machine.a", surfaceId: "surface.b", desktop: fake("b") });
+  expect(() => hub.applicationCatalogForMachine("machine.a")).toThrow("不唯一");
+  expect(() => hub.applicationBindingForMachine("machine.a")).toThrow("不唯一");
+});
+
+test("remote application writes derive a distinct durable holder from requestId", async () => {
+  const calls: Record<string, unknown>[] = [];
+  const remote = new RemoteDesktop(async request => {
+    calls.push(request);
+    if (request.op === "bind") return { generation: "g" };
+    if (request.op === "capture") return { generation: "g", width: 1, height: 1, frame: 1, pixels: Buffer.from([1, 2, 3, 0]).toString("base64") };
+    if (request.op === "application.catalog") return { applicationId: "editor", generation: "app-g", revision: "r1", tools: [{ name: "write", inputSchema: {}, effect: "write" }] };
+    if (request.op === "application.call") return { result: { ok: true } };
+    return {};
+  }, { accountId: "::mao-desktop", surfaceId: "desktop.a", title: "Linux", platform: "linux", desktopId: "remote", holderId: "relay:node-a" });
+  await remote.enable();
+  const provider = await remote.applicationCatalog.provider("editor");
+  await provider.actions[0]!.invoke({}, "request-42");
+  const call = calls.find(item => item.op === "application.call");
+  expect(call).toMatchObject({ holderId: "relay:node-a:request-42" });
+});
+
 test("remote relay loss retires the target and cannot leave a stale tab visible",async()=>{
   let lost=false;
   const remote=new RemoteDesktop(async request=>{
