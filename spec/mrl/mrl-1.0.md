@@ -1238,6 +1238,24 @@ i(V) :- x(V).                          // x(v: float)、i(v: int)：MRL-TYPE（�
 
 ## 9. 错误码
 
+Kernel stage-1 diagnostics use the `MRL-KERNEL-*` namespace. They are defined
+in `spec/mrl/kernel-core.md` and are intentionally separate from the MRL 1.0
+expression, template and relation diagnostics below. The stage-1 kernel is an
+executable formalization boundary and does not extend the MRL 1.0 conformance
+set until its soundness and elaboration stages are accepted.
+
+| Kernel code | Stage | Meaning |
+| --- | --- | --- |
+| `MRL-KERNEL` | kernel | Generic kernel failure |
+| `MRL-KERNEL-SYNTAX` | kernel parse | Kernel source syntax is invalid |
+| `MRL-KERNEL-TYPE` | kernel check | A declaration or term has an invalid type |
+| `MRL-KERNEL-DUP` | kernel check | A module, inductive, definition or theorem is duplicated |
+| `MRL-KERNEL-FUEL` | kernel normalization | Normalization exceeded its bounded fuel |
+| `MRL-KERNEL-MATCH` | kernel normalization | Pattern matching is non-exhaustive or invalid |
+| `MRL-KERNEL-PROOF` | kernel proof | The declared proof does not establish its proposition |
+| `MRL-KERNEL-TERMINATION` | kernel check | Structural recursion cannot be established |
+| `MRL-KERNEL-UNBOUND` | kernel check | A term contains an unbound name |
+
 阶段：**静态** = 编译期（解析、静态检查、规则程序的装配），**运行期** = 求值期。“警告”不使编译失败，其余都是错误。
 
 | 错误码 | 阶段 | 含义 | 典型触发 |
