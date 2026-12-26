@@ -5,8 +5,8 @@ import { stdin, stdout } from "node:process";
 const args = process.argv.slice(2);
 const native = args[0] === "serve";
 const surface = native ? "native" : "cli";
-const call = (op, params = {}) => request("capability." + op, { ...params, surface,
-  ...(native && { channel: process.env.MAO_INSIDE_CHANNEL }) });
+const call = (op, params = {}, options = {}) => request("capability." + op, { ...params, surface,
+  ...(native && { channel: process.env.MAO_INSIDE_CHANNEL }) }, options);
 const print = data => stdout.write(JSON.stringify(data) + "\n");
 const code = error => /^[A-Z0-9_]+$/.test(error?.code ?? "") ? error.code : "CAPABILITY_FAILED";
 
@@ -71,24 +71,30 @@ async function cli() {
 async function serve() {
   const internal = JSON.parse(process.env.MAO_PERCEPTION_TOOLS ?? "[]");
   let initialized = false, ready = false;
+  const cancellations = new Map();
+  const pending = new Set();
+  let toolQueue = Promise.resolve();
   const info = { name: "mao-inside", version: "1" };
   const legacy = "2025-11-25", modern = "2026-07-28";
-  for await (const line of createInterface({ input: stdin, crlfDelay: Infinity })) {
-    let message;
-    try { message = JSON.parse(line); }
-    catch { print({ jsonrpc:"2.0", id:null, error:{ code:-32700, message:"Parse error" } }); continue; }
-    if (!message || message.jsonrpc !== "2.0") continue;
+  const handle = async (message, suppliedController) => {
+    if (!message || message.jsonrpc !== "2.0") return;
     const { id, method, params } = message;
     const version = params?._meta?.["io.modelcontextprotocol/protocolVersion"];
     const stateless = version === modern;
     if (id === undefined) {
       if (method === "notifications/initialized" && initialized) ready = true;
-      continue;
+      if (method === "notifications/cancelled") {
+        const requestId = params?.requestId;
+        if (typeof requestId === "string" || typeof requestId === "number") cancellations.get(String(requestId))?.abort();
+      }
+      return;
     }
-    const error = (code, message) => print({ jsonrpc:"2.0", id, error:{ code, message } });
+    const error = (status, text) => print({ jsonrpc:"2.0", id, error:{ code:status, message:text } });
     const reply = result => print({ jsonrpc:"2.0", id, result: stateless ? { ...result, resultType:"complete",
       _meta:{ ...result._meta, "io.modelcontextprotocol/serverInfo":info },
       ...(["server/discover","tools/list"].includes(method) && { ttlMs:0, cacheScope:"private" }) } : result });
+    const controller = method === "tools/call" ? (suppliedController ?? new AbortController()) : undefined;
+    if (controller) cancellations.set(String(id), controller);
     try {
       if (version !== undefined && !stateless) error(-32022, "Unsupported protocol version");
       else if (method === "ping") reply({});
@@ -101,10 +107,9 @@ async function serve() {
         const external = process.env.MAO_INSIDE_CHANNEL ? await call("list") : [];
         reply({tools:[...internal,...external]});
       } else if (method === "tools/call" && internal.some(tool => tool.name === params?.name)) {
-        const data = await request(params.name, params.arguments ?? {});
+        const data = await request(params.name, params.arguments ?? {}, { signal: controller?.signal });
         reply({ content:[{type:"text",text:JSON.stringify(data)}], structuredContent:data });
-      }
-      else if (method === "tools/call") {
+      } else if (method === "tools/call") {
         const meta = params?._meta && typeof params._meta === "object" ? params._meta : {};
         const described = await call("describe", { id: params?.name });
         const revision = typeof meta["mao/revision"] === "string" ? meta["mao/revision"] : undefined;
@@ -116,6 +121,7 @@ async function serve() {
         } else if (apply || requestId || revision) {
           throw Error("WRITE_OPTIONS_ON_READ");
         }
+        controller?.signal.throwIfAborted();
         const receipt = await call("call",{id:params.name, input:params.arguments ?? {},
           ...(revision && {revision}), ...(apply && {apply}), ...(requestId && {requestId})});
         const data = receipt.data;
@@ -124,11 +130,40 @@ async function serve() {
         reply({ ...value, _meta:{"mao/receipt":{id:receipt.id,revision:receipt.revision,status:receipt.status}} });
       } else error(-32601, "Method not found");
     } catch (cause) {
-      if (method === "tools/call") reply({isError:true,content:[{type:"text",text:code(cause)}]});
+      if (method === "tools/call" && (cause?.name === "AbortError" || cause?.code === "ABORT_ERR")) error(-32800, "Request cancelled");
+      else if (method === "tools/call") reply({isError:true,content:[{type:"text",text:code(cause)}]});
       else error(-32000,code(cause));
+    } finally {
+      if (controller) cancellations.delete(String(id));
+    }
+  };
+  for await (const line of createInterface({ input: stdin, crlfDelay: Infinity })) {
+    let message;
+    try { message = JSON.parse(line); }
+    catch { print({ jsonrpc:"2.0", id:null, error:{ code:-32700, message:"Parse error" } }); continue; }
+    // Keep the protocol handshake and discovery messages ordered. Tool calls
+    // may run concurrently after the handshake, while cancellation notices
+    // continue through this loop and can abort an in-flight call immediately.
+    const isToolCall = message?.id !== undefined && message?.method === "tools/call";
+    const controller = isToolCall ? new AbortController() : undefined;
+    if (controller) cancellations.set(String(message.id), controller);
+    // Keep tool replies in request order for clients that expect the legacy
+    // serialized behavior. Cancellation notifications are handled outside this
+    // queue, so a running call can still be interrupted promptly.
+    if (isToolCall) {
+      const task = toolQueue.then(() => handle(message, controller));
+      pending.add(task);
+      void task.finally(() => pending.delete(task));
+      toolQueue = task.catch(() => {});
+    } else if (message?.method === "notifications/cancelled") {
+      // Cancellation must bypass the serialized response queue.
+      await handle(message);
+    } else {
+      await toolQueue;
+      await handle(message);
     }
   }
+  await Promise.allSettled(pending);
 }
-
 try { if (native) await serve(); else print(await cli()); }
 catch (error) { print({error:code(error)}); process.exitCode = 1; }

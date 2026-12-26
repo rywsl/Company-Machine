@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { SqliteStore } from "../src/db";
 import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
@@ -190,6 +190,48 @@ test("MCP write request IDs cross the unified catalog into legacy and modern too
       await catalog.close();
       server.stop(true);
     }
+  }
+});
+
+test("Inside MCP processes cancellation notifications while a tool call is pending", { timeout: 15_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-inside-cancel-"));
+  const contract = join(root, "contract");
+  mkdirSync(contract, { recursive: true });
+  writeFileSync(join(contract, "mcp2cli.mjs"), readFileSync(join(import.meta.dir, "../src/inside-client.mjs"), "utf8"));
+  writeFileSync(join(contract, "machine.mjs"), `
+export async function request(op, args, { signal } = {}) {
+  if (op !== "capability.list" && op !== "capability.describe") {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, 5000);
+      signal?.addEventListener("abort", () => { clearTimeout(timer); reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }, { once: true });
+    });
+  }
+  if (op === "capability.list") return [{ id: "slow.read", description: "slow", effect: "read", revision: "r1" }];
+  if (op === "capability.describe") return { id: args.id, effect: "read", revision: "r1", inputSchema: { type: "object", properties: {}, additionalProperties: false } };
+  return { id: args.id, protocol: "mcp", revision: "r1", status: "returned", data: { content: [{ type: "text", text: "done" }] } };
+}
+`);
+  const child = Bun.spawn([process.execPath, join(contract, "mcp2cli.mjs"), "serve"], {
+    stdin: "pipe", stdout: "pipe", stderr: "pipe", env: {
+      ...process.env,
+      MAO_PERCEPTION_TOOLS: JSON.stringify([{ name: "slow.internal", description: "slow", inputSchema: { type: "object", properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } }]),
+    }, windowsHide: true,
+  });
+  try {
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } }) + "\n");
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "slow.internal", arguments: {} } }) + "\n");
+    await Bun.sleep(50);
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 7 } }) + "\n");
+    child.stdin.end();
+    const output = await new Response(child.stdout).text();
+    await child.exited;
+    const replies = output.trim().split("\n").map(line => JSON.parse(line));
+    expect(replies.find(item => item.id === 7)).toMatchObject({ error: { code: -32800 } });
+  } finally {
+    child.kill();
+    await child.exited.catch(() => {});
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 
