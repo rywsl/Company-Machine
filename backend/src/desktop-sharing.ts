@@ -1,5 +1,5 @@
 import type { BrowserInput } from "./managed-browser";
-import { desktopPlatformTitle, type DesktopControl, type DesktopFrame, type DesktopTab } from "./crossdesk-local";
+import { desktopPlatformTitle, type ControlGeometry, type DesktopApplicationBinding, type DesktopBinding, type DesktopControl, type DesktopFrame, type DesktopObservation, type DesktopTab } from "./crossdesk-local";
 import { CrossDeskApplicationCatalog } from "./crossdesk-application-catalog";
 import type { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 
@@ -213,6 +213,18 @@ export class DesktopSharingHub implements DesktopControl {
     return this.applicationCatalogForMachine(machineId).provider(applicationId);
   }
 
+  /** Resolve the lifecycle-bound application desktop for a Machine source.
+   * LocalDesktop and RemoteDesktop expose the same binding contract, so
+   * Inside can keep application identity, generation and authority checks when
+   * a source is moved to another MAO node. */
+  applicationBindingForMachine(machineId:string):DesktopApplicationBinding {
+    if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(machineId)) throw new Error("桌面 Machine 标识无效");
+    const registration = this.list().find(item => item.machineId === machineId || item.id === machineId);
+    const binding = registration?.desktop.applicationBinding?.();
+    if (!registration || !binding || !registration.desktop.tab()) throw new Error("桌面应用 Machine 不可用");
+    return binding;
+  }
+
   async relay(request:Record<string,unknown>):Promise<Record<string,unknown>> {
     const id=request.desktopId;
     if (typeof id!=="string") throw new Error("桌面目标缺失");
@@ -226,14 +238,14 @@ export class DesktopSharingHub implements DesktopControl {
     const deviceId = registration.deviceId ?? (id === "local" ? this.clusterLeaseOptions.deviceId : undefined);
     const machineId = registration.machineId;
     const surfaceId = registration.surfaceId ?? id;
-    const acquireClusterLease = () => {
+    const acquireClusterLease = (kind:"human"|"agent"="human") => {
       // A projected desktop belongs to another MAO process. Its target relay
       // owns the target registry and must acquire the durable lease there.
       // Claiming it against this node's registry would either fail because the
       // device is absent or create a second, stale lease when registries share
       // storage. Local/static registrations continue to use this registry.
       if (registration.endpoint || !registry || !deviceId || !machineId || !surfaceId || !registry.get(deviceId)) return undefined;
-      const grant = registry.acquireDesktopLease(deviceId,{machineId,surfaceId,holderId,kind:"human"});
+      const grant = registry.acquireDesktopLease(deviceId,{machineId,surfaceId,holderId,kind});
       const lease:ClusterLease = {
         deviceId,
         machineId,
@@ -260,14 +272,47 @@ export class DesktopSharingHub implements DesktopControl {
     const tab=desktop.tab();
     if (op==="bind") {
       if (!tab) throw new Error("桌面未启用");
-      return {generation:tab.id,connectionEpoch:registration.connectionEpoch??1,accountId:tab.accountId,surfaceId:registration.surfaceId??id,
-        title:registration.title??tab.title,platform:registration.platform??"unknown"};
+      const applicationSource=registration.desktop.applicationBinding?.()?.source();
+      return {generation:tab.id,connectionEpoch:registration.connectionEpoch??1,applicationEpoch:applicationSource?.authorityEpoch??0,
+        accountId:tab.accountId,surfaceId:registration.surfaceId??id,title:registration.title??tab.title,platform:registration.platform??"unknown"};
     }
     if (!tab || typeof request.generation!=="string" || request.generation!==tab.id ||
         (request.connectionEpoch!==undefined && Number(request.connectionEpoch)!==(registration.connectionEpoch??1))) throw new Error("桌面连接代次无效");
     if (op==="capture") {
       const frame=await desktop.frame();
-      return {generation:frame.generation,connectionEpoch:registration.connectionEpoch??1,width:frame.width,height:frame.height,frame:frame.frame,pixels:Buffer.from(frame.pixels).toString("base64")};
+      return {generation:frame.generation,connectionEpoch:registration.connectionEpoch??1,width:frame.width,height:frame.height,frame:frame.frame,pixels:Buffer.from(frame.pixels).toString("base64"),
+        ...(frame.elements && {elements:frame.elements})};
+    }
+    if (op==="application.observe" || op==="application.dispatch") {
+      const binding = desktop.applicationBinding?.();
+      if (!binding) throw new Error("远端应用桌面绑定不可用");
+      const applicationSource=registration.desktop.applicationBinding?.()?.source();
+      const agentEpoch = Number(request.applicationEpoch);
+      if (!applicationSource || applicationSource.sourceGeneration !== tab.id || !Number.isSafeInteger(agentEpoch) || agentEpoch !== applicationSource.authorityEpoch) throw new Error("桌面应用连接代次无效");
+      if (op === "application.observe") {
+        const observation = await binding.observe(tab.id, agentEpoch, async()=>true);
+        return {
+          sourceGeneration: observation.sourceGeneration, sourceSequence: observation.sourceSequence,
+          width: observation.input.width, height: observation.input.height,
+          rgb: Buffer.from(observation.input.rgb).toString("base64"), elements: observation.elements,
+          applicationEpoch: binding.source()?.authorityEpoch ?? agentEpoch,
+        };
+      }
+      const lease = acquireClusterLease("agent");
+      let agent:Awaited<ReturnType<DesktopBinding["open"]>>|undefined;
+      let response:{ok:true;sourceGeneration:string;sourceSequence:number};
+      try {
+        agent = await binding.open(tab.id, agentEpoch, async()=>true, ()=>{});
+        const observation = await agent.read();
+        const value=request.value;
+        if (!value || typeof value!=="object" || Array.isArray(value)) throw new Error("远端应用输入无效");
+        await agent.dispatch(value as BrowserInput, ()=>{});
+        response={ok:true,sourceGeneration:observation.sourceGeneration,sourceSequence:observation.sourceSequence};
+      } finally {
+        await agent?.close().catch(()=>undefined);
+        if (lease) releaseOnFailure();
+      }
+      return {...response,applicationEpoch:binding.source()?.authorityEpoch ?? agentEpoch};
     }
     if (op==="application.catalog" || op==="application.call") {
       const catalog = desktop.applicationCatalog;
@@ -391,11 +436,12 @@ export class RemoteDesktop implements DesktopControl {
     });
   }
   private connectionEpoch=0;
+  private applicationEpoch=0;
   private request(request:Record<string,unknown>) {
     return this.call({...request,...(this.descriptor.desktopId ? {desktopId:this.descriptor.desktopId} : {}),...(this.descriptor.holderId ? {holderId:this.descriptor.holderId} : {}),...(this.connectionEpoch ? {connectionEpoch:this.connectionEpoch} : {})});
   }
   private fail() {
-    this.token=undefined; this.generation=""; this.mode="failed"; this.frameCache=undefined; this.changed();
+    this.token=undefined; this.generation=""; this.applicationEpoch=0; this.mode="failed"; this.frameCache=undefined; this.changed();
   }
   private unavailable(error:unknown):never {
     this.fail();
@@ -415,12 +461,15 @@ export class RemoteDesktop implements DesktopControl {
       const connectionEpoch=Number(result.connectionEpoch ?? this.descriptor.connectionEpoch ?? 1);
       if (!Number.isSafeInteger(connectionEpoch) || connectionEpoch<1 || (this.descriptor.connectionEpoch!==undefined && connectionEpoch!==this.descriptor.connectionEpoch)) throw new Error("远端桌面连接代次无效");
       this.connectionEpoch=connectionEpoch;
+      const applicationEpoch=Number(result.applicationEpoch ?? 0);
+      if (!Number.isSafeInteger(applicationEpoch) || applicationEpoch<0) throw new Error("远端桌面应用连接代次无效");
+      this.applicationEpoch=applicationEpoch;
       this.generation=result.generation; this.mode="watch"; await this.frame(); this.changed();
     } catch(error) { this.mode="failed"; this.generation=""; this.changed(); throw error; }
   }
   async disable() {
     const generation=this.generation;
-    this.token=undefined; this.generation=""; this.mode="off"; this.frameCache=undefined; this.changed();
+    this.token=undefined; this.generation=""; this.applicationEpoch=0; this.mode="off"; this.frameCache=undefined; this.changed();
     if (generation) await this.request({op:"close",generation}).catch(()=>undefined);
   }
   async frame() {
@@ -438,8 +487,74 @@ export class RemoteDesktop implements DesktopControl {
     }
     const pixels=Buffer.from(result.pixels,"base64");
     if (pixels.length!==width*height*4) return this.unavailable(new Error("远端桌面画面长度无效"));
-    const value=this.frameCache={width,height,frame,pixels,generation:this.generation};
+    let elements:ControlGeometry[]|undefined;
+    if (result.elements !== undefined) {
+      if (!Array.isArray(result.elements) || result.elements.length > 256) return this.unavailable(new Error("远端桌面控件结构无效"));
+      elements=[];
+      for (const raw of result.elements) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return this.unavailable(new Error("远端桌面控件结构无效"));
+        const item=raw as Record<string,unknown>, box=item.box;
+        if (typeof item.role!=="string" || !Array.isArray(box) || box.length!==4 || !box.every(value=>Number.isSafeInteger(value))
+          || typeof item.enabled!=="boolean") return this.unavailable(new Error("远端桌面控件结构无效"));
+        elements.push({role:item.role,box:box as number[],enabled:item.enabled,...(typeof item.checked === "boolean" && {checked:item.checked})});
+      }
+    }
+    const value=this.frameCache={width,height,frame,pixels,generation:this.generation,...(elements && {elements})};
     return value;
+  }
+
+  /** Expose the same Inside application binding used by LocalDesktop. The
+   * remote binding keeps the catalog, source generation and repair input
+   * fenced by the target relay. */
+  applicationBinding():DesktopApplicationBinding {
+    const active=(generation:string,epoch:number)=>this.mode==="watch" && !this.token && generation===this.generation && epoch===this.applicationEpoch;
+    const observe=async(generation:string,epoch:number,live:()=>Promise<boolean>):Promise<DesktopObservation>=>{
+      if (!active(generation,epoch) || !await live() || !active(generation,epoch)) throw new Error("远程桌面应用观察不可用");
+      let result:Record<string,unknown>;
+      try { result=await this.request({op:"application.observe",generation,applicationEpoch:epoch}); }
+      catch(error) { return this.unavailable(error); }
+      if (result.sourceGeneration !== generation || (result.applicationEpoch!==undefined && !Number.isSafeInteger(Number(result.applicationEpoch)))) throw new Error("远程桌面应用观察代次无效");
+      const width=Number(result.width),height=Number(result.height),sequence=Number(result.sourceSequence);
+      if (!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||!Number.isSafeInteger(sequence)||width<1||height<1||sequence<1||typeof result.rgb!=="string") throw new Error("远程桌面应用观察无效");
+      const rgb=Buffer.from(result.rgb,"base64");
+      if (rgb.length!==width*height*3) throw new Error("远程桌面应用观察长度无效");
+      if (result.applicationEpoch!==undefined) this.applicationEpoch=Number(result.applicationEpoch);
+      if (!await live() || this.mode!=="watch" || this.generation!==generation) throw new Error("远程桌面应用观察不可用");
+      const rawElements=result.elements;
+      const elements=Array.isArray(rawElements) ? rawElements as ControlGeometry[] : [];
+      return {input:{width,height,rgb:new Uint8Array(rgb)},sourceSequence:sequence,sourceGeneration:generation,independent:true,elements};
+    };
+    const open=async(generation:string,epoch:number,live:()=>Promise<boolean>,revoke:()=>void)=>{
+      if (!active(generation,epoch) || !await live() || !active(generation,epoch)) throw new Error("远程桌面应用控制不可用");
+      let closed=false;
+      let currentEpoch=epoch;
+      const read=async()=>{ const result=await observe(generation,currentEpoch,async()=>!closed && await live()); currentEpoch=this.applicationEpoch; return result; };
+      const dispatch=async(input:BrowserInput|import("./crossdesk-local").CheckboxEnable,beforeInput:()=>void)=>{
+        if (closed || !active(generation,currentEpoch) || !await live()) throw new Error("远程桌面应用控制不可用");
+        beforeInput();
+        if (closed || !active(generation,currentEpoch)) throw new Error("远程桌面应用控制不可用");
+        let result:Record<string,unknown>;
+        try { result=await this.request({op:"application.dispatch",generation,applicationEpoch:currentEpoch,value:input}); }
+        catch(error) { return this.unavailable(error); }
+        if (result.ok !== true) throw new Error("远程桌面应用输入失败");
+        if (result.applicationEpoch!==undefined) currentEpoch=this.applicationEpoch=Number(result.applicationEpoch);
+        if (!await live() || !active(generation,currentEpoch)) throw new Error("远程桌面应用控制不可用");
+        return true;
+      };
+      return {read,dispatch,close:async()=>{closed=true;revoke();}};
+    };
+    return {
+      source:()=>this.mode==="watch" && !this.token && this.generation ? {surfaceId:this.descriptor.surfaceId,sourceGeneration:this.generation,controlDomain:"desktop.remote",authorityEpoch:this.applicationEpoch} : undefined,
+      observe,
+      open,
+      operate:async<T>(generation:string,epoch:number,action:()=>Promise<T>)=>{
+        if (!active(generation,epoch)) throw new Error("远端桌面应用调用不可用");
+        const result=await action();
+        if (!active(generation,epoch)) throw new Error("远端桌面应用调用不可用");
+        return result;
+      },
+      applicationCatalog:this.applicationCatalog,
+    };
   }
   checkHumanControl(account:string,tab:string,token:string) {
     if (!this.matches(account,tab)||!token||token!==this.token) throw new Error("远端桌面接管已失效");

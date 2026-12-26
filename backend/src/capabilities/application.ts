@@ -1,4 +1,4 @@
-import { checkboxState,type CheckboxEnable,type LocalDesktop } from "../crossdesk-local";
+import { checkboxState,type CheckboxEnable,type DesktopApplicationBinding,type LocalDesktop } from "../crossdesk-local";
 import type { BrowserInput } from "../managed-browser";
 import { canonicalBytes, digestBytes } from "../legacy/foundation";
 import { check, Fault, obj, own, safeName, timed, validate, type Action, type Obj, type Provider, type Source } from "./common";
@@ -23,7 +23,7 @@ export type ApplicationRecipe={
   provider?:()=>Promise<Provider>;
 };
 export type ApplicationResolver=(scope:Scope,source:Readonly<Source>)=>ApplicationRecipe|undefined;
-export type ApplicationHost={desktop:Desktop;resolve:ApplicationResolver};
+export type ApplicationHost={desktop:Desktop;resolve:ApplicationResolver;desktopForMachine?:(machineId:string)=>DesktopApplicationBinding|undefined};
 type Context={remaining:number;pendingChanges:string[];confirmPending:(ids:string[])=>Promise<number>;
   reserve:(remaining:number)=>Promise<()=>Promise<void>>;host:ApplicationHost;scope:Scope;active:()=>Promise<void>;record:(data:Obj)=>Promise<void>};
 const hash=(v:unknown)=>digestBytes(canonicalBytes(v));
@@ -45,7 +45,8 @@ function exclusive<T>(desktop:Desktop,fn:()=>Promise<T>) {
 
 export async function applicationProvider(source:Source,context:Context):Promise<Provider> {
   const {host,scope,active,record}=context;
-  const {desktop}=host;
+  const desktop=host.desktopForMachine ? host.desktopForMachine(source.machine) : host.desktop;
+  if (!desktop) throw new Fault("APPLICATION_MACHINE_UNAVAILABLE");
   const plan=source.application;
   const recipe=host.resolve(scope,source);
   const original=desktop.source();
@@ -82,8 +83,8 @@ export async function applicationProvider(source:Source,context:Context):Promise
     const applicationId=registeredCrossdeskApplicationId;
     registeredBridge=undefined;
     registeredCrossdeskApplicationId=undefined;
-    if (applicationId && host.desktop.clearApplicationProvider) {
-      try { host.desktop.clearApplicationProvider(applicationId); } catch { /* cleanup must not mask the primary failure */ }
+    if (applicationId && desktop.clearApplicationProvider) {
+      try { desktop.clearApplicationProvider(applicationId); } catch { /* cleanup must not mask the primary failure */ }
     }
     await closeProvider(bridge);
   };
@@ -140,16 +141,16 @@ export async function applicationProvider(source:Source,context:Context):Promise
     let next:Provider|undefined;
     try {
       await clearRegisteredProvider();
-      if (crossdeskApplicationId && host.desktop.applicationCatalog && host.desktop.registerApplicationProvider) {
+      if (crossdeskApplicationId && desktop.applicationCatalog && desktop.registerApplicationProvider) {
         bridge = recipe!.provider ? await recipe!.provider() : source.url || source.argv ? await mcp(local) : undefined;
         if (bridge) {
-          host.desktop.registerApplicationProvider(crossdeskApplicationId, bridge, recipe!.revision, original!.sourceGeneration);
+          desktop.registerApplicationProvider(crossdeskApplicationId, bridge, recipe!.revision, original!.sourceGeneration);
           registeredCrossdeskApplicationId=crossdeskApplicationId;
           registeredBridge=bridge;
         }
       }
-      next=crossdeskApplicationId && host.desktop.applicationCatalog
-        ? await host.desktop.applicationCatalog.provider(crossdeskApplicationId)
+      next=crossdeskApplicationId && desktop.applicationCatalog
+        ? await desktop.applicationCatalog.provider(crossdeskApplicationId)
         : await mcp(local);
       const decision=await decide("online");
       check(decision.action==="verify","APPLICATION_POLICY_INVALID");

@@ -462,7 +462,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   }
   else if (options.crossdeskDeviceBootstrap) desktop.setDeviceLease(new CrossDeskDeviceBootstrapLease(options.crossdeskDeviceBootstrap, globalThis.fetch, onCrossDeskDeviceRevoked));
   const desktopHub = new DesktopSharingHub({ registry: crossdeskDevices });
-  desktopHub.add({id:"local",desktop});
+  desktopHub.add({id:"local",machineId:(options.env ?? process.env).MAO_DESKTOP_MACHINE_ID,surfaceId:"desktop.local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
   const projectionPeers = options.desktopProjectionPeers ?? (options.desktopProjectionPeer ? [options.desktopProjectionPeer] : undefined);
   const desktopProjectionSource = options.desktopProjectionSource ?? (projectionPeers
@@ -492,7 +492,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       Math.max(1000, Math.min(60000, Math.trunc(options.desktopProjectionRefreshMs ?? 5000))));
     (desktopProjectionTimer as ReturnType<typeof setInterval> & { unref?: () => void }).unref?.();
   }
-  const applications=options.desktopApplications ? {desktop:desktop.applicationBinding(),resolve:options.desktopApplications} : undefined;
+  const applications=options.desktopApplications ? {
+    desktop:desktop.applicationBinding(),
+    desktopForMachine:(machineId:string)=>{ try { return desktopHub.applicationBindingForMachine(machineId); } catch { return undefined; } },
+    resolve:options.desktopApplications,
+  } : undefined;
   const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
   const managedBrowser = options.browserOwner?.managedBrowser ?? new ManagedBrowser({ root: join(asyncRoot, "browser"), ...options.browser });
   const researchBrowser = options.browserOwner?.researchBrowser ?? new ResearchBrowserRuntime({ root: join(asyncRoot, "research-browser"), executable: options.browser?.executable, browser: managedBrowser });

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { DesktopSharingHub, RemoteDesktop, remoteDesktopHttpCall } from "../src/desktop-sharing";
 import type { BrowserInput } from "../src/managed-browser";
+import { LocalDesktop } from "../src/crossdesk-local";
 import type { DesktopControl, DesktopFrame, DesktopTab } from "../src/crossdesk-local";
 import { WorkbenchViewer } from "../src/browser-socket";
 import type { ManagedBrowser } from "../src/managed-browser";
@@ -126,6 +127,65 @@ test("Machine-scoped application catalog resolves local and clustered desktops w
   });
   expect(() => hub.applicationCatalogForMachine("machine.unknown")).toThrow("桌面应用 MCP 不可用");
   expect(() => hub.applicationCatalogForMachine("https://relay.invalid")).toThrow("桌面 Machine 标识无效");
+});
+
+test("cluster application bindings keep observe and repair input fenced by desktop generation", async () => {
+  const targetHub = new DesktopSharingHub();
+  const target = fake("remote");
+  let dispatched = 0;
+  target.applicationBinding = () => ({
+    source: () => ({ surfaceId: "desktop.remote", sourceGeneration: "remote", controlDomain: "desktop.remote", authorityEpoch: 0 }),
+    observe: async () => ({ input: { width: 1, height: 1, rgb: new Uint8Array([3, 2, 1]) }, sourceSequence: 1, sourceGeneration: "remote", independent: true, elements: [] }),
+    open: async () => ({
+      read: async () => ({ input: { width: 1, height: 1, rgb: new Uint8Array([3, 2, 1]) }, sourceSequence: 1, sourceGeneration: "remote", independent: true, elements: [] }),
+      dispatch: async () => { dispatched++; return true; }, close: async () => {},
+    }),
+    operate: async (_generation: string, _epoch: number, action: () => Promise<unknown>) => action(),
+  });
+  targetHub.add({ id: "remote", nodeId: "N", machineId: "machine.remote", surfaceId: "desktop.remote", desktop: target });
+  const remote = new RemoteDesktop(request => targetHub.relay(request), {
+    accountId: "::mao-desktop", surfaceId: "desktop.remote", title: "Linux", platform: "linux", desktopId: "remote",
+  });
+  await remote.enable();
+  const binding = remote.applicationBinding();
+  const source = binding.source()!;
+  const agent = await binding.open(source.sourceGeneration, source.authorityEpoch, async () => true, () => {});
+  await expect(agent.read()).resolves.toMatchObject({ sourceGeneration: "remote", input: { rgb: new Uint8Array([3, 2, 1]) } });
+  await expect(agent.dispatch({ type: "text", text: "repair" } as BrowserInput, () => {})).resolves.toBe(true);
+  expect(dispatched).toBe(1);
+  await agent.close();
+  await expect(binding.open("stale", source.authorityEpoch, async () => true, () => {})).rejects.toThrow();
+});
+
+test("cluster application repair returns the new LocalDesktop authority epoch", async () => {
+  let epoch = 1, frame = 0, inputs = 0;
+  const target = new LocalDesktop({ enable: async () => "crossdesk", disable() {} }, () => ({
+    send: async (op: string) => {
+      if (op === "grant" || op === "pause") epoch++;
+      if (op === "input") inputs++;
+      if (op === "capture") return { ok: true, epoch, width: 1, height: 1, frame: ++frame, format: "bgrx32", pixels: Buffer.from([1, 2, 3, 0]).toString("base64") };
+      return { ok: true, epoch };
+    }, exited: new Promise(() => {}), close: async () => {},
+  }), new FakeClock());
+  target.setRuntimeLifecycleHook(async () => {});
+  const targetHub = new DesktopSharingHub();
+  targetHub.add({ id: "remote", machineId: "machine.remote", surfaceId: "desktop.remote", desktop: target });
+  try {
+    await target.enable();
+    const remote = new RemoteDesktop(request => targetHub.relay(request), {
+      accountId: "::mao-desktop", surfaceId: "desktop.remote", title: "Linux", platform: "linux", desktopId: "remote",
+    });
+    await remote.enable();
+    const binding = remote.applicationBinding();
+    const before = binding.source()!;
+    const agent = await binding.open(before.sourceGeneration, before.authorityEpoch, async () => true, () => {});
+    await agent.read();
+    await agent.dispatch({ type: "text", text: "repair" } as BrowserInput, () => {});
+    expect(inputs).toBe(1);
+    expect(binding.source()!.authorityEpoch).toBe(before.authorityEpoch + 1);
+    await agent.close();
+    await remote.disable();
+  } finally { await target.disable(); }
 });
 
 test("desktop relay rejects an old clustered connection epoch after gateway replacement", async()=>{

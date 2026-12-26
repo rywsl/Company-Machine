@@ -601,6 +601,10 @@ test("application provider closes a registered CrossDesk bridge when handshake f
     remaining:2,pendingChanges:[],confirmPending:async()=>0,reserve:async()=>async()=>{},active:async()=>{},record:async()=>{}})).rejects.toMatchObject({code:"IDENTITY_FAILED"});
   expect(cleared).toBe("identity");
   expect(closeCount).toBe(1);
+  await expect(applicationProvider(source,{host:{desktop:desktop as any,desktopForMachine:()=>undefined,resolve:()=>recipe},scope:{businessSystemId:"business",operatorId:"operator",machineId:"machine",unitRunId:"run",attempt:1},
+    remaining:2,pendingChanges:[],confirmPending:async()=>0,reserve:async()=>async()=>{},active:async()=>{},record:async()=>{}})).rejects.toMatchObject({code:"APPLICATION_MACHINE_UNAVAILABLE"});
+  await expect(applicationProvider(source,{host:{desktop:{source:()=>undefined} as any,desktopForMachine:()=>desktop as any,resolve:()=>recipe},scope:{businessSystemId:"business",operatorId:"operator",machineId:"machine",unitRunId:"run",attempt:1},
+    remaining:2,pendingChanges:[],confirmPending:async()=>0,reserve:async()=>async()=>{},active:async()=>{},record:async()=>{}})).rejects.toMatchObject({code:"IDENTITY_FAILED"});
 });
 
 test("managed application MCP reconnects, repairs only reviewed drift and blocks after human takeover",{timeout:30_000},async()=>{

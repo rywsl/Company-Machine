@@ -32,6 +32,7 @@ export type DesktopControl = {
   finishControl(account:string,tab:string,token:string,mode:"pause"|"clear"|"handback",current?:()=>Promise<boolean>):Promise<void>;
   input(account:string,tab:string,token:string,value:BrowserInput,current:()=>Promise<boolean>):Promise<unknown>;
   applicationCatalog?: CrossDeskApplicationCatalog;
+  applicationBinding?: () => DesktopApplicationBinding;
   relay?(request:Record<string,unknown>):Promise<Record<string,unknown>>;
   enable():Promise<void>;
   disable(failed?:boolean):Promise<void>;
@@ -51,6 +52,9 @@ export type DesktopBinding = {
   applicationCatalog?: CrossDeskApplicationCatalog;
   registerApplicationProvider?: (applicationId:string, provider:Provider, revision:string, generation?:string)=>void;
   clearApplicationProvider?: (applicationId:string)=>void;
+};
+export type DesktopApplicationBinding = DesktopBinding & {
+  operate:<T>(generation:string, authorityEpoch:number, action:()=>Promise<T>)=>Promise<T>;
 };
 export type DesktopRuntimeFactory = (binding:DesktopBinding) => import("./perception-runtime").PerceptionRuntime;
 
@@ -308,9 +312,7 @@ export class LocalDesktop {
       independent:true,elements:frame.elements??[]};
   }
 
-  applicationBinding():DesktopBinding & {
-    operate<T>(generation:string, authority:number, action:()=>Promise<T>):Promise<T>;
-  } {
+  applicationBinding():DesktopApplicationBinding {
     this.agentAllowed = true;
     return {
       source: () => this.mode === "watch" && !this.handoff && this.tab() ? {
