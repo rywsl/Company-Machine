@@ -242,6 +242,29 @@ test("OpenAPI and GraphQL adapters forward revision and source generation metada
   } finally { api.close(); }
 });
 
+test("Catalog reopen closes stale providers and rediscoveries without replaying writes", async () => {
+  let loads = 0, closes = 0, invokes = 0;
+  const source = { id: "fixture", machine: "fixture-machine", protocol: "mcp" as const, url: "https://example.test/mcp", allow: { inspect: { surface: "cli" as const, effect: "read" as const } } };
+  const catalog = new Catalog([source], async () => {
+    loads++;
+    return {
+      actions: [{ name: "inspect", description: "inspect", input: { type: "object", properties: {}, additionalProperties: false }, invoke: async () => { invokes++; return { generation: loads }; } }],
+      close: async () => { closes++; },
+    };
+  });
+  await catalog.open();
+  const first = catalog.describe("fixture.inspect", "cli");
+  expect(await catalog.invoke(first.id, "cli", {}, first.revision)).toEqual({ generation: 1 });
+  await catalog.reopen();
+  expect(loads).toBe(2);
+  expect(closes).toBe(1);
+  const second = catalog.describe("fixture.inspect", "cli");
+  expect(await catalog.invoke(second.id, "cli", {}, second.revision)).toEqual({ generation: 2 });
+  expect(invokes).toBe(2);
+  await catalog.close();
+  expect(closes).toBe(2);
+});
+
 test("resource-only and prompt-only MCP sources keep their independent surfaces", async () => {
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const body = await request.json().catch(() => ({})) as any;

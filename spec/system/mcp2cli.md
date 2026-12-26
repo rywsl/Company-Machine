@@ -30,8 +30,9 @@
 7. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序、对账人和证据摘要绑定、时钟偏差拒绝，以及独立外部应用进程的 CrossDesk 配置到应用 MCP 闭环和丢回复后的 evidence/reconcile。
 8. 独立外部应用重启后，generation 变化会阻止旧 requestId 的成功回放。新实例状态为空或不可用时，操作必须进入 unknown 并通过 evidence/reconcile 形成 failed 或 returned 的明确结论。
 9. MCP、OpenAPI 和 GraphQL 适配器都接收同一调用上下文。MCP 通过 `mao/revision` 与 `mao/sourceGeneration` 元数据传递，HTTP 适配器通过 `Mao-Revision` 与 `Mao-Source-Generation` 请求头传递。断连后的重握手仍须由上层重新建立 Catalog，旧连接不得继续使用旧上下文。
-10. `reconcile` 的证据必须携带与台账完全一致的 `sourceId`、`machineId`、`actionId`、`revision` 和 `inputDigest`，有 generation 的操作还必须携带相同 `sourceGeneration`。证据可以附带 `observedAt` 和 `payload`，但不能替代这些绑定字段。绑定失败返回 `MCP2CLI_EVIDENCE_MISMATCH`。
-11. 台账可分别注入 machine、operator 和 foreman 授权回调。`begin` 先检查 machine，`claim` 检查 operator 或 foreman，`reconcile` 默认检查 foreman。回调返回 `false` 时返回 `MCP2CLI_AUTHZ_DENIED`，不会创建或推进状态。
+10. `Catalog.reopen` 是显式重连入口。它先关闭所有旧 Provider、清除旧 entries，再重新发现能力。该操作只重建连接和能力目录，不会自动重放未知或待处理的写效果。
+11. `reconcile` 的证据必须携带与台账完全一致的 `sourceId`、`machineId`、`actionId`、`revision` 和 `inputDigest`，有 generation 的操作还必须携带相同 `sourceGeneration`。证据可以附带 `observedAt` 和 `payload`，但不能替代这些绑定字段。绑定失败返回 `MCP2CLI_EVIDENCE_MISMATCH`。
+12. 台账可分别注入 machine、operator 和 foreman 授权回调。`begin` 先检查 machine，`claim` 检查 operator 或 foreman，`reconcile` 默认检查 foreman。回调返回 `false` 时返回 `MCP2CLI_AUTHZ_DENIED`，不会创建或推进状态。
 
 ## 6. 错误
 

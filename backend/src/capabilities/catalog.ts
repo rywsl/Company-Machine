@@ -20,10 +20,12 @@ export const loadSource:Loader=s=>loaders[s.protocol](s);
 export class Catalog{
   private entries=new Map<string,Entry>();
   private active:{source:Source;provider:Provider}[]=[];
+  private opened=false;
   constructor(private readonly sources:Source[],private load:Loader=loadSource){
     validateSources(sources);
   }
   async open(only?:Surface){
+    check(!this.opened && this.active.length===0,"CATALOG_ALREADY_OPEN");
     try{
       for(const s of this.sources){
         const grants=Object.entries(s.allow).filter(([,g])=>!only||g.surface===only);
@@ -46,8 +48,15 @@ export class Catalog{
         }
         for(const [name] of grants)check(this.entries.has(s.id+"."+name),"GRANT_NOT_FOUND",s.id+"."+name);
       }
+      this.opened=true;
       return this;
     }catch(e){await this.close();throw e}
+  }
+  /** Close stale providers and build a fresh catalog. This only re-discovers
+   * capabilities. It never replays a pending write or changes its ledger. */
+  async reopen(only?:Surface){
+    await this.close();
+    return this.open(only);
   }
   private lookup(id:string,surface:Surface){
     const e=this.entries.get(id);
@@ -144,6 +153,7 @@ export class Catalog{
     return query && (()=>query(args));
   }
   async close(){
+    this.opened=false;
     await Promise.allSettled(this.active.splice(0).map(({provider})=>provider.close?.()));this.entries.clear();
   }
 }
