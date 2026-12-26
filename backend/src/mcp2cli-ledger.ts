@@ -124,13 +124,13 @@ export async function ensureMcp2CliLedgerSchema(db: Database): Promise<void> {
   // ordering contract. SQLite and provider backends expose the same ALTER TABLE
   // boundary. Existing rows are backfilled on first read by their timestamp.
   try { await promise(db.exec("ALTER TABLE mcp2cli_events ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0")); } catch (error) { if (!/duplicate|already exists|exists/i.test(String(error))) throw error; }
-  for (const column of [
-    ["reconciliation_id", "VARCHAR(192)"],
-    ["reconciler_id", "VARCHAR(192)"],
-    ["evidence_digest", "VARCHAR(255)"],
-    ["reconciliation_digest", "VARCHAR(255)"],
-  ] as const) {
-    try { await promise(db.exec(`ALTER TABLE mcp2cli_operations ADD COLUMN ${column[0]} ${column[1]}`)); }
+  for (const statement of [
+    "ALTER TABLE mcp2cli_operations ADD COLUMN reconciliation_id VARCHAR(192)",
+    "ALTER TABLE mcp2cli_operations ADD COLUMN reconciler_id VARCHAR(192)",
+    "ALTER TABLE mcp2cli_operations ADD COLUMN evidence_digest VARCHAR(255)",
+    "ALTER TABLE mcp2cli_operations ADD COLUMN reconciliation_digest VARCHAR(255)",
+  ]) {
+    try { await promise(db.exec(statement)); }
     catch (error) { if (!/duplicate|already exists|exists/i.test(String(error))) throw error; }
   }
   if (db.dialect === "mysql") {
