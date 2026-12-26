@@ -62,7 +62,7 @@ export function proveClosedLoop(program: RuleProgram, facts: Record<string, Row[
   if (!validColumns(keyColumns)) add("MRL-PROOF-KEY-INVALID", "failed", "responsibility key columns must be non-empty non-negative integers", responsibilityRelation);
   if (!validColumns(decisionKeyColumns)) add("MRL-PROOF-KEY-INVALID", "decision key columns must be non-empty non-negative integers", decisionRelation);
   for (const [name, index] of [[decisionRelation, actionColumn], [decisionRelation, stageColumn], [decisionRelation, deadlineColumn]] as const) {
-    if (!Number.isSafeInteger(index) || index < 0) add("MRL-PROOF-KEY-INVALID", `${name} decision columns must be non-negative integers`, name);
+    if (!Number.isSafeInteger(index) || index < 0) add("MRL-PROOF-KEY-INVALID", "failed", `${name} decision columns must be non-negative integers`, name);
   }
 
   if (options.rejectWarnings !== false && program.warnings.length) {
@@ -102,8 +102,8 @@ export function proveClosedLoop(program: RuleProgram, facts: Record<string, Row[
   } else {
     const seen = new Set<string>();
     for (const row of responsibilities) {
-      if (keyColumns.some(index => index >= row.length)) {
-        add("MRL-PROOF-KEY-INVALID", "responsibility key column is outside the derived row", responsibilityRelation);
+    if (keyColumns.some(index => index >= row.length)) {
+        add("MRL-PROOF-KEY-INVALID", "failed", "responsibility key column is outside the derived row", responsibilityRelation);
         continue;
       }
       const key = keyOf(row, keyColumns);
@@ -125,7 +125,7 @@ export function proveClosedLoop(program: RuleProgram, facts: Record<string, Row[
     const seenDecisions = new Set<string>();
     for (const row of decisions) {
       if (decisionKeyColumns.some(index => index >= row.length) || [actionColumn, stageColumn, deadlineColumn].some(index => index >= row.length)) {
-        add("MRL-PROOF-KEY-INVALID", "decision key or action column is outside the derived row", decisionRelation);
+        add("MRL-PROOF-KEY-INVALID", "failed", "decision key or action column is outside the derived row", decisionRelation);
         continue;
       }
       const key = keyOf(row, decisionKeyColumns);
