@@ -26,6 +26,7 @@ export type DesktopControl = {
   renew(account:string,tab:string,token:string):void;
   finishControl(account:string,tab:string,token:string,mode:"pause"|"clear"|"handback",current?:()=>Promise<boolean>):Promise<void>;
   input(account:string,tab:string,token:string,value:BrowserInput,current:()=>Promise<boolean>):Promise<unknown>;
+  relay?(request:Record<string,unknown>):Promise<Record<string,unknown>>;
   enable():Promise<void>;
   disable(failed?:boolean):Promise<void>;
 };

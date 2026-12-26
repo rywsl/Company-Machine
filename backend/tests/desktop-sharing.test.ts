@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { DesktopSharingHub, RemoteDesktop } from "../src/desktop-sharing";
+import { DesktopSharingHub, RemoteDesktop, remoteDesktopHttpCall } from "../src/desktop-sharing";
 import type { BrowserInput } from "../src/managed-browser";
 import type { DesktopControl, DesktopFrame, DesktopTab } from "../src/crossdesk-local";
 
@@ -55,4 +55,28 @@ test("remote desktop adapter keeps viewing passive and requires a fresh explicit
   await remote.input(tab.accountId,tab.id,lease.token,{type:"text",text:"x"} as BrowserInput,async()=>true);
   await remote.finishControl(tab.accountId,tab.id,lease.token,"handback",async()=>true);
   expect(calls.map(item=>item.op)).toEqual(["bind","capture","takeover","input","handback","capture"]);
+});
+
+test("desktop relay exposes only the registered target and preserves frame fencing", async()=>{
+  const hub=new DesktopSharingHub();
+  hub.add({id:"node-a",nodeId:"A",machineId:"machine.win",desktop:fake("win")});
+  const bound=await hub.relay({desktopId:"node-a",op:"bind"});
+  expect(bound).toMatchObject({generation:"win",surfaceId:"node-a"});
+  const capture=await hub.relay({desktopId:"node-a",op:"capture",generation:"win"});
+  expect(capture).toMatchObject({width:1,height:1,frame:1});
+  const lease=await hub.relay({desktopId:"node-a",op:"takeover",generation:"win"}) as {token:string};
+  await hub.relay({desktopId:"node-a",op:"input",generation:"win",token:lease.token,frame:2,value:{type:"text",text:"ok"}});
+  await expect(hub.relay({desktopId:"missing",op:"bind"})).rejects.toThrow();
+  await expect(hub.relay({desktopId:"node-a",op:"capture",generation:"old"})).rejects.toThrow();
+});
+
+test("remote HTTP desktop calls reject unsafe endpoints and bind the bearer token", async()=>{
+  const seen:Request[]=[];
+  const call=remoteDesktopHttpCall("https://node.example.invalid/api/v1/browser/desktop/relay","secret",async(input,init)=>{
+    seen.push(new Request(input,init));
+    return Response.json({generation:"g"});
+  });
+  await expect(call({op:"bind",desktopId:"node-a"})).resolves.toEqual({generation:"g"});
+  expect(seen[0]!.headers.get("authorization")).toBe("Bearer secret");
+  await expect(Promise.resolve().then(()=>remoteDesktopHttpCall("http://node.example.invalid/relay","secret"))).rejects.toThrow();
 });

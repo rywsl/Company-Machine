@@ -5,6 +5,8 @@ export type DesktopRegistration = {
   id:string;
   nodeId?:string;
   machineId?:string;
+  surfaceId?:string;
+  platform?:string;
   desktop:DesktopControl;
 };
 
@@ -43,6 +45,39 @@ export class DesktopSharingHub implements DesktopControl {
 
   list() { return [...this.entries.values()]; }
   tabs():DesktopTab[] { return this.list().flatMap(({desktop}) => desktop.tab() ? [desktop.tab()!] : []); }
+
+  async relay(request:Record<string,unknown>) {
+    const id=request.desktopId;
+    if (typeof id!=="string") throw new Error("桌面目标缺失");
+    const registration=this.entries.get(id);
+    if (!registration) throw new Error("桌面目标不存在");
+    const desktop=registration.desktop;
+    const op=request.op;
+    const tab=desktop.tab();
+    if (op==="bind") {
+      if (!tab) throw new Error("桌面未启用");
+      return {generation:tab.id,accountId:tab.accountId,surfaceId:registration.surfaceId??id,title:registration.platform??tab.title,platform:registration.platform??"unknown"};
+    }
+    if (!tab || typeof request.generation!=="string" || request.generation!==tab.id) throw new Error("桌面代次无效");
+    if (op==="capture") {
+      const frame=await desktop.frame();
+      return {width:frame.width,height:frame.height,frame:frame.frame,pixels:Buffer.from(frame.pixels).toString("base64")};
+    }
+    if (op==="takeover") return desktop.claim(tab.accountId,tab.id,async()=>true);
+    if (op==="heartbeat") { desktop.renew(tab.accountId,tab.id,String(request.token??"")); return {}; }
+    if (op==="pause"||op==="clear"||op==="handback") {
+      await desktop.finishControl(tab.accountId,tab.id,String(request.token??""),op,async()=>true); return {};
+    }
+    if (op==="input") {
+      const value=request.value;
+      if (!value || typeof value!=="object" || Array.isArray(value)) throw new Error("桌面输入无效");
+      const frame=await desktop.frame();
+      if (request.frame!==undefined && Number(request.frame)!==frame.frame) throw new Error("桌面观察已过期");
+      return {result:await desktop.input(tab.accountId,tab.id,String(request.token??""),value as BrowserInput,async()=>true)};
+    }
+    if (op==="close") return {};
+    throw new Error("桌面操作不支持");
+  }
 
   select(account:string,tab:string) {
     const match = this.list().find(({desktop}) => desktop.matches(account,tab));
@@ -83,6 +118,22 @@ export class DesktopSharingHub implements DesktopControl {
 }
 
 export type RemoteDesktopCall = (request:Record<string,unknown>)=>Promise<Record<string,unknown>>;
+
+export function remoteDesktopHttpCall(endpoint:string,token:string,fetcher:typeof fetch=fetch):RemoteDesktopCall {
+  const url=new URL(endpoint);
+  if (!['https:','http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
+      url.hostname!=="localhost" && url.hostname!=="127.0.0.1" && url.hostname!=="[::1]" && url.protocol!=="https:") {
+    throw new Error("远端桌面中继地址必须为 HTTPS 或本机回环 HTTP");
+  }
+  if (!token || token.length>512) throw new Error("远端桌面中继凭据无效");
+  return async request=>{
+    const response=await fetcher(url,{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+token},
+      body:JSON.stringify(request),redirect:"error",signal:AbortSignal.timeout(5000)});
+    const body=await response.json().catch(()=>undefined);
+    if (!response.ok || !body || typeof body!=="object" || Array.isArray(body)) throw new Error("远端桌面中继不可用");
+    return body as Record<string,unknown>;
+  };
+}
 
 /** HTTP/WebSocket independent remote desktop adapter used by clustered MAO nodes. */
 export class RemoteDesktop implements DesktopControl {

@@ -117,6 +117,13 @@ export class BrowserWorkbench {
     const path = url.pathname.replace(/^\/api\/(?:v1|async)\/browser\/?/, "").split("/").filter(Boolean);
     const [op,id,sub,tabId,action] = path;
     const method = request.method;
+    if (op === "desktop" && id === "relay") {
+      if (!access.admin || method !== "POST" || !this.options.desktop?.relay) return denied();
+      const body = await request.json().catch(() => undefined);
+      if (!body || typeof body !== "object" || Array.isArray(body)) return json({error:"桌面中继请求无效"},400);
+      try { return json(await this.options.desktop.relay(body as Record<string,unknown>)); }
+      catch { return json({error:"桌面中继不可用"},409); }
+    }
     const browserOrigin=request.headers.get("origin");
     const proxied=browserOrigin !== null && browserOrigin !== url.origin;
     if (proxied && !(this.options.publicOrigin && browserOrigin === new URL(this.options.publicOrigin).origin &&
