@@ -45,13 +45,15 @@ test("initial device heartbeat failure prevents LocalDesktop readiness and stops
 
 test("a revoked device stops the active lease and reports the revocation", async () => {
   const errors: unknown[] = [];
+  const revoked: unknown[] = [];
   const lease = new CrossDeskDeviceLease({
     deviceId: "desktop:test", authToken: "b".repeat(32), intervalMs: 1000,
-    heartbeat: async () => ({ status: "revoked" }), onError: error => errors.push(error),
+    heartbeat: async () => ({ status: "revoked" }), onError: error => errors.push(error), onRevoked: error => revoked.push(error),
   });
   await expect(lease.start()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_NOT_FOUND" });
   expect(lease.active()).toBe(false);
   expect(errors[0]).toMatchObject({ code: "CROSSDESK_DEVICE_NOT_FOUND" });
+  expect(revoked[0]).toMatchObject({ code: "CROSSDESK_DEVICE_NOT_FOUND" });
 });
 
 test("a successful heartbeat without an active status is rejected", async () => {

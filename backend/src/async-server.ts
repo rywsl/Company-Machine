@@ -445,6 +445,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const ownsCrossdeskDevices = !options.crossdeskDevices;
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const desktop = new LocalDesktop(hostRelease(asyncRoot,env,options.crossdeskRelease));
+  // Revoke is terminal for this host projection. Tear down the local desktop
+  // immediately so the workbench cannot keep a stale watch target alive.
+  const onCrossDeskDeviceRevoked = () => { void desktop.disable(true); };
   if (options.crossdeskDeviceRegistration) {
     const registration = options.crossdeskDeviceRegistration;
     desktop.setDeviceLease(new CrossDeskDeviceLease({
@@ -452,9 +455,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       authToken: registration.authToken,
       intervalMs: registration.intervalMs,
       heartbeat: crossDeskDeviceHeartbeat(registration.endpoint, registration.deviceId, registration.authToken),
+      onRevoked: onCrossDeskDeviceRevoked,
     }));
   }
-  else if (options.crossdeskDeviceBootstrap) desktop.setDeviceLease(new CrossDeskDeviceBootstrapLease(options.crossdeskDeviceBootstrap));
+  else if (options.crossdeskDeviceBootstrap) desktop.setDeviceLease(new CrossDeskDeviceBootstrapLease(options.crossdeskDeviceBootstrap, fetch, onCrossDeskDeviceRevoked));
   const desktopHub = new DesktopSharingHub({ registry: crossdeskDevices });
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);

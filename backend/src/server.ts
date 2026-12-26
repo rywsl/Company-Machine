@@ -558,6 +558,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     ownsDatabase:true,database:async()=>managementDatabase(unfencedStore),notify:id=>dispatchForemanIfConfigured(id)
   });
   const desktop = new LocalDesktop(hostRelease(storageRoot,process.env,options.crossdeskRelease));
+  // A registry revoke is a terminal host condition. Stop the local CrossDesk
+  // surface as soon as its device lease is rejected so a stale watch session
+  // cannot remain selectable after the device disappeared from the cluster.
+  const onCrossDeskDeviceRevoked = () => { void desktop.disable(true); };
   if (options.crossdeskDeviceRegistration) {
     const registration = options.crossdeskDeviceRegistration;
     desktop.setDeviceLease(new CrossDeskDeviceLease({
@@ -565,9 +569,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       authToken: registration.authToken,
       intervalMs: registration.intervalMs,
       heartbeat: crossDeskDeviceHeartbeat(registration.endpoint, registration.deviceId, registration.authToken),
+      onRevoked: onCrossDeskDeviceRevoked,
     }));
   }
-  else if (options.crossdeskDeviceBootstrap) desktop.setDeviceLease(new CrossDeskDeviceBootstrapLease(options.crossdeskDeviceBootstrap));
+  else if (options.crossdeskDeviceBootstrap) desktop.setDeviceLease(new CrossDeskDeviceBootstrapLease(options.crossdeskDeviceBootstrap, fetch, onCrossDeskDeviceRevoked));
   const desktopHub = new DesktopSharingHub({ registry: crossdeskDevices });
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);

@@ -20,6 +20,8 @@ export type CrossDeskDeviceLeaseOptions = {
   heartbeat: () => Promise<CrossDeskDeviceHeartbeatResult | unknown>;
   intervalMs?: number;
   onError?: (error: unknown) => void;
+  /** Called once when the registry permanently rejects this device. */
+  onRevoked?: (error: unknown) => void;
 };
 
 export function crossDeskDeviceHeartbeat(endpoint: string, deviceId: string, authToken: string,
@@ -82,6 +84,7 @@ export class CrossDeskDeviceBootstrapLease {
   constructor(
     private readonly bootstrap: CrossDeskDeviceBootstrap,
     private readonly fetcher: typeof fetch = fetch,
+    private readonly onRevoked?: (error: unknown) => void,
   ) {}
   async start() {
     if (!this.current) {
@@ -89,6 +92,7 @@ export class CrossDeskDeviceBootstrapLease {
       this.current = new CrossDeskDeviceLease({ deviceId: registration.deviceId, authToken: registration.authToken,
         intervalMs: registration.intervalMs,
         heartbeat: crossDeskDeviceHeartbeat(registration.endpoint, registration.deviceId, registration.authToken, this.fetcher),
+        onRevoked: this.onRevoked,
       });
     }
     await this.current.start();
@@ -108,6 +112,7 @@ export class CrossDeskDeviceLease {
   private readonly heartbeat: CrossDeskDeviceLeaseOptions["heartbeat"];
   private readonly intervalMs: number;
   private readonly onError?: (error: unknown) => void;
+  private readonly onRevoked?: (error: unknown) => void;
   private timer?: ReturnType<typeof setInterval>;
   private running = false;
   private inFlight = false;
@@ -131,6 +136,7 @@ export class CrossDeskDeviceLease {
     this.heartbeat = options.heartbeat;
     this.intervalMs = Math.trunc(intervalMs);
     this.onError = options.onError;
+    this.onRevoked = options.onRevoked;
   }
 
   active() { return this.running; }
@@ -162,7 +168,10 @@ export class CrossDeskDeviceLease {
         throw new FactoryError("CROSSDESK_DEVICE_NOT_FOUND", "CrossDesk 设备不存在或已撤销");
       }
     } catch (error) {
-      if (error instanceof FactoryError && error.code === "CROSSDESK_DEVICE_NOT_FOUND") this.stop();
+      if (error instanceof FactoryError && error.code === "CROSSDESK_DEVICE_NOT_FOUND") {
+        this.stop();
+        this.onRevoked?.(error);
+      }
       this.onError?.(error);
       if (initial) {
         this.stop();
