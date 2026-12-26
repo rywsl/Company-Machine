@@ -229,24 +229,29 @@ test("resource-only and prompt-only MCP sources keep their independent surfaces"
     } });
     if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
     if (body.method === "tools/list") return reply({ tools: [] });
-    if (body.method === "resources/list") return reply({ resources: [{ uri: "memo://only", name: "only" }] });
+    if (body.method === "resources/list") return reply({ resources: [
+      { uri: "memo://only", name: "only" }, { uri: "memo://hidden", name: "hidden" },
+    ] });
     if (body.method === "resources/read") return reply({ contents: [{ uri: body.params.uri, text: "resource-only" }] });
     if (body.method === "resources/subscribe" || body.method === "resources/unsubscribe") return reply({});
-    if (body.method === "prompts/list") return reply({ prompts: [{ name: "summarize", description: "summarize" }] });
+    if (body.method === "prompts/list") return reply({ prompts: [
+      { name: "summarize", description: "summarize" }, { name: "hidden", description: "hidden" },
+    ] });
     if (body.method === "prompts/get") return reply({ messages: [{ role: "user", content: { type: "text", text: "prompt-only" } }] });
     return new Response(null, { status: 404 });
   }});
   const source = { id: "knowledge", machine: "design.app", protocol: "mcp" as const,
     url: `http://127.0.0.1:${server.port}/mcp`, allow: {},
-    surfaces: { resources: "native" as const, prompts: "cli" as const } };
+    surfaces: { resources: { surface: "native" as const, allow: ["memo://only"] },
+      prompts: { surface: "cli" as const, allow: ["summarize"] } } };
   const catalog = new Catalog([source]);
   try {
     await catalog.open();
     expect(catalog.list("native")).toEqual([]);
     expect(catalog.list("cli")).toEqual([]);
-    expect(catalog.resources("native")).toMatchObject([{ uri: "memo://only", source: "knowledge" }]);
+    expect(catalog.resources("native").map(item => item.uri)).toEqual(["memo://only"]);
     expect(catalog.resources("cli")).toEqual([]);
-    expect(catalog.prompts("cli")).toMatchObject([{ name: "summarize", source: "knowledge" }]);
+    expect(catalog.prompts("cli").map(item => item.name)).toEqual(["summarize"]);
     expect(catalog.prompts("native")).toEqual([]);
     expect(await catalog.readResource("memo://only", "native")).toMatchObject({ contents: [{ text: "resource-only" }] });
     expect(() => catalog.readResource("memo://only", "cli")).toThrow("RESOURCE_NOT_FOUND");
@@ -256,7 +261,7 @@ test("resource-only and prompt-only MCP sources keep their independent surfaces"
     await promptsOnly.open();
     try {
       expect(promptsOnly.resources()).toEqual([]);
-      expect(promptsOnly.prompts()).toMatchObject([{ name: "summarize" }]);
+      expect(promptsOnly.prompts().map(item => item.name)).toEqual(["summarize", "hidden"]);
       expect(() => promptsOnly.readResource("memo://only")).toThrow("RESOURCE_NOT_FOUND");
     } finally { await promptsOnly.close(); }
     await expect(new Catalog([{ ...source, surfaces: { resources: "native" as const } }],
@@ -350,7 +355,8 @@ test("Foreman MRL can independently route resource and prompt surfaces", () => {
     route("a", "knowledge", "prompt:summarize", "cli").
     proposal(S, T, R) :- unit(U), route(U, S, T, R).`;
   expect(foremanProjection({mrl: source}, "a")).toEqual({
-    resources: { knowledge: "native" }, prompts: { knowledge: "cli" },
+    resources: { knowledge: { surface: "native", allow: ["memo"] } },
+    prompts: { knowledge: { surface: "cli", allow: ["summarize"] } },
   });
 });
 

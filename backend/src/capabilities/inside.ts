@@ -11,7 +11,7 @@ import { commitSupervisedWrites } from "../machine-supervision";
 import { nativePerceptionTools, type perceptionTools } from "../operator-perception";
 import { Catalog, loadSource } from "./catalog";
 import { applicationProvider,type ApplicationHost } from "./application";
-import { check, Fault, MAX, obj, own, parse, validate, type Source, type Obj } from "./common";
+import { check, Fault, MAX, obj, own, parse, validate, surfaceRoute, routeSurface, type Source, type Obj, type SurfaceRoute } from "./common";
 
 type Store = Pick<SqliteStore | AsyncBusinessStore,"db" | "getBusinessUnit"> & Partial<Pick<SqliteStore | AsyncBusinessStore,"appendEvent">>;
 type Options = {
@@ -60,11 +60,19 @@ export function foremanProjection(raw: Obj, unit: string): Obj {
       const resource = tool.match(/^resource:(.+)$/);
       const prompt = tool.match(/^prompt:(.+)$/);
       if (resource) {
-        check(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(resource[1]) && !own(resources, source), "AMBIGUOUS_PROJECTION");
-        resources[source] = surface;
+        check(resource[1].length > 0 && resource[1].length <= 512 && !/[\r\n]/.test(resource[1]), "CAPABILITY_PLAN_INVALID");
+        const current = resources[source] as {surface: string; allow: string[]}|undefined;
+        check(!current || current.surface === surface, "AMBIGUOUS_PROJECTION");
+        if (current) check(!current.allow.includes(resource[1]), "AMBIGUOUS_PROJECTION");
+        resources[source] = current ?? {surface, allow: []};
+        resources[source].allow.push(resource[1]);
       } else if (prompt) {
-        check(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(prompt[1]) && !own(prompts, source), "AMBIGUOUS_PROJECTION");
-        prompts[source] = surface;
+        check(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(prompt[1]), "CAPABILITY_PLAN_INVALID");
+        const current = prompts[source] as {surface: string; allow: string[]}|undefined;
+        check(!current || current.surface === surface, "AMBIGUOUS_PROJECTION");
+        if (current) check(!current.allow.includes(prompt[1]), "AMBIGUOUS_PROJECTION");
+        prompts[source] = current ?? {surface, allow: []};
+        prompts[source].allow.push(prompt[1]);
       } else {
         check(!own(result, source+"."+tool), "AMBIGUOUS_PROJECTION");
         result[source+"."+tool] = surface;
@@ -84,9 +92,9 @@ function projection(binding: Binding, plan: Obj, native: boolean) {
   const promptsPlan = obj(plan.prompts) ? plan.prompts as Obj : {};
   for (const [kind, value] of [["resources", resourcesPlan], ["prompts", promptsPlan]] as const) {
     check(!own(plan, kind) || obj(value), "CAPABILITY_PLAN_INVALID");
-    for (const surface of Object.values(value)) {
-      check(surface === "cli" || surface === "native", "CAPABILITY_PLAN_INVALID");
-      check(surface !== "native" || native, "NATIVE_MCP_REQUIRED");
+    for (const route of Object.values(value)) {
+      check(surfaceRoute(route), "CAPABILITY_PLAN_INVALID");
+      check(routeSurface(route) !== "native" || native, "NATIVE_MCP_REQUIRED");
     }
   }
   const selected = new Set(Object.keys(plan).filter(key => key !== "resources" && key !== "prompts"));
@@ -108,8 +116,8 @@ function projection(binding: Binding, plan: Obj, native: boolean) {
       check(surface !== "native" || native, "NATIVE_MCP_REQUIRED");
       allow[name] = { ...grant, surface };
     }
-    const resources = resourcesPlan[item.id];
-    const prompts = promptsPlan[item.id];
+    const resources = resourcesPlan[item.id] as SurfaceRoute|undefined;
+    const prompts = promptsPlan[item.id] as SurfaceRoute|undefined;
     if (resources) selectedSurfaces.delete("resource:" + item.id);
     if (prompts) selectedSurfaces.delete("prompt:" + item.id);
     const surfaces = (resources || prompts) ? {

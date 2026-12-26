@@ -2,11 +2,13 @@
 import {isAbsolute} from "node:path";
 export type Obj = Record<string,any>;
 export type Grant = {effect:"read"|"write"; surface:"native"|"cli"; fields?:string[]};
+export type Surface = Grant["surface"];
+export type SurfaceRoute = Surface | {surface:Surface;allow:string[]};
 export type Source = {
   id:string; machine:string; protocol:"mcp"|"openapi"|"graphql";
   /** Resource and prompt surfaces are independently granted from tools. This
    * permits a trusted MCP source with no actions at all. */
-  surfaces?:{resources?:"native"|"cli";prompts?:"native"|"cli"};
+  surfaces?:{resources?:SurfaceRoute;prompts?:SurfaceRoute};
   application?:{mode:"custom";template:"crossdesk_app_mcp";recipeRef:string;revision:string};
   url?:string; spec?:string|Obj; argv?:string[]; authorization?:()=>Promise<string>;
   version?:"2025-11-25"|"2026-07-28"; allow:Record<string,Grant>;
@@ -45,6 +47,14 @@ export const obj=(x:any):x is Obj=>!!x&&typeof x==="object"&&!Array.isArray(x);
 export const own=(o:Obj,k:string)=>Object.prototype.hasOwnProperty.call(o,k);
 export const MAX=2*1024*1024;
 export const safeName=(x:unknown)=>typeof x==="string"&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(x);
+export function surfaceRoute(x:unknown):x is SurfaceRoute {
+  if(x==="native"||x==="cli")return true;
+  if(!obj(x)||!((x as Obj).surface==="native"||(x as Obj).surface==="cli")||!Array.isArray((x as Obj).allow)
+    ||(x as Obj).allow.length<1||(x as Obj).allow.length>256)return false;
+  return (x as Obj).allow.every((item:unknown)=>typeof item==="string"&&item.length>0&&item.length<=512&&!/[\r\n]/.test(item));
+}
+export const routeSurface=(x:SurfaceRoute):Surface=>typeof x==="string"?x:x.surface;
+export const routeAllow=(x:SurfaceRoute):string[]|undefined=>typeof x==="string"?undefined:x.allow;
 export function parse(raw:string):any{
   check(Buffer.byteLength(raw)<=MAX,"SIZE_LIMIT");
   try{return JSON.parse(raw)}catch{throw new Fault("BAD_JSON")}
@@ -66,8 +76,10 @@ export function validateSources(list:Source[]){
     check(["mcp","openapi","graphql"].includes(s.protocol)&&obj(s.allow),"BAD_SOURCE");
     if (s.surfaces !== undefined) {
       check(s.protocol === "mcp" && obj(s.surfaces),"BAD_SOURCE");
-      check(s.surfaces.resources === undefined || ["native","cli"].includes(s.surfaces.resources),"BAD_SURFACE");
-      check(s.surfaces.prompts === undefined || ["native","cli"].includes(s.surfaces.prompts),"BAD_SURFACE");
+      check(s.surfaces.resources === undefined || surfaceRoute(s.surfaces.resources),"BAD_SURFACE");
+      check(s.surfaces.prompts === undefined || surfaceRoute(s.surfaces.prompts),"BAD_SURFACE");
+      if (obj(s.surfaces.prompts) && Array.isArray(s.surfaces.prompts.allow))
+        check(s.surfaces.prompts.allow.every(safeName),"BAD_SURFACE");
     }
     for(const [name,g] of Object.entries(s.allow)){
       check(safeName(name)&&obj(g)&&["read","write"].includes(g.effect)&&["native","cli"].includes(g.surface),"BAD_GRANT");

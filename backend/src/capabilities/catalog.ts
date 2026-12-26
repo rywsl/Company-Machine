@@ -1,4 +1,4 @@
-import {type Action,type Obj,type Provider,type Source,type Grant,type Resource,type Prompt,check,own,validate,validateSources} from "./common";
+import {type Action,type Obj,type Provider,type Source,type Grant,type Resource,type Prompt,type SurfaceRoute,check,own,validate,validateSources,routeSurface,routeAllow} from "./common";
 import {digestBytes} from "../legacy/foundation";
 import {mcp} from "./mcp";
 import {openapi,graphql} from "./api";
@@ -7,6 +7,13 @@ const digest=(x:unknown)=>digestBytes(new TextEncoder().encode(JSON.stringify(x)
 type Surface=Grant["surface"];
 export type Loader=(s:Source)=>Promise<Provider>;
 const loaders:Record<Source["protocol"],Loader>={mcp,openapi,graphql};
+const routeFor=(source:Source,kind:"resources"|"prompts")=>source.surfaces?.[kind];
+const isAllowed=(route:SurfaceRoute|undefined,item:Obj)=>{
+  if(!route)return true;
+  const allow=routeAllow(route);
+  if(!allow)return true;
+  return [item.uri,item.name].some(value=>typeof value==="string"&&allow.includes(value));
+};
 
 export const loadSource:Loader=s=>loaders[s.protocol](s);
 
@@ -20,8 +27,8 @@ export class Catalog{
     try{
       for(const s of this.sources){
         const grants=Object.entries(s.allow).filter(([,g])=>!only||g.surface===only);
-        const surfaceResources = s.surfaces?.resources === only || s.surfaces?.resources !== undefined && only === undefined;
-        const surfacePrompts = s.surfaces?.prompts === only || s.surfaces?.prompts !== undefined && only === undefined;
+        const surfaceResources = s.surfaces?.resources !== undefined && (only === undefined || routeSurface(s.surfaces.resources) === only);
+        const surfacePrompts = s.surfaces?.prompts !== undefined && (only === undefined || routeSurface(s.surfaces.prompts) === only);
         if(!grants.length && !surfaceResources && !surfacePrompts)continue;
         const projection={...s,allow:Object.fromEntries(grants)};
         const provider=await this.load(projection);
@@ -68,21 +75,23 @@ export class Catalog{
   resources(surface?:Surface):Resource[] {
     return this.active.flatMap(({source,provider}) => ((surface === undefined
       ? source.surfaces === undefined || source.surfaces?.resources !== undefined
-      : source.surfaces?.resources === surface))
-      ? (provider.resources??[]).map(resource => ({...resource,source:source.id})) : []);
+      : source.surfaces?.resources !== undefined && routeSurface(source.surfaces.resources) === surface))
+      ? (provider.resources??[]).filter(resource => isAllowed(routeFor(source,"resources"),resource))
+        .map(resource => ({...resource,source:source.id})) : []);
   }
   prompts(surface?:Surface):Prompt[] {
     return this.active.flatMap(({source,provider}) => ((surface === undefined
       ? source.surfaces === undefined || source.surfaces?.prompts !== undefined
-      : source.surfaces?.prompts === surface))
-      ? (provider.prompts??[]).map(prompt => ({...prompt,source:source.id})) : []);
+      : source.surfaces?.prompts !== undefined && routeSurface(source.surfaces.prompts) === surface))
+      ? (provider.prompts??[]).filter(prompt => isAllowed(routeFor(source,"prompts"),prompt))
+        .map(prompt => ({...prompt,source:source.id})) : []);
   }
   private resourceProvider(uri:string,surface?:Surface) {
     const matches=this.active.filter(({source,provider}) =>
       (surface === undefined
         ? source.surfaces === undefined || source.surfaces?.resources !== undefined
-        : source.surfaces?.resources === surface) &&
-      provider.resources?.some(resource => resource.uri===uri));
+        : source.surfaces?.resources !== undefined && routeSurface(source.surfaces.resources) === surface) &&
+      provider.resources?.some(resource => resource.uri===uri && isAllowed(routeFor(source,"resources"),resource)));
     check(matches.length===1,"RESOURCE_NOT_FOUND");
     return matches[0].provider;
   }
@@ -90,8 +99,8 @@ export class Catalog{
     const matches=this.active.filter(({source,provider}) =>
       (surface === undefined
         ? source.surfaces === undefined || source.surfaces?.prompts !== undefined
-        : source.surfaces?.prompts === surface) &&
-      provider.prompts?.some(prompt => prompt.name===name));
+        : source.surfaces?.prompts !== undefined && routeSurface(source.surfaces.prompts) === surface) &&
+      provider.prompts?.some(prompt => prompt.name===name && isAllowed(routeFor(source,"prompts"),prompt)));
     check(matches.length===1,"PROMPT_NOT_FOUND");
     return matches[0].provider;
   }
