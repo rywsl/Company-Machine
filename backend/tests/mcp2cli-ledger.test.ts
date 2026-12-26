@@ -154,7 +154,7 @@ test("reviewed CrossDesk application writes use the same ledger at the host call
     let writes = 0;
     let failWrite = false;
     const catalog = new CrossDeskApplicationCatalog(async (op, args) => op === "application.catalog"
-      ? { applicationId: "editor", generation: "host-v1", revision: recipe.revision, tools: upstream.actions.map(action => ({ name: action.name, description: action.description, inputSchema: action.input, effect: action.binding?.readOnly === true ? "read" as const : "write" as const })) }
+      ? { applicationId: "editor", generation: "host-v1", revision: recipe.revision, tools: upstream.actions.map(action => ({ name: action.name, description: action.description, inputSchema: action.input, effect: (action.binding as { readOnly?: boolean } | undefined)?.readOnly === true ? "read" as const : "write" as const })) }
       : args.tool === "identity"
         ? { result: { structuredContent: { document: "doc-A" } } }
         : (failWrite ? (() => { throw new Fault("TRANSPORT_ERROR"); })() : (writes++, { result: { structuredContent: { id: "A", requestId: String(args.requestId) } } })));
