@@ -26,15 +26,16 @@
 3. claim 在发现当前租约已过期时，会在同一事务中将旧租约标记为 expired、将仍处于 leased 的操作转为 unknown 并记录 expired 事件，然后按新的 epoch 建立租约。这样即使周期性 expire 尚未运行，也不会留下隐藏的旧租约阻塞。状态事件顺序为 created、claimed、expired、claimed。
 4. invoke 失败会进入 unknown 并保留恢复边界。结果产生但回执提交失败时返回 `MCP2CLI_COMMIT_FAILED`，不得伪装成传输失败。
 5. 过期租约进入 unknown。重复执行未知效果前必须先 reconcile。late-claim 只关闭租约边界并重新领取，不会自动重放外部效果，旧执行者的回执仍会因 epoch/lease fencing 被拒绝。
-6. 显式传入的操作时间必须处于服务端时钟的允许偏差内，默认最大偏差为 5 分钟。超出窗口返回 `MCP2CLI_CLOCK_SKEW`，防止客户端时钟漂移伪造租约有效期或事件顺序。服务端自动时间仍由 ledger clock 提供。
-7. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序、对账人和证据摘要绑定、时钟偏差拒绝，以及独立外部应用进程的 CrossDesk 配置到应用 MCP 闭环和丢回复后的 evidence/reconcile。
-8. 独立外部应用重启后，generation 变化会阻止旧 requestId 的成功回放。新实例状态为空或不可用时，操作必须进入 unknown 并通过 evidence/reconcile 形成 failed 或 returned 的明确结论。
-9. requestId 一旦绑定了 `sourceGeneration`，后续重放必须继续提供完全相同的 generation。省略或替换 generation 都返回 `MCP2CLI_SOURCE_CHANGED`。没有 generation 的旧兼容台账也不能接受带 generation 的对账证据。
-10. MCP、OpenAPI 和 GraphQL 适配器都接收同一调用上下文。MCP 通过 `mao/revision` 与 `mao/sourceGeneration` 元数据传递，HTTP 适配器通过 `Mao-Revision` 与 `Mao-Source-Generation` 请求头传递。
-11. `Catalog.reopen` 和 `Catalog.reconnect` 是受控重连入口。它们先关闭所有旧 Provider、清除旧 entries，再重新发现能力。并发重连共享一个握手 Promise，并递增连接 epoch。该操作只重建连接和能力目录，不会自动重放未知或待处理的写效果。
-12. `Catalog.invoke` 在读操作遇到传输断连、EOF 或过期 revision 时执行一次共享重握手，并在新目录仍匹配原 revision 时重试一次。写操作只完成重握手并返回 `RECONNECT_REQUIRED`，不得自动重放外部效果。`connectionStatus()` 暴露当前握手状态和 epoch，供 Foreman/MRL 绑定生命周期证据。
-13. `reconcile` 的证据必须携带与台账完全一致的 `sourceId`、`machineId`、`actionId`、`revision` 和 `inputDigest`，有 generation 的操作还必须携带相同 `sourceGeneration`。没有 generation 的旧台账也不得接受额外 generation。证据可以附带 `observedAt` 和 `payload`，但不能替代这些绑定字段。绑定失败返回 `MCP2CLI_EVIDENCE_MISMATCH`。
-14. 台账可分别注入 machine、operator 和 foreman 授权回调。`begin` 先检查 machine，`claim` 检查 operator 或 foreman，`reconcile` 默认检查 foreman。回调返回 `false` 时返回 `MCP2CLI_AUTHZ_DENIED`，不会创建或推进状态。
+6. `renew`、`returned` 和 `unknown` 只能作用于仍处于 `leased` 且同时匹配 `lease_id` 与 `lease_epoch` 的台账。终态或已解绑的操作即使租约行异常保持 active，也必须返回 `MCP2CLI_LEASE_CONFLICT`。
+7. 显式传入的操作时间必须处于服务端时钟的允许偏差内，默认最大偏差为 5 分钟。超出窗口返回 `MCP2CLI_CLOCK_SKEW`，防止客户端时钟漂移伪造租约有效期或事件顺序。服务端自动时间仍由 ledger clock 提供。
+8. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序、对账人和证据摘要绑定、时钟偏差拒绝，以及独立外部应用进程的 CrossDesk 配置到应用 MCP 闭环和丢回复后的 evidence/reconcile。
+9. 独立外部应用重启后，generation 变化会阻止旧 requestId 的成功回放。新实例状态为空或不可用时，操作必须进入 unknown 并通过 evidence/reconcile 形成 failed 或 returned 的明确结论。
+10. requestId 一旦绑定了 `sourceGeneration`，后续重放必须继续提供完全相同的 generation。省略或替换 generation 都返回 `MCP2CLI_SOURCE_CHANGED`。没有 generation 的旧兼容台账也不能接受带 generation 的对账证据。
+11. MCP、OpenAPI 和 GraphQL 适配器都接收同一调用上下文。MCP 通过 `mao/revision` 与 `mao/sourceGeneration` 元数据传递，HTTP 适配器通过 `Mao-Revision` 与 `Mao-Source-Generation` 请求头传递。
+12. `Catalog.reopen` 和 `Catalog.reconnect` 是受控重连入口。它们先关闭所有旧 Provider、清除旧 entries，再重新发现能力。并发重连共享一个握手 Promise，并递增连接 epoch。该操作只重建连接和能力目录，不会自动重放未知或待处理的写效果。
+13. `Catalog.invoke` 在读操作遇到传输断连、EOF 或过期 revision 时执行一次共享重握手，并在新目录仍匹配原 revision 时重试一次。写操作只完成重握手并返回 `RECONNECT_REQUIRED`，不得自动重放外部效果。`connectionStatus()` 暴露当前握手状态和 epoch，供 Foreman/MRL 绑定生命周期证据。
+14. `reconcile` 的证据必须携带与台账完全一致的 `sourceId`、`machineId`、`actionId`、`revision` 和 `inputDigest`，有 generation 的操作还必须携带相同 `sourceGeneration`。没有 generation 的旧台账也不得接受额外 generation。证据可以附带 `observedAt` 和 `payload`，但不能替代这些绑定字段。绑定失败返回 `MCP2CLI_EVIDENCE_MISMATCH`。
+15. 台账可分别注入 machine、operator 和 foreman 授权回调。`begin` 先检查 machine，`claim` 检查 operator 或 foreman，`reconcile` 默认检查 foreman。回调返回 `false` 时返回 `MCP2CLI_AUTHZ_DENIED`，不会创建或推进状态。
 
 ## 6. 错误
 

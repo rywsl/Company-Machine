@@ -293,6 +293,8 @@ export class Mcp2CliLedger {
     identifier(leaseId, "leaseId"); identifier(owner, "owner");
     const at = this.now(now), lease = await this.lease(leaseId, db);
     if (!lease || lease.owner !== owner || lease.status !== "active" || Date.parse(lease.expires_at) <= Date.parse(at)) throw new FactoryError("MCP2CLI_LEASE_EXPIRED", "租约已失效", { leaseId });
+    const op = await this.operation(lease.request_id, db);
+    if (!op || op.state !== "leased" || op.lease_id !== leaseId || op.lease_epoch !== lease.epoch) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "租约没有绑定当前 leased 操作", { leaseId });
     const expiresAt = new Date(Date.parse(at) + leaseSeconds * 1000).toISOString();
     if (!await run(db, "UPDATE mcp2cli_leases SET expires_at=?,heartbeat_at=? WHERE lease_id=? AND status='active'", expiresAt, at, leaseId)) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "租约续期失败", { leaseId });
     await this.event(lease.request_id, "renewed", { leaseId, expiresAt }, at, db);
@@ -310,7 +312,7 @@ export class Mcp2CliLedger {
       const at = this.now(now), lease = await this.lease(leaseId, tx);
       if (!lease || lease.status !== "active" || Date.parse(lease.expires_at) <= Date.parse(at)) throw new FactoryError("MCP2CLI_LEASE_EXPIRED", "租约已失效", { leaseId });
       if (lease.owner !== owner) throw new FactoryError("MCP2CLI_LEASE_OWNER", "租约所有者不匹配", { leaseId });
-      const op = await this.operation(lease.request_id, tx); if (!op || op.lease_epoch !== lease.epoch) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "操作代次不匹配");
+      const op = await this.operation(lease.request_id, tx); if (!op || op.state !== "leased" || op.lease_id !== leaseId || op.lease_epoch !== lease.epoch) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "租约没有绑定当前 leased 操作");
       const receipt: OperationReceipt = { requestId: op.request_id, sourceId: op.source_id, machineId: op.machine_id || op.source_id, ...(op.source_generation && { sourceGeneration: op.source_generation }), actionId: op.action_id, surface: op.surface as "native" | "cli", revision: op.revision, inputDigest: op.input_digest, state: "returned", result, ...(reconciled && { reconciled: true }), at };
       await run(tx, "UPDATE mcp2cli_operations SET state='returned',result_json=?,receipt_json=?,lease_id=NULL,updated_at=? WHERE request_id=? AND lease_epoch=?", json(result), json(receipt), at, op.request_id, lease.epoch);
       await run(tx, "UPDATE mcp2cli_leases SET status='released',heartbeat_at=? WHERE lease_id=? AND status='active'", at, leaseId);
@@ -324,7 +326,7 @@ export class Mcp2CliLedger {
       const at = this.now(now), lease = await this.lease(leaseId, tx);
       if (!lease || lease.status !== "active" || Date.parse(lease.expires_at) <= Date.parse(at)) throw new FactoryError("MCP2CLI_LEASE_EXPIRED", "租约已失效", { leaseId });
       if (lease.owner !== owner) throw new FactoryError("MCP2CLI_LEASE_OWNER", "租约所有者不匹配", { leaseId });
-      const op = await this.operation(lease.request_id, tx); if (!op || op.lease_epoch !== lease.epoch) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "操作代次不匹配");
+      const op = await this.operation(lease.request_id, tx); if (!op || op.state !== "leased" || op.lease_id !== leaseId || op.lease_epoch !== lease.epoch) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "租约没有绑定当前 leased 操作");
       await run(tx, "UPDATE mcp2cli_operations SET state='unknown',error_code=?,lease_id=NULL,updated_at=? WHERE request_id=? AND lease_epoch=?", identifier(errorCode, "errorCode"), at, op.request_id, lease.epoch);
       await run(tx, "UPDATE mcp2cli_leases SET status='released',heartbeat_at=? WHERE lease_id=? AND status='active'", at, leaseId);
       await this.event(op.request_id, "unknown", { errorCode }, at, tx);

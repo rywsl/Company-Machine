@@ -237,3 +237,14 @@ test("source generation fencing rejects omitted and extra generations on replay 
     evidence: { sourceId: "app", machineId: "app", sourceGeneration: "v1", actionId: "orders.read", revision: "r1", inputDigest: operation!.input_digest },
   })).rejects.toMatchObject({ code: "MCP2CLI_EVIDENCE_MISMATCH" });
 });
+
+test("lease mutations require the current leased operation binding", async () => {
+  const db = new ManagedDatabase(":memory:", { create: true });
+  const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+  await ledger.begin({ requestId: "lease-binding", sourceId: "app", actionId: "orders.write", surface: "cli", revision: "r1", input: { id: "A" } });
+  const lease = await ledger.claim("lease-binding", "operator-1");
+  await db.query("UPDATE mcp2cli_operations SET state='unknown',lease_id=NULL WHERE request_id=?").run("lease-binding");
+  await expect(ledger.renew(lease.leaseId, "operator-1")).rejects.toMatchObject({ code: "MCP2CLI_LEASE_CONFLICT" });
+  await expect(ledger.returned(lease.leaseId, "operator-1", { ok: true })).rejects.toMatchObject({ code: "MCP2CLI_LEASE_CONFLICT" });
+  await expect(ledger.unknown(lease.leaseId, "operator-1", "TRANSPORT_ERROR")).rejects.toMatchObject({ code: "MCP2CLI_LEASE_CONFLICT" });
+});
