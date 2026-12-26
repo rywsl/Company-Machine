@@ -116,6 +116,22 @@ test("desktop projections are protected metadata and keep relay credentials inte
   } finally { registry.close(); }
 });
 
+test("desktop projections must keep the registered device platform", () => {
+  const registry = new CrossDeskDeviceRegistry(":memory:", new FakeClock(new Date("2026-12-26T00:00:00Z")));
+  try {
+    const registration = registry.register(
+      registry.issue({ clusterId: "cluster-a", expiresAt: "2026-12-28T01:00:00Z" }).token,
+      { platform: "win32", arch: "x64" },
+    );
+    expect(() => registry.upsertDesktopProjection(registration.device.deviceId, {
+      nodeId: "node-a", machineId: "machine-a", surfaceId: "desktop-a", title: "Linux", platform: "linux",
+      endpoint: "https://node.example.invalid/relay", token: "relay-token",
+    })).toThrow("平台");
+  } finally {
+    registry.close();
+  }
+});
+
 test("desktop projections use a renewable lease and deterministic conflict ownership",()=>{
   const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
   const registry=new CrossDeskDeviceRegistry(":memory:",clock);
@@ -231,6 +247,32 @@ test("CrossDesk desktop control events are durable, queryable and redact secrets
     try { expect(reopened.listDesktopEvents({deviceId:device.deviceId}).length).toBe(6); }
     finally { reopened.close(); }
   } finally { try { first.close(); } catch {} rmSync(root,{recursive:true,force:true,maxRetries:5}); }
+});
+
+test("desktop event cursors page after an existing event and reject unknown cursors",()=>{
+  const registry=new CrossDeskDeviceRegistry(":memory:");
+  try {
+    const registration=registry.register(registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-27T00:00:00Z"}).token,{platform:"linux",arch:"x64"});
+    registry.upsertDesktopProjection(registration.device.deviceId,{nodeId:"node-a",machineId:"machine-a",surfaceId:"desktop-a",title:"Linux",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay-secret"});
+    const first=registry.listDesktopEvents({clusterId:"cluster-a",limit:1});
+    expect(first).toHaveLength(1);
+    const next=registry.listDesktopEvents({clusterId:"cluster-a",after:first[0]!.id});
+    expect(next[0]!.kind).toBe("projection_upserted");
+    expect(()=>registry.listDesktopEvents({after:"missing-event"})).toThrow("事件游标");
+  } finally { registry.close(); }
+});
+
+test("sweepExpired is idempotent and records only the first cleanup",()=>{
+  const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const registry=new CrossDeskDeviceRegistry(":memory:",clock);
+  try {
+    const registration=registry.register(registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-27T00:00:00Z"}).token,{platform:"linux",arch:"x64"});
+    registry.upsertDesktopProjection(registration.device.deviceId,{nodeId:"node-a",machineId:"machine-a",surfaceId:"desktop-a",title:"Linux",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay-secret"});
+    registry.acquireDesktopLease(registration.device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"agent-a",kind:"agent",ttlMs:1_000});
+    clock.advance(31_000);
+    expect(registry.sweepExpired()).toEqual({projections:1,leases:1});
+    expect(registry.tick()).toEqual({projections:0,leases:0});
+  } finally { registry.close(); }
 });
 
 test("expired projection and lease cleanup append explicit events",()=>{
