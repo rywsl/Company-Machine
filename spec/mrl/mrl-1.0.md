@@ -1342,7 +1342,7 @@ set until its soundness and elaboration stages are accepted.
 | MRL-PROOF-UNREACHABLE | 运行期证明 | 证明输出关系不可达 | 责任或决策关系没有定义规则 |
 | MRL-PROOF-OWNER-MISSING | 运行期证明 | 没有责任人 | 责任关系求值后为空 |
 | MRL-PROOF-OWNER-AMBIGUOUS | 运行期证明 | 责任人不唯一 | 相同责任键派生出多个责任行 |
-| MRL-PROOF-OWNER-INVALID | 运行期证明 | 责任人字段无效 | 角色、Actor 或上下文为空 |
+| MRL-PROOF-OWNER-INVALID | 运行期证明 | 责任人字段无效 | 角色、Actor、上下文或责任派发方式为空 |
 | MRL-PROOF-OWNER-COVERAGE | 运行期证明 | 责任覆盖证明通过 | 每个派生责任键都有有效责任行 |
 | MRL-PROOF-DECISION-MISSING | 运行期证明 | 没有下一步决策 | 决策关系求值后为空 |
 | MRL-PROOF-DECISION-INVALID | 运行期证明 | 下一步决策字段无效 | 动作或阶段为空 |

@@ -94,8 +94,8 @@ export function proveClosedLoop(program: RuleProgram, facts: Record<string, Row[
       const key = keyOf(row, keyColumns);
       if (seen.has(key)) add("MRL-PROOF-OWNER-AMBIGUOUS", "failed", `multiple owners were derived for ${key}`, responsibilityRelation);
       seen.add(key);
-      if (!text(row[0]) || !text(row[1]) || !text(row[2])) {
-        add("MRL-PROOF-OWNER-INVALID", "failed", "each responsibility row needs role, actor and context", responsibilityRelation);
+      if (!text(row[0]) || !text(row[1]) || !text(row[2]) || !text(row[3])) {
+        add("MRL-PROOF-OWNER-INVALID", "failed", "each responsibility row needs role, actor, context and dispatch", responsibilityRelation);
       }
     }
     if (responsibilities.length && !obligations.some(item => item.status === "failed" && item.relation === responsibilityRelation)) {

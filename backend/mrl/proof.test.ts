@@ -50,3 +50,15 @@ test("MRL closed-loop proof allows zero deadlines only for declared terminal act
   const result = proveClosedLoop(buildRuleProgram([{ name: "terminal", source }]), { state: [["job-1"]] }, { terminalActions: ["admit"] });
   expect(result.ok).toBe(true);
 });
+
+test("MRL closed-loop proof requires an explicit responsibility dispatch", () => {
+  const source = `module missing_dispatch.
+    @input rel state(name: string).
+    rel responsibility(role: string, actor: string, context: string, dispatch: string).
+    rel candidate(action: string, stage: string, seconds: int).
+    responsibility("operator", "op-1", "ctx-1", "") :- state("job-1").
+    candidate("verify", "checking", 30) :- state("job-1").`;
+  const result = proveClosedLoop(buildRuleProgram([{ name: "missing_dispatch", source }]), { state: [["job-1"]] });
+  expect(result.ok).toBe(false);
+  expect(result.obligations.some(item => item.code === "MRL-PROOF-OWNER-INVALID")).toBe(true);
+});
