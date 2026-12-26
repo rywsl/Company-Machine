@@ -199,3 +199,19 @@ export class Mcp2CliLedger {
     return rows.map(row => ({ ...row, body: JSON.parse(row.body) }));
   }
 }
+
+/** Execute one MCP, OpenAPI, or GraphQL action through the shared durable
+ * ledger. The protocol adapter remains outside this module, while every
+ * adapter gets identical claim, unknown-effect, and receipt semantics. */
+export async function executeMcp2CliOperation<T>(ledger: Mcp2CliLedger, input: OperationInput & { owner: string; leaseSeconds?: number }, invoke: () => Promise<T>, now?: string): Promise<{ receipt: OperationReceipt; value: T }> {
+  await ledger.begin(input);
+  const lease = await ledger.claim(input.requestId, input.owner, input.leaseSeconds ?? 30, now);
+  try {
+    const value = await invoke();
+    const receipt = await ledger.returned(lease.leaseId, input.owner, value, now);
+    return { receipt, value };
+  } catch (error) {
+    await ledger.unknown(lease.leaseId, input.owner, error instanceof FactoryError ? error.code : "TRANSPORT_ERROR", now);
+    throw error;
+  }
+}

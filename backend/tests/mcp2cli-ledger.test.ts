@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ManagedDatabase } from "../src/sqlite";
-import { Mcp2CliLedger } from "../src/mcp2cli-ledger";
+import { executeMcp2CliOperation, Mcp2CliLedger } from "../src/mcp2cli-ledger";
 
 function open() {
   const root = mkdtempSync(join(tmpdir(), "mao-mcp2cli-ledger-"));
@@ -49,5 +49,16 @@ test("expired leases become unknown and can be reconciled exactly once", async (
     const receipt = await ledger.reconcile("req-3", { state: "returned", result: { id: "A", status: "draft" }, evidence: { provider: "query" } }, "2026-12-26T12:00:07.000Z");
     expect(receipt.reconciled).toBe(true);
     await expect(ledger.reconcile("req-3", { state: "returned", result: {}, evidence: {} })).rejects.toMatchObject({ code: "MCP2CLI_RECONCILE_INVALID" });
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("all protocol adapters share the same durable execution wrapper", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    const result = await executeMcp2CliOperation(ledger, { requestId: "req-4", sourceId: "external", actionId: "external.call", surface: "cli", revision: "rev-4", input: { protocol: "graphql" }, owner: "foreman-1" }, async () => ({ ok: true }));
+    expect(result.receipt.state).toBe("returned");
+    await expect(executeMcp2CliOperation(ledger, { requestId: "req-5", sourceId: "external", actionId: "external.call", surface: "native", revision: "rev-4", input: { protocol: "openapi" }, owner: "operator-1" }, async () => { throw new Error("offline"); })).rejects.toThrow("offline");
+    expect((await ledger.get("req-5"))?.state).toBe("unknown");
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
