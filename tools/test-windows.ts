@@ -1,7 +1,9 @@
+import { fileURLToPath } from "node:url";
+
 type TestProcessOptions = { windowsHide?: boolean; [key: string]: unknown };
 type TestCommand = string[] | { cmd: string[]; windowsHide?: boolean; [key: string]: unknown };
 
-const testWindowGuardPath = import.meta.path;
+const testWindowGuardPath = fileURLToPath(import.meta.url);
 
 function isBunExecutable(value: unknown): boolean {
   if (typeof value !== "string") return false;

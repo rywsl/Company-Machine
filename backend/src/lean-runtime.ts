@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { FactoryError } from "./legacy/errors";
+import { randomUuid } from "./legacy/foundation";
 
 /** The optional proof toolchain is intentionally versioned independently from Bun. */
 export const elanVersion = "4.5.0";
@@ -113,7 +114,7 @@ async function runCommand(argv: string[], options: Record<string, unknown>) {
 async function extract(archive: string, destination: string, format: Asset["archive"], signal?: AbortSignal) {
   const command = format === "zip" ? ["tar", "-xf", archive, "-C", destination] : ["tar", "-xzf", archive, "-C", destination];
   const child = Bun.spawn(command, { cwd: destination, stdin: "ignore", stdout: "ignore", stderr: "pipe", signal,
-    ...(process.platform === "win32" ? { windowsHide: true } : {}) });
+    ...(process.platform === "win32" ? { windowsHide: true } : {}) } as any);
   const stderr = child.stderr ? await new Response(child.stderr).text() : "";
   const code = await child.exited;
   if (code !== 0) fail(`无法解包 Lean 工具链发行包${stderr.trim() ? `: ${stderr.trim().slice(0, 240)}` : ""}`);
@@ -135,7 +136,7 @@ export async function enableLeanRuntime(options: LeanRuntimeEnableOptions): Prom
   if (!response.ok || !response.body) fail("Lean 工具链下载失败");
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (checkedDigest(bytes) !== asset.sha256) fail("Lean 工具链摘要校验失败");
-  const staging = join(root, `.staging-${randomUUID()}`);
+  const staging = join(root, `.staging-${randomUuid()}`);
   await mkdir(staging, { recursive: true, mode: 0o700 });
   try {
     const archive = join(staging, asset.archive === "zip" ? "elan.zip" : "elan.tar.gz");
@@ -166,7 +167,7 @@ export async function enableLeanRuntime(options: LeanRuntimeEnableOptions): Prom
     const lean = new TextDecoder().decode(located.stdout).trim();
     if (!lean || !(await exists(lean))) fail("Lean 工具链路径无效");
     const manifest = { schema: "mao.lean-runtime/1", elanVersion, leanVersion, toolchain: leanToolchain, platform: process.platform, arch: process.arch, archive: asset.url, archiveSha256: `sha256:${asset.sha256}`, elan: target, lean };
-    await writeFile(join(root, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
+    await writeFile(join(root, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
     return { state: "available", root, platform: `${process.platform}/${process.arch}`, elan: target, lean };
   } finally { await rm(staging, { recursive: true, force: true }); }
 }

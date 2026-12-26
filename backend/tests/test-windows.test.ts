@@ -30,7 +30,8 @@ test("nested Bun test helpers inherit the hidden-console guard", () => {
     "https://manager.invalid",
   ]) as string[];
   expect(command[0]).toBe(process.execPath);
-  expect(command.slice(1, 3)).toEqual(["--preload", expect.any(String)]);
+  expect(command[1]).toBe("--preload");
+  expect(typeof command[2]).toBe("string");
   expect(command.at(-1)).toBe("https://manager.invalid");
   expect(testProcessWindowPolicy.withChildWindowGuard(command)).toEqual(command);
   expect(testProcessWindowPolicy.withChildWindowGuard(["git", "status"])).toEqual(["git", "status"]);
