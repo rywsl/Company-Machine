@@ -2,6 +2,7 @@ import { digestBytes, randomUuid, SystemClock, type Clock } from "./legacy/found
 import { FactoryError } from "./legacy/errors";
 import { crossDeskProtocol, type CrossDeskRelease } from "./crossdesk-release";
 import type { BrowserInput } from "./managed-browser";
+import { CrossDeskApplicationCatalog } from "./crossdesk-application-catalog";
 
 const unavailable = () => new FactoryError("CROSSDESK_UNAVAILABLE", "此桌面连接已失效或未获授权");
 const accountId = "::mao-desktop";
@@ -44,6 +45,8 @@ export type DesktopBinding = {
     dispatch(input:BrowserInput|CheckboxEnable, beforeInput:()=>void): Promise<boolean>;
     close():Promise<void>;
   }>;
+  /** Optional host-owned application MCP discovery over the CrossDesk pipe. */
+  applicationCatalog?: CrossDeskApplicationCatalog;
 };
 export type DesktopRuntimeFactory = (binding:DesktopBinding) => import("./perception-runtime").PerceptionRuntime;
 
@@ -201,6 +204,10 @@ export class LocalDesktop {
     operate<T>(generation:string, authority:number, action:()=>Promise<T>):Promise<T>;
   } {
     this.agentAllowed = true;
+    const applicationCatalog = new CrossDeskApplicationCatalog(async (op, args) => this.serial(async () => {
+      if (this.mode !== "watch" || this.handoff || this.token || this.agent) throw unavailable();
+      return await this.send(op, args) as unknown as Record<string, unknown>;
+    }));
     return {
       source: () => this.mode === "watch" && !this.handoff && this.tab() ? {
         surfaceId:"desktop.local", sourceGeneration:this.generation, controlDomain:"desktop.local", authorityEpoch:this.authority,
@@ -223,6 +230,7 @@ export class LocalDesktop {
         if (generation!==this.generation || epoch!==this.authority) throw unavailable();
         return result;
       }),
+      applicationCatalog,
     };
   }
 

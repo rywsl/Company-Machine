@@ -17,6 +17,8 @@ export type ApplicationRecipe={
   enable: BrowserInput|CheckboxEnable;
   // The named read-only tool must return a receipt bound to the exact approved input.
   lookup?:{name:string;key:string};
+  /** Resolve a reviewed application MCP catalog through the CrossDesk host pipe. */
+  crossdeskApplicationId?: string;
 };
 export type ApplicationResolver=(scope:Scope,source:Readonly<Source>)=>ApplicationRecipe|undefined;
 export type ApplicationHost={desktop:Desktop;resolve:ApplicationResolver};
@@ -112,7 +114,9 @@ export async function applicationProvider(source:Source,context:Context):Promise
   }
   async function connect() {
     check(await gate("operate")==="approved","APPLICATION_HELD");
-    const next=await mcp(local);
+    const next=recipe!.crossdeskApplicationId && host.desktop.applicationCatalog
+      ? await host.desktop.applicationCatalog.provider(recipe!.crossdeskApplicationId)
+      : await mcp(local);
     try {
       const decision=await decide("online");
       check(decision.action==="verify","APPLICATION_POLICY_INVALID");

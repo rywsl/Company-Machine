@@ -89,7 +89,8 @@ export function validateSources(list:Source[]){
       s.application.template==="crossdesk_app_mcp" && safeName(s.application.recipeRef) &&
       /^sha256:[0-9a-f]{64}$/.test(s.application.revision) && Object.keys(s.application).length===4,"BAD_APPLICATION_BINDING");
     if(s.argv) check(s.protocol==="mcp"&&!s.url&&!s.authorization&&Array.isArray(s.argv)&&s.argv.length>0&&s.argv.every(v=>typeof v==="string")&&isAbsolute(s.argv[0]),"BAD_STDIO");
-    else address(s.url!);
+    else if (s.url !== undefined) address(s.url);
+    else check(s.application?.template === "crossdesk_app_mcp", "BAD_ENDPOINT");
     if(s.authorization) check(typeof s.authorization==="function","BAD_AUTH_REF");
     if(s.version) check(["2025-11-25","2026-07-28"].includes(s.version),"BAD_MCP_VERSION");
     check(Object.keys(s.allow).length>0 || s.surfaces?.resources !== undefined || s.surfaces?.prompts !== undefined,"EMPTY_SOURCE");
