@@ -156,6 +156,43 @@ test("MCP HTTP and SSE preserve pagination and MAO controls the internal native 
   } finally { api.close(); }
 });
 
+test("MCP write request IDs cross the unified catalog into legacy and modern tool metadata", async () => {
+  for (const version of ["2025-11-25", "2026-07-28"] as const) {
+    const calls: any[] = [];
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      const body = await request.json().catch(() => ({}));
+      calls.push(body);
+      const reply = (result: any) => Response.json({ id: body.id, jsonrpc: "2.0", result:
+        body.params?._meta?.["io.modelcontextprotocol/protocolVersion"] === "2026-07-28"
+          ? { ...result, resultType: "complete" } : result }, {
+        headers: { "mcp-session-id": "test-write" },
+      });
+      if (body.method === "server/discover") return reply({ supportedVersions: ["2026-07-28"], capabilities: { tools: {} } });
+      if (body.method === "initialize") return reply({ protocolVersion: "2025-11-25", capabilities: { tools: {} } });
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (body.method === "tools/list") return reply({ tools: [{ name: "draft", description: "write", inputSchema: {
+        type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false,
+      }, annotations: { readOnlyHint: false } }] });
+      if (body.method === "tools/call") return reply({ content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } });
+      return new Response(null, { status: 404 });
+    }});
+    const catalog = new Catalog([{ id: "editor", machine: "editor", protocol: "mcp", url: `http://127.0.0.1:${server.port}/mcp`, version,
+      allow: { draft: { surface: "cli", effect: "write" } } }]);
+    try {
+      await catalog.open();
+      const entry = catalog.describe("editor.draft", "cli");
+      await catalog.invoke(entry.id, "cli", { id: "A1" }, entry.revision, "approved-write-1");
+      const call = calls.find(item => item.method === "tools/call");
+      expect(call?.params?._meta?.["mao/requestId"]).toBe("approved-write-1");
+      expect(call?.params?._meta?.["mao/apply"]).toBe(true);
+      if (version === "2026-07-28") expect(call?.params?._meta?.["io.modelcontextprotocol/protocolVersion"]).toBe(version);
+    } finally {
+      await catalog.close();
+      server.stop(true);
+    }
+  }
+});
+
 test("Foreman MRL projects only the assigned unit and rejects ambiguous, unbounded and missing routes", () => {
   const source = `module routing.
     @input rel unit(id: string).

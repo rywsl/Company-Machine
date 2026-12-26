@@ -42,7 +42,8 @@ export async function mcp(s:Source):Promise<Provider>{
   async function rpc(method:string,params:Obj={},notify=false):Promise<Obj>{
     check(!stale,"STALE_REVISION");
     const id=++serial;
-    const message={jsonrpc:"2.0",...(notify?{}:{id}),method,params:v===MODERN?{...params,_meta:mcpMeta(v)}:params};
+    const message={jsonrpc:"2.0",...(notify?{}:{id}),method,params:v===MODERN?
+      {...params,_meta:{...(obj(params._meta)?params._meta:{}),...mcpMeta(v)}}:params};
     if(child&&io){
       child.stdin!.write(JSON.stringify(message)+"\n");await child.stdin!.flush();
       if(notify)return {};
@@ -99,8 +100,9 @@ export async function mcp(s:Source):Promise<Provider>{
         check(obj(tool.inputSchema)&&tool.inputSchema.type==="object","MCP_BAD_TOOLS");
         check(tool.annotations?.readOnlyHint!==false||s.allow[name].effect==="write","EFFECT_MISMATCH");
         actions.push({name,description:String(tool.description??""),input:tool.inputSchema,binding:{version:v,outputSchema:tool.outputSchema,...(s.application && {readOnly:tool.annotations?.readOnlyHint===true})},
-          async invoke(args){
-            const reply=await timed(rpc("tools/call",{name,arguments:args})).catch(error=>{stale=true;throw error});
+          async invoke(args,id){
+            const reply=await timed(rpc("tools/call",{name,arguments:args,
+              ...(id && {_meta:{"mao/apply":true,"mao/requestId":id}})})).catch(error=>{stale=true;throw error});
             check(!reply.isError&&Array.isArray(reply.content),"MCP_TOOL_ERROR");
             return reply;
           }});
