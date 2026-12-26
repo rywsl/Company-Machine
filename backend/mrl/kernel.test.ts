@@ -66,6 +66,31 @@ def bad : Nat := identity true`);
   expect(() => new MrlKernel([wrongArgument])).toThrow(/argument 1 has type Bool, expected Nat/);
 });
 
+test("MRL kernel type-checks theorem equality sides and decide propositions", () => {
+  const accepted = parseKernelModule(`module TheoremTypes.
+inductive Nat where
+| zero
+def identity (n : Nat) : Nat := n
+theorem identity_zero : Eq (identity zero) zero := by rfl
+theorem truth : true := by decide`);
+  expect(() => new MrlKernel([accepted])).not.toThrow();
+
+  const wrongApplication = parseKernelModule(`module BadTheoremApplication.
+def identity (n : Nat) : Nat := n
+theorem bad : Eq (identity true) true := by rfl`);
+  expect(() => new MrlKernel([wrongApplication])).toThrow(/argument 1 has type Bool, expected Nat/);
+
+  const mismatchedSides = parseKernelModule(`module BadTheoremEquality.
+inductive Nat where
+| zero
+theorem bad : Eq zero true := by rfl`);
+  expect(() => new MrlKernel([mismatchedSides])).toThrow(/equality sides have types Nat and Bool/);
+
+  const nonBoolDecide = parseKernelModule(`module BadTheoremDecide.
+theorem bad : 0 := by decide`);
+  expect(() => new MrlKernel([nonBoolDecide])).toThrow(/decide requires a closed boolean proposition/);
+});
+
 test("MRL kernel resolver loads imports once in dependency order", async () => {
   const root = await mkdtemp(join(tmpdir(), "mao-mrl-kernel-"));
   try {

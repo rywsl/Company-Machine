@@ -30,6 +30,10 @@ constructors expose their parameter signatures, so applying a value as a
 function or passing a mismatched argument is rejected with a kernel type or
 application diagnostic.
 
+Theorem propositions use the same restricted inference for equality sides and
+closed `by decide` booleans. `rfl` is admitted only after both equality sides
+have the same inferred type and normalize definitionally equal.
+
 ## Current boundary
 
 This core does not claim Lean4 compatibility. Persistent module resolution,

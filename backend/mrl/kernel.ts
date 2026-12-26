@@ -153,6 +153,11 @@ function recursiveCalls(term: Term, definitionName: string): Term[][] {
   return calls;
 }
 
+function equalityParts(term: Term): { left: Term; right: Term } | undefined {
+  if (term.kind !== "app" || term.fn.kind !== "var" || term.fn.name !== "Eq" || term.args.length !== 2) return undefined;
+  return { left: term.args[0], right: term.args[1] };
+}
+
 export class MrlKernel {
   private readonly inductives = new Map<string, Inductive>();
   private readonly definitions = new Map<string, Definition>();
@@ -203,13 +208,22 @@ export class MrlKernel {
   }
   equal(a: Term, b: Term): boolean { return JSON.stringify(this.normalize(a)) === JSON.stringify(this.normalize(b)); }
   private checkTheorem(theorem: Theorem): void {
-    const proposition = this.normalize(substitute(theorem.proposition, new Map()));
-    if (proposition.kind !== "app" || proposition.fn.kind !== "var" || proposition.fn.name !== "Eq" || proposition.args.length !== 2) {
-      if (theorem.proof === "decide" && this.isClosedBool(proposition)) return;
-      throw new MrlKernelError("MRL-KERNEL-PROOF", `theorem ${theorem.name} is not a supported proposition`);
+    const scope = new Map(theorem.params.map(item => [item.name, item.type] as const));
+    const equality = equalityParts(theorem.proposition);
+    if (equality) {
+      const leftType = this.inferTerm(equality.left, scope);
+      const rightType = this.inferTerm(equality.right, scope);
+      if (!typeEqual(leftType, rightType)) throw new MrlKernelError("MRL-KERNEL-TYPE", `equality sides have types ${typeName(leftType)} and ${typeName(rightType)}`);
+      if (theorem.proof === "rfl" && !this.equal(this.normalize(equality.left), this.normalize(equality.right))) throw new MrlKernelError("MRL-KERNEL-PROOF", `rfl failed for ${theorem.name}`);
+      if (theorem.proof === "decide") throw new MrlKernelError("MRL-KERNEL-PROOF", "decide requires a closed boolean proposition");
+      return;
     }
-    if (theorem.proof === "rfl" && !this.equal(proposition.args[0], proposition.args[1])) throw new MrlKernelError("MRL-KERNEL-PROOF", `rfl failed for ${theorem.name}`);
-    if (theorem.proof === "decide" && !this.isClosedBool(proposition)) throw new MrlKernelError("MRL-KERNEL-PROOF", `decide requires a closed boolean proposition`);
+    const propositionType = this.inferTerm(theorem.proposition, scope);
+    if (theorem.proof === "decide") {
+      if (!typeEqual(propositionType, { kind: "name", name: "Bool" }) || !this.isClosedBool(this.normalize(theorem.proposition))) throw new MrlKernelError("MRL-KERNEL-PROOF", "decide requires a closed boolean proposition");
+      return;
+    }
+    throw new MrlKernelError("MRL-KERNEL-PROOF", `theorem ${theorem.name} is not a supported proposition`);
   }
   private isClosedBool(term: Term): boolean { const value = this.normalize(term); return value.kind === "bool" && value.value; }
   private checkStructuralRecursion(definition: Definition): void {
@@ -247,6 +261,8 @@ export class MrlKernel {
       if (local) return local;
       const definition = this.definitions.get(term.name);
       if (definition) return callableType(definition);
+      if (term.name === "zero") return { kind: "name", name: "Nat" };
+      if (term.name === "true" || term.name === "false") return { kind: "name", name: "Bool" };
       const constructor = this.findConstructor(term.name);
       if (constructor) return constructor.fields.length ? { kind: "fn", params: constructor.fields.map(item => item.type), result: { kind: "name", name: constructor.owner.name } } : { kind: "name", name: constructor.owner.name };
       throw new MrlKernelError("MRL-KERNEL-UNBOUND", `unbound name ${term.name}`);
