@@ -92,6 +92,20 @@ test("hub can register a remote desktop without connecting before it is enabled"
   expect(hub.list().map(item=>[item.id,item.nodeId,item.machineId])).toEqual([["node-a","A","machine.mac"]]);
 });
 
+test("remote relay loss retires the target and cannot leave a stale tab visible",async()=>{
+  let lost=false;
+  const remote=new RemoteDesktop(async request=>{
+    if(request.op==="bind")return {generation:"g"};
+    if(lost)throw Error("offline");
+    return {width:1,height:1,frame:1,pixels:Buffer.from([1,2,3,0]).toString("base64")};
+  },{accountId:"::mao-desktop",surfaceId:"desktop.win",title:"Windows",platform:"windows"});
+  await remote.enable();
+  lost=true;
+  await expect(remote.frame()).rejects.toThrow("offline");
+  expect(remote.status()).toBe("failed");
+  expect(remote.tab()).toBeUndefined();
+});
+
 test("workbench state publishes all shared desktop tabs while keeping the viewer read-only",async()=>{
   const hub=new DesktopSharingHub();
   hub.add({id:"win",desktop:fake("win")});
