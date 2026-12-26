@@ -1,7 +1,7 @@
 import { FactoryError } from "./legacy/errors";
 import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 
-export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|heartbeat|revoke|projection|projection\/self|projections))?$/;
+export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|heartbeat|revoke|projection|projection\/self(?:\/revoke)?|projections))?$/;
 const json=(body:unknown,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
 
 export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDeskDeviceRegistry,admin:boolean) {
@@ -36,6 +36,11 @@ export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDes
         ...(value.lastSeen!==undefined&&{lastSeen:String(value.lastSeen)}),
       });
       return json(projection,201);
+    }
+    if (match[1]==="projection/self/revoke") {
+      const value=body as Record<string,unknown>;
+      const removed=registry.removeDesktopProjectionSelf(String(value.deviceId??""),String(value.authToken??""));
+      return json({removed});
     }
     if (!admin) return json({code:"FORBIDDEN_ROLE"},403);
     const value=body as Record<string,unknown>;

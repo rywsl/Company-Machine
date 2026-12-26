@@ -142,6 +142,14 @@ export class CrossDeskDeviceRegistry {
     this.heartbeat(deviceId,authToken);
     return this.upsertDesktopProjection(deviceId,input);
   }
+  /** Authenticated host shutdown path. It removes only this device projection. */
+  removeDesktopProjectionSelf(deviceId:string,authToken:string) {
+    this.heartbeat(deviceId,authToken);
+    const row=this.db.query<{device_id:string}>("SELECT device_id FROM crossdesk_desktop_projections WHERE device_id=?").get(deviceId);
+    if (!row) return false;
+    this.removeDesktopProjection(deviceId);
+    return true;
+  }
   list(clusterId?:string) {
     const rows=clusterId===undefined?this.db.query<any>("SELECT * FROM crossdesk_devices ORDER BY registered_at,device_id").all():
       this.db.query<any>("SELECT * FROM crossdesk_devices WHERE cluster_id=? ORDER BY registered_at,device_id").all(clusterId);

@@ -77,6 +77,12 @@ test("registered CrossDesk devices can self-register a projection with their aut
       deviceId:host.deviceId,authToken:"wrong-token-value",nodeId:"node-a",machineId:"machine-a",surfaceId:"desktop-a",title:"Linux",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay-secret"
     }),headers:{"content-type":"application/json"}}),registry,false);
     expect(denied.status).toBe(409);
+    const revoked=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/projection/self/revoke",{method:"POST",body:JSON.stringify({deviceId:host.deviceId,authToken:host.authToken}),headers:{"content-type":"application/json"}}),registry,false);
+    expect(revoked.status).toBe(200);
+    expect(await revoked.json()).toEqual({removed:true});
+    expect(registry.listDesktopProjections("cluster-a")).toEqual([]);
+    const stale=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/projection/self/revoke",{method:"POST",body:JSON.stringify({deviceId:host.deviceId,authToken:"wrong-token-value"}),headers:{"content-type":"application/json"}}),registry,false);
+    expect(stale.status).toBe(409);
   } finally { registry.close(); }
 });
 
