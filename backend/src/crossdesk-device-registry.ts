@@ -24,8 +24,15 @@ export type CrossDeskDesktopProjection = {
   lastSeen:string;
   updatedAt:string;
   leaseExpiresAt?:string;
+  /** Increments when the relay gateway or source binding changes. */
+  connectionEpoch:number;
 };
 export type CrossDeskDesktopRelayRegistration = CrossDeskDesktopProjection & { id:string; token:string };
+export type CrossDeskDesktopWriteLease = {
+  clusterId:string; machineId:string; surfaceId:string; deviceId:string; holderId:string;
+  kind:"agent"|"human"|"service"; epoch:number; expiresAt:string;
+};
+export type CrossDeskDesktopLeaseGrant = { lease:CrossDeskDesktopWriteLease; token:string };
 export type CrossDeskInvite = { token:string; clusterId:string; expiresAt:string; allowedPlatform?:string; allowedArch?:string };
 type InviteRow = { token_digest:string; cluster_id:string; expires_at:string; allowed_platform:string|null; allowed_arch:string|null; consumed_at:string|null };
 const fail=(code:string,message:string)=>new FactoryError(code,message);
@@ -57,14 +64,25 @@ export class CrossDeskDeviceRegistry {
         platform TEXT NOT NULL, endpoint TEXT NOT NULL, relay_token TEXT NOT NULL,
         status TEXT NOT NULL, last_seen TEXT NOT NULL, updated_at TEXT NOT NULL,
         lease_expires_at TEXT,
+        connection_epoch INTEGER NOT NULL DEFAULT 1,
         FOREIGN KEY(device_id) REFERENCES crossdesk_devices(device_id) ON DELETE CASCADE
       );
+      CREATE TABLE IF NOT EXISTS crossdesk_desktop_leases (
+        cluster_id TEXT NOT NULL, machine_id TEXT NOT NULL, surface_id TEXT NOT NULL,
+        device_id TEXT NOT NULL, holder_id TEXT NOT NULL, kind TEXT NOT NULL,
+        epoch INTEGER NOT NULL, token_digest TEXT NOT NULL, expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY(cluster_id,machine_id,surface_id),
+        FOREIGN KEY(device_id) REFERENCES crossdesk_devices(device_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS crossdesk_desktop_leases_device ON crossdesk_desktop_leases(device_id);
       CREATE INDEX IF NOT EXISTS crossdesk_desktop_projections_cluster
         ON crossdesk_desktop_projections(cluster_id,status);
       CREATE INDEX IF NOT EXISTS crossdesk_devices_cluster ON crossdesk_devices(cluster_id,status);
     `);
     try { this.db.exec("ALTER TABLE crossdesk_devices ADD COLUMN auth_token_digest TEXT"); } catch { /* already present */ }
     try { this.db.exec("ALTER TABLE crossdesk_desktop_projections ADD COLUMN lease_expires_at TEXT"); } catch { /* already present */ }
+    try { this.db.exec("ALTER TABLE crossdesk_desktop_projections ADD COLUMN connection_epoch INTEGER NOT NULL DEFAULT 1"); } catch { /* already present */ }
   }
 
   issue(input:{clusterId:string;expiresAt:string;allowedPlatform?:string;allowedArch?:string}):CrossDeskInvite {
@@ -130,6 +148,7 @@ export class CrossDeskDeviceRegistry {
       .run(now,deviceId);
     if (!result.changes) throw fail("CROSSDESK_DEVICE_NOT_FOUND","CrossDesk 设备不存在或已撤销");
     this.db.query("UPDATE crossdesk_desktop_projections SET status='revoked',updated_at=? WHERE device_id=?").run(now,deviceId);
+    this.db.query("DELETE FROM crossdesk_desktop_leases WHERE device_id=?").run(deviceId);
   }
   /** Register the authenticated relay details used for clustered desktop discovery. */
   upsertDesktopProjection(deviceId:string,input:{nodeId:string;machineId:string;surfaceId:string;title:string;platform:string;endpoint:string;token:string;lastSeen?:string}):CrossDeskDesktopProjection {
@@ -156,24 +175,79 @@ export class CrossDeskDeviceRegistry {
     if (conflict) {
       this.db.query("UPDATE crossdesk_desktop_projections SET status='revoked',updated_at=? WHERE device_id=?").run(now,conflict.device_id);
     }
+    const existing=this.db.query<{connection_epoch:number;endpoint:string;node_id:string;machine_id:string;surface_id:string}>(
+      "SELECT connection_epoch,endpoint,node_id,machine_id,surface_id FROM crossdesk_desktop_projections WHERE device_id=?").get(deviceId);
+    const connectionEpoch = existing && (existing.endpoint!==endpoint.href || existing.node_id!==input.nodeId || existing.machine_id!==input.machineId || existing.surface_id!==input.surfaceId)
+      ? existing.connection_epoch + 1 : existing?.connection_epoch ?? 1;
+    if (existing && connectionEpoch!==existing.connection_epoch) {
+      this.db.query("DELETE FROM crossdesk_desktop_leases WHERE cluster_id=? AND machine_id=? AND surface_id=?")
+        .run(device.clusterId,input.machineId,input.surfaceId);
+    }
     this.db.query(`INSERT INTO crossdesk_desktop_projections
-      (device_id,cluster_id,node_id,machine_id,surface_id,title,platform,endpoint,relay_token,status,last_seen,updated_at,lease_expires_at)
-      VALUES(?,?,?,?,?,?,?,?,?,'active',?,?,?)
+      (device_id,cluster_id,node_id,machine_id,surface_id,title,platform,endpoint,relay_token,status,last_seen,updated_at,lease_expires_at,connection_epoch)
+      VALUES(?,?,?,?,?,?,?,?,?,'active',?,?,?,?)
       ON CONFLICT(device_id) DO UPDATE SET cluster_id=excluded.cluster_id,node_id=excluded.node_id,
       machine_id=excluded.machine_id,surface_id=excluded.surface_id,title=excluded.title,platform=excluded.platform,
-      endpoint=excluded.endpoint,relay_token=excluded.relay_token,status='active',last_seen=excluded.last_seen,updated_at=excluded.updated_at,lease_expires_at=excluded.lease_expires_at`)
-      .run(device.deviceId,device.clusterId,input.nodeId,input.machineId,input.surfaceId,input.title,input.platform,endpoint.href,input.token,lastSeen,now,new Date(this.clock.now().getTime()+30_000).toISOString());
+      endpoint=excluded.endpoint,relay_token=excluded.relay_token,status='active',last_seen=excluded.last_seen,updated_at=excluded.updated_at,lease_expires_at=excluded.lease_expires_at,connection_epoch=excluded.connection_epoch`)
+      .run(device.deviceId,device.clusterId,input.nodeId,input.machineId,input.surfaceId,input.title,input.platform,endpoint.href,input.token,lastSeen,now,new Date(this.clock.now().getTime()+30_000).toISOString(),connectionEpoch);
     return this.getDesktopProjection(deviceId)!;
   }
   getDesktopProjection(deviceId:string):CrossDeskDesktopProjection|undefined {
     this.expireLeases();
     const row=this.db.query<any>("SELECT * FROM crossdesk_desktop_projections WHERE device_id=?").get(deviceId);
     return row && {deviceId:row.device_id,clusterId:row.cluster_id,nodeId:row.node_id,machineId:row.machine_id,surfaceId:row.surface_id,
-      title:row.title,platform:row.platform,endpoint:row.endpoint,status:row.status,lastSeen:row.last_seen,updatedAt:row.updated_at,...(row.lease_expires_at&&{leaseExpiresAt:row.lease_expires_at})};
+      title:row.title,platform:row.platform,endpoint:row.endpoint,status:row.status,lastSeen:row.last_seen,updatedAt:row.updated_at,connectionEpoch:Number(row.connection_epoch||1),...(row.lease_expires_at&&{leaseExpiresAt:row.lease_expires_at})};
   }
   private expireLeases() {
     const now=this.clock.now().toISOString();
     this.db.query("UPDATE crossdesk_desktop_projections SET status='revoked',updated_at=? WHERE status='active' AND lease_expires_at IS NOT NULL AND lease_expires_at<=?").run(now,now);
+    this.db.query("DELETE FROM crossdesk_desktop_leases WHERE expires_at<=?").run(now);
+  }
+
+  /** Acquire the single write lease for a clustered desktop surface. */
+  acquireDesktopLease(deviceId:string,input:{machineId:string;surfaceId:string;holderId:string;kind?:"agent"|"human"|"service";ttlMs?:number}):CrossDeskDesktopLeaseGrant {
+    const device=this.get(deviceId);
+    if (!device || device.status!=="active") throw fail("CROSSDESK_DEVICE_NOT_FOUND","CrossDesk 设备不存在或已撤销");
+    if (![input.machineId,input.surfaceId,input.holderId].every(value=>typeof value==="string"&&safeId.test(value))) throw fail("CROSSDESK_LEASE_INVALID","桌面写租约标识无效");
+    const kind=input.kind??"service", ttl=Math.trunc(input.ttlMs??30_000);
+    if (!Number.isSafeInteger(ttl)||ttl<1_000||ttl>120_000) throw fail("CROSSDESK_LEASE_INVALID","桌面写租约期限无效");
+    this.expireLeases();
+    const now=this.clock.now(), nowIso=now.toISOString(), expires=new Date(now.getTime()+ttl).toISOString();
+    const token=randomBearerToken(), tokenDigest=digest(token);
+    let lease!:CrossDeskDesktopWriteLease;
+    this.db.transaction(()=>{
+      const row=this.db.query<any>("SELECT * FROM crossdesk_desktop_leases WHERE cluster_id=? AND machine_id=? AND surface_id=?")
+        .get(device.clusterId,input.machineId,input.surfaceId);
+      if (row && !(row.device_id===deviceId && row.holder_id===input.holderId)) throw fail("CROSSDESK_LEASE_CONFLICT","桌面表面已由其他控制者占用");
+      const epoch=Number(row?.epoch??0)+1;
+      this.db.query(`INSERT INTO crossdesk_desktop_leases
+        (cluster_id,machine_id,surface_id,device_id,holder_id,kind,epoch,token_digest,expires_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(cluster_id,machine_id,surface_id) DO UPDATE SET device_id=excluded.device_id,holder_id=excluded.holder_id,kind=excluded.kind,epoch=excluded.epoch,token_digest=excluded.token_digest,expires_at=excluded.expires_at,updated_at=excluded.updated_at`)
+        .run(device.clusterId,input.machineId,input.surfaceId,deviceId,input.holderId,kind,epoch,tokenDigest,expires,nowIso,nowIso);
+      lease={clusterId:device.clusterId,machineId:input.machineId,surfaceId:input.surfaceId,deviceId,holderId:input.holderId,kind,epoch,expiresAt:expires};
+    }).immediate();
+    return {lease,token};
+  }
+
+  renewDesktopLease(deviceId:string,input:{machineId:string;surfaceId:string;holderId:string;epoch:number;token:string;ttlMs?:number}):CrossDeskDesktopWriteLease {
+    const device=this.get(deviceId), ttl=Math.trunc(input.ttlMs??30_000);
+    if (!device || device.status!=="active") throw fail("CROSSDESK_DEVICE_NOT_FOUND","CrossDesk 设备不存在或已撤销");
+    if (!Number.isSafeInteger(input.epoch)||typeof input.token!=="string"||input.token.length<16||!Number.isSafeInteger(ttl)||ttl<1_000||ttl>120_000) throw fail("CROSSDESK_LEASE_INVALID","桌面写租约参数无效");
+    this.expireLeases();
+    const row=this.db.query<any>("SELECT * FROM crossdesk_desktop_leases WHERE cluster_id=? AND machine_id=? AND surface_id=?").get(device.clusterId,input.machineId,input.surfaceId);
+    if (!row || row.device_id!==deviceId || row.holder_id!==input.holderId || Number(row.epoch)!==input.epoch || !timingSafeEqual(Buffer.from(row.token_digest,"hex"),Buffer.from(digest(input.token),"hex"))) throw fail("CROSSDESK_LEASE_STALE","桌面写租约已失效");
+    const expires=new Date(this.clock.now().getTime()+ttl).toISOString();
+    this.db.query("UPDATE crossdesk_desktop_leases SET expires_at=?,updated_at=? WHERE cluster_id=? AND machine_id=? AND surface_id=?").run(expires,this.clock.now().toISOString(),device.clusterId,input.machineId,input.surfaceId);
+    return {clusterId:row.cluster_id,machineId:row.machine_id,surfaceId:row.surface_id,deviceId:row.device_id,holderId:row.holder_id,kind:row.kind,epoch:Number(row.epoch),expiresAt:expires};
+  }
+
+  releaseDesktopLease(deviceId:string,input:{machineId:string;surfaceId:string;holderId:string;epoch:number;token:string}) {
+    const device=this.get(deviceId);
+    if (!device) throw fail("CROSSDESK_DEVICE_NOT_FOUND","CrossDesk 设备不存在或已撤销");
+    const row=this.db.query<any>("SELECT * FROM crossdesk_desktop_leases WHERE cluster_id=? AND machine_id=? AND surface_id=?").get(device.clusterId,input.machineId,input.surfaceId);
+    if (!row || row.device_id!==deviceId || row.holder_id!==input.holderId || Number(row.epoch)!==input.epoch || !timingSafeEqual(Buffer.from(row.token_digest,"hex"),Buffer.from(digest(input.token),"hex"))) throw fail("CROSSDESK_LEASE_STALE","桌面写租约已失效");
+    this.db.query("DELETE FROM crossdesk_desktop_leases WHERE cluster_id=? AND machine_id=? AND surface_id=?").run(device.clusterId,input.machineId,input.surfaceId);
   }
   listDesktopProjections(clusterId?:string):CrossDeskDesktopProjection[] {
     this.expireLeases();

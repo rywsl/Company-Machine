@@ -135,3 +135,39 @@ test("device heartbeat authenticates with the bootstrap secret and renews only a
     expect(registry.getDesktopProjection(device.deviceId)?.status).toBe("revoked");
   } finally { registry.close(); }
 });
+
+test("cluster desktop write leases are single-holder, fenced by epoch, and revoked on gateway replacement",()=>{
+  const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const registry=new CrossDeskDeviceRegistry(":memory:",clock);
+  try {
+    const registration=registry.register(registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-26T01:00:00Z"}).token,{platform:"linux",arch:"x64"});
+    const device=registration.device;
+    const projection={nodeId:"node-a",machineId:"machine-a",surfaceId:"desktop-a",title:"Desktop",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay-a"};
+    registry.upsertDesktopProjection(device.deviceId,projection);
+    const first=registry.acquireDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"operator-a",kind:"agent"});
+    expect(first.lease).toMatchObject({clusterId:"cluster-a",machineId:"machine-a",surfaceId:"desktop-a",holderId:"operator-a",kind:"agent",epoch:1});
+    expect(()=>registry.acquireDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"operator-b"})).toThrow("占用");
+    expect(registry.renewDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"operator-a",epoch:first.lease.epoch,token:first.token})).toMatchObject({epoch:1});
+    registry.upsertDesktopProjection(device.deviceId,{...projection,endpoint:"https://node-b.example.invalid/relay",token:"relay-b"});
+    expect(registry.getDesktopProjection(device.deviceId)?.connectionEpoch).toBe(2);
+    expect(()=>registry.renewDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"operator-a",epoch:first.lease.epoch,token:first.token})).toThrow("失效");
+    const second=registry.acquireDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"operator-b",kind:"human"});
+    expect(second.lease.epoch).toBe(1);
+    registry.revoke(device.deviceId);
+    expect(()=>registry.renewDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"operator-b",epoch:second.lease.epoch,token:second.token})).toThrow("不存在");
+  } finally { registry.close(); }
+});
+
+test("cluster desktop leases expire without allowing a stale token to reacquire",()=>{
+  const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const registry=new CrossDeskDeviceRegistry(":memory:",clock);
+  try {
+    const registration=registry.register(registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-26T01:00:00Z"}).token,{platform:"win32",arch:"x64"});
+    registry.upsertDesktopProjection(registration.device.deviceId,{nodeId:"node",machineId:"machine",surfaceId:"surface",title:"Desktop",platform:"win32",endpoint:"https://node.example.invalid/relay",token:"relay"});
+    const first=registry.acquireDesktopLease(registration.device.deviceId,{machineId:"machine",surfaceId:"surface",holderId:"agent",ttlMs:1_000});
+    clock.advance(1_001);
+    const next=registry.acquireDesktopLease(registration.device.deviceId,{machineId:"machine",surfaceId:"surface",holderId:"human"});
+    expect(next.lease.holderId).toBe("human");
+    expect(()=>registry.releaseDesktopLease(registration.device.deviceId,{machineId:"machine",surfaceId:"surface",holderId:"agent",epoch:first.lease.epoch,token:first.token})).toThrow("失效");
+  } finally { registry.close(); }
+});
