@@ -8,6 +8,7 @@ export type DesktopRegistration = {
   surfaceId?:string;
   title?:string;
   platform?:string;
+  connectionEpoch?:number;
   endpoint?:string;
   desktop:DesktopControl;
 };
@@ -16,6 +17,7 @@ export type RemoteDesktopRegistration = Omit<DesktopRegistration,"desktop"> & {
   token:string;
   accountId?:string;
   title?:string;
+  connectionEpoch?:number;
 };
 export type DesktopProjectionSyncResult = { added:string[]; updated:string[]; removed:string[]; failed:Array<{id:string;message:string}> };
 
@@ -60,6 +62,7 @@ export class DesktopSharingHub implements DesktopControl {
       title:registration.title??desktopPlatformTitle(registration.platform??"unknown"),
       platform:registration.platform??"unknown",
       desktopId:registration.id,
+      connectionEpoch:registration.connectionEpoch,
     });
     this.add({...registration,desktop});
     return desktop;
@@ -85,7 +88,7 @@ export class DesktopSharingHub implements DesktopControl {
     for (const [id,registration] of desired) {
       const existing=this.entries.get(id);
       const config=JSON.stringify({endpoint:registration.endpoint,token:registration.token,nodeId:registration.nodeId,machineId:registration.machineId,
-        surfaceId:registration.surfaceId,title:registration.title,platform:registration.platform,accountId:registration.accountId});
+        surfaceId:registration.surfaceId,title:registration.title,platform:registration.platform,accountId:registration.accountId,connectionEpoch:registration.connectionEpoch});
       if (existing && !this.projected.has(id)) {
         result.failed.push({id,message:"桌面登记标识已被本地或静态远端占用"});
         continue;
@@ -124,10 +127,11 @@ export class DesktopSharingHub implements DesktopControl {
     const tab=desktop.tab();
     if (op==="bind") {
       if (!tab) throw new Error("桌面未启用");
-      return {generation:tab.id,accountId:tab.accountId,surfaceId:registration.surfaceId??id,
+      return {generation:tab.id,connectionEpoch:registration.connectionEpoch??1,accountId:tab.accountId,surfaceId:registration.surfaceId??id,
         title:registration.title??tab.title,platform:registration.platform??"unknown"};
     }
-    if (!tab || typeof request.generation!=="string" || request.generation!==tab.id) throw new Error("桌面代次无效");
+    if (!tab || typeof request.generation!=="string" || request.generation!==tab.id ||
+        (request.connectionEpoch!==undefined && Number(request.connectionEpoch)!==(registration.connectionEpoch??1))) throw new Error("桌面连接代次无效");
     if (op==="capture") {
       const frame=await desktop.frame();
       return {generation:frame.generation,width:frame.width,height:frame.height,frame:frame.frame,pixels:Buffer.from(frame.pixels).toString("base64")};
@@ -219,9 +223,10 @@ export class RemoteDesktop implements DesktopControl {
   private token?:string;
   private changed=()=>{};
   private frameCache?:DesktopFrame;
-  constructor(private readonly call:RemoteDesktopCall, private readonly descriptor:{accountId:string;surfaceId:string;title:string;platform:string;desktopId?:string}) {}
+  constructor(private readonly call:RemoteDesktopCall, private readonly descriptor:{accountId:string;surfaceId:string;title:string;platform:string;desktopId?:string;connectionEpoch?:number}) {}
+  private connectionEpoch=0;
   private request(request:Record<string,unknown>) {
-    return this.call({...request,...(this.descriptor.desktopId ? {desktopId:this.descriptor.desktopId} : {})});
+    return this.call({...request,...(this.descriptor.desktopId ? {desktopId:this.descriptor.desktopId} : {}),...(this.connectionEpoch ? {connectionEpoch:this.connectionEpoch} : {})});
   }
   private fail() {
     this.token=undefined; this.generation=""; this.mode="failed"; this.frameCache=undefined; this.changed();
@@ -241,6 +246,9 @@ export class RemoteDesktop implements DesktopControl {
     try {
       const result=await this.request({op:"bind",surfaceId:this.descriptor.surfaceId,platform:this.descriptor.platform});
       if (typeof result.generation!=="string" || !result.generation) throw new Error("远端桌面没有返回代次");
+      const connectionEpoch=Number(result.connectionEpoch ?? this.descriptor.connectionEpoch ?? 1);
+      if (!Number.isSafeInteger(connectionEpoch) || connectionEpoch<1 || (this.descriptor.connectionEpoch!==undefined && connectionEpoch!==this.descriptor.connectionEpoch)) throw new Error("远端桌面连接代次无效");
+      this.connectionEpoch=connectionEpoch;
       this.generation=result.generation; this.mode="watch"; await this.frame(); this.changed();
     } catch(error) { this.mode="failed"; this.generation=""; this.changed(); throw error; }
   }
@@ -255,7 +263,7 @@ export class RemoteDesktop implements DesktopControl {
     try { result=await this.request({op:"capture",generation:this.generation}); }
     catch(error) { return this.unavailable(error); }
     const width=Number(result.width),height=Number(result.height),frame=Number(result.frame);
-    if (result.generation !== this.generation || !Number.isSafeInteger(width)||!Number.isSafeInteger(height)||!Number.isSafeInteger(frame)||width<1||height<1||frame<1||typeof result.pixels!=="string") throw new Error("远端桌面画面代次无效");
+    if (result.generation !== this.generation || (result.connectionEpoch!==undefined && Number(result.connectionEpoch)!==this.connectionEpoch) || !Number.isSafeInteger(width)||!Number.isSafeInteger(height)||!Number.isSafeInteger(frame)||width<1||height<1||frame<1||typeof result.pixels!=="string") throw new Error("远端桌面画面代次无效");
     const pixels=Buffer.from(result.pixels,"base64");
     if (pixels.length!==width*height*4) throw new Error("远端桌面画面长度无效");
     const value=this.frameCache={width,height,frame,pixels,generation:this.generation};

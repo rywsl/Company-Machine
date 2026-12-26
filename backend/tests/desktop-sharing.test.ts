@@ -83,6 +83,15 @@ test("desktop relay exposes only the registered target and preserves frame fenci
   await expect(hub.relay({desktopId:"node-a",op:"capture",generation:"old"})).rejects.toThrow();
 });
 
+test("desktop relay rejects an old clustered connection epoch after gateway replacement", async()=>{
+  const hub=new DesktopSharingHub();
+  hub.add({id:"node-a",nodeId:"A",machineId:"machine.win",surfaceId:"desktop.win",connectionEpoch:2,desktop:fake("win")});
+  const bound=await hub.relay({desktopId:"node-a",op:"bind"});
+  expect(bound).toMatchObject({connectionEpoch:2});
+  await expect(hub.relay({desktopId:"node-a",op:"capture",generation:"win",connectionEpoch:1})).rejects.toThrow("连接代次");
+  await expect(hub.relay({desktopId:"node-a",op:"capture",generation:"win",connectionEpoch:2})).resolves.toMatchObject({generation:"win"});
+});
+
 test("remote HTTP desktop calls reject unsafe endpoints and bind the bearer token", async()=>{
   const seen:Request[]=[];
   const call=remoteDesktopHttpCall("https://node.example.invalid/api/v1/browser/desktop/relay","secret",async(input,init)=>{
@@ -147,6 +156,15 @@ test("remote desktop rejects a frame returned for a replaced generation", async 
   await expect(remote.enable()).rejects.toThrow("代次");
   expect(remote.status()).toBe("failed");
   expect(remote.tab()).toBeUndefined();
+});
+
+test("remote desktop requires the source connection epoch to remain stable", async () => {
+  const remote = new RemoteDesktop(async request => {
+    if (request.op === "bind") return { generation: "g", connectionEpoch: 2 };
+    return { generation: "g", connectionEpoch: 1, width: 1, height: 1, frame: 1, pixels: Buffer.from([1, 2, 3, 0]).toString("base64") };
+  }, { accountId: "::mao-desktop", surfaceId: "desktop.win", title: "Windows", platform: "win32", connectionEpoch: 2 });
+  await expect(remote.enable()).rejects.toThrow("画面代次");
+  expect(remote.status()).toBe("failed");
 });
 
 test("workbench state publishes all shared desktop tabs while keeping the viewer read-only",async()=>{
