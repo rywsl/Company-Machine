@@ -15,6 +15,8 @@ export type MachineProducerProof = {
   callId: string;
   revisionId?: string;
   ownershipDigest?: string;
+  /** Stable reference to the Machine configuration task that produced this release. */
+  configurationTaskRef?: string;
   sourceSystemId?: string;
   sourceRef?: string;
   tool?: string;
@@ -38,7 +40,8 @@ export function isMachineProducerProof(value: unknown): value is MachineProducer
     && (proof.sourceRef === undefined || /^cas:\/\/sha256:[0-9a-f]{64}$/.test(String(proof.sourceRef)))
     && (proof.harness === undefined || identifier(proof.harness))
     && (proof.revisionId === undefined || identifier(proof.revisionId))
-    && (proof.ownershipDigest === undefined || /^sha256:[0-9a-f]{64}$/.test(String(proof.ownershipDigest)));
+    && (proof.ownershipDigest === undefined || /^sha256:[0-9a-f]{64}$/.test(String(proof.ownershipDigest)))
+    && (proof.configurationTaskRef === undefined || /^sha256:[0-9a-f]{64}$/.test(String(proof.configurationTaskRef)));
 }
 
 export function machineProducerProof(value: Artifact["producer"] | undefined): MachineProducerProof | undefined {
@@ -61,6 +64,7 @@ export function sameMachineProducerProof(left: unknown, right: MachineProducerPr
     && candidate.operator === right.operator
     && candidate.sourceSystemId === right.sourceSystemId && candidate.sourceRef === right.sourceRef && candidate.tool === right.tool
     && candidate.revisionId === right.revisionId
-    && candidate.ownershipDigest === right.ownershipDigest;
+    && candidate.ownershipDigest === right.ownershipDigest
+    && candidate.configurationTaskRef === right.configurationTaskRef;
 }
 

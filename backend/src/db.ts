@@ -3218,7 +3218,7 @@ export class SqliteStore {
 
   recordMachineOutputs(input: {
     machineId: string; operatorId?: string; runId: string; unitRunId: string; attempt: number; callId: string;
-    revisionId?: string; ownershipDigest?: string; products: readonly Record<string, unknown>[];
+    revisionId?: string; ownershipDigest?: string; configurationTaskRef?: string; products: readonly Record<string, unknown>[];
   }): string[] {
     return this.db.transaction(() => {
       const machine = this.getBusinessUnit(input.machineId);
@@ -3232,6 +3232,7 @@ export class SqliteStore {
         machine: machine.id, ...(input.operatorId && { operator: input.operatorId }), runId: input.runId,
         unitRunId: input.unitRunId, attempt: input.attempt, callId: input.callId,
         ...(input.revisionId && { revisionId: input.revisionId }), ...(input.ownershipDigest && { ownershipDigest: input.ownershipDigest }),
+        ...(input.configurationTaskRef && { configurationTaskRef: input.configurationTaskRef }),
       };
       const registration = this.db.query<RegistrationRow>(callRegistration).get(machine.id, input.callId, unitRun.id, unitRun.attempt);
       const { proof, projectId, saved, shared } = verifyRegistration(registration, machine, unitRun, run.businessSystemId, submitted, input.products);

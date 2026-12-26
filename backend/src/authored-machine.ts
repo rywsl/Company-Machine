@@ -69,6 +69,7 @@ export type AuthoredMachineResult = {
   tool?: string;
   revisionId?: string;
   ownershipDigest?: string;
+  configurationTaskRef?: string;
   sourceRef: string;
 };
 export type AuthoredMachineTerminalRequest = {
@@ -111,6 +112,7 @@ export type AuthoredMachineInvocation = {
   revisionId?: string;
   sourceRef?: string;
   ownershipDigest?: string;
+  configurationTaskRef?: string;
   active?: () => boolean | Promise<boolean>;
   accessGranted?: boolean;
 };
@@ -360,7 +362,7 @@ export class AuthoredMachineRuntime {
     }
   }
 
-  private async run({ machine, project, caller, requestId, input, tool, revisionId, sourceRef, ownershipDigest, trial, active, accessGranted, review, reviewFiles, programFiles }: AuthoredMachineInvocation): Promise<AuthoredMachineResult> {
+  private async run({ machine, project, caller, requestId, input, tool, revisionId, sourceRef, ownershipDigest, configurationTaskRef, trial, active, accessGranted, review, reviewFiles, programFiles }: AuthoredMachineInvocation): Promise<AuthoredMachineResult> {
     if (programFiles && (review || trial || reviewFiles || !active || !caller.ownerToken || machine.businessSystemId !== caller.businessSystemId)) {
       throw new FactoryError("AUTHORED_MACHINE_PROGRAM_FILE", "程序文件只能用于当前工位的正式调用");
     }
@@ -445,7 +447,7 @@ export class AuthoredMachineRuntime {
     };
     await requireUnbound();
     await checkGrant();
-    const binding = callBinding(effective, caller, selectedSourceRef, tool, revisionId ?? caller.revisionId, ownershipDigest, pg);
+    const binding = callBinding(effective, caller, selectedSourceRef, tool, revisionId ?? caller.revisionId, ownershipDigest, pg, configurationTaskRef);
     // Changing the tool alias cannot turn a pending write into a new operation.
     // Keep existing database claim keys and the private trial/review namespaces.
     const operationId = !trial && !review
@@ -472,10 +474,11 @@ export class AuthoredMachineRuntime {
           ...(tool !== undefined && { tool }),
           ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}),
           ...(ownershipDigest && { ownershipDigest }),
+          ...(configurationTaskRef && { configurationTaskRef }),
           sourceRef: selectedSourceRef,
         };
         return { ...trialReceipt, output: saved, products: [], state: undefined, callId,
-          ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), ...(ownershipDigest && { ownershipDigest }), sourceRef: selectedSourceRef };
+          ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), ...(ownershipDigest && { ownershipDigest }), ...(configurationTaskRef && { configurationTaskRef }), sourceRef: selectedSourceRef };
       }
       const previousClaim = await state.effectClaim(operationId) ?? (operationId!==callId ? await state.effectClaim(callId) : null);
       if (previousClaim) throw previousClaim.digest === effectDigest ? uncertain() : conflict();
@@ -534,7 +537,7 @@ export class AuthoredMachineRuntime {
           output: JSON.stringify({ __maoMachineResult: true, binding, attempt: caller.attempt ?? 1, ...trialReceipt, ...(trial && { revisionId, ownershipDigest, sourceRef: selectedSourceRef }),
             ...(review && { review, reviewFilesDigest }),
             output: result.output, products: result.products, state: result.state }),
-        })) return { ...result, ...trialReceipt, callId, ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), ...(ownershipDigest && { ownershipDigest }), sourceRef: selectedSourceRef };
+        })) return { ...result, ...trialReceipt, callId, ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), ...(ownershipDigest && { ownershipDigest }), ...(configurationTaskRef && { configurationTaskRef }), sourceRef: selectedSourceRef };
         if (trial) throw new FactoryError("MACHINE_TRIAL_STATE_CHANGED", "试运行状态发生变化，请核对原请求回执后继续");
         if (started) throw uncertain();
         // A lost claim or a changed publication is deterministic. Only a concurrent state write can be replayed.

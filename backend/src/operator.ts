@@ -342,6 +342,7 @@ export class OperatorCoordinator {
         const refs = store.recordMachineOutputs({
           machineId: machine.id, operatorId: caller.unitId, runId: caller.runId, unitRunId: caller.unitRunId,
           attempt: attempt.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest,
+          configurationTaskRef: result.configurationTaskRef,
           products,
         });
         onProducts?.(refs);

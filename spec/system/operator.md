@@ -129,7 +129,7 @@ Inside 能力独立于 MCU。宿主的 `capabilities/inside.json` 绑定业务�
 
 程序快照按 UnitRun 和尝试编号索引。脚本与模型使用同一领取权和不同的邮箱目录。交接时先关闭模型邮箱，排队中的旧请求不能取得程序的交付权限。脚本进程不继承模型凭据。脚本接管后按工位运行条件在本机或独立容器启动，同步和异步控制面执行相同协议。
 
-Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可为 `artifact` 或 `material`，省略时按 `material` 处理。来源证明关联 Machine、可选 Operator、`runId`、`unitRunId`、`attempt`、`callId`，并按实际来源附带 `revisionId` 与 `ownershipDigest`。
+Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可为 `artifact` 或 `material`，省略时按 `material` 处理。来源证明关联 Machine、可选 Operator、`runId`、`unitRunId`、`attempt`、`callId`，并按实际来源附带 `revisionId`、`ownershipDigest` 与已发布配置任务的 `configurationTaskRef`。存在配置任务引用时，调用绑定、生产证明和重放证明必须保持一致，历史 Machine 可省略该字段。
 
 ## 5. 行为
 

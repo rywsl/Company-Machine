@@ -104,7 +104,7 @@ export interface BusinessConversion {
   status: BusinessConversionStatus;
   inputs: string[];
   outputs: string[];
-  producer?: { operator?: string; machine?: string; harness?: string; runId?: string; unitRunId?: string; attempt?: number; callId?: string; revisionId?: string; ownershipDigest?: string };
+  producer?: { operator?: string; machine?: string; harness?: string; runId?: string; unitRunId?: string; attempt?: number; callId?: string; revisionId?: string; ownershipDigest?: string; configurationTaskRef?: string };
   metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
@@ -154,7 +154,7 @@ export interface Artifact {
   phaseKey?: string;
   version?: string;
   supersedes?: string;
-  producer?: { operator?: string; machine?: string; harness?: string; runId?: string; unitRunId?: string; attempt?: number; callId?: string; revisionId?: string; ownershipDigest?: string };
+  producer?: { operator?: string; machine?: string; harness?: string; runId?: string; unitRunId?: string; attempt?: number; callId?: string; revisionId?: string; ownershipDigest?: string; configurationTaskRef?: string };
   files?: Array<{ ref: string; path?: string; mediaType?: string; digest?: string; size?: number }>;
   inputs?: string[];
   outputs?: string[];

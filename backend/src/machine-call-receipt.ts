@@ -19,10 +19,11 @@ export function pinnedDefinition(machine:BusinessUnit, pin:ReturnType<typeof dec
 }
 
 export function callBinding(machine: BusinessUnit, caller: AuthoredMachineCaller, sourceRef: string, tool?: string,
-  revisionId?: string, ownershipDigest?: string, database?: { mode: string; resourceId: string }) {
+  revisionId?: string, ownershipDigest?: string, database?: { mode: string; resourceId: string }, configurationTaskRef?: string) {
   return {
     machineId: machine.id, sourceSystemId: machine.businessSystemId, sourceProjectId: machine.projectId,
     sourceRef, tool: tool ?? null, revisionId: revisionId ?? null, ownershipDigest: ownershipDigest ?? null,
+    ...(configurationTaskRef && { configurationTaskRef }),
     definition: digest(machine.metadata.authoredMachine),
     operatorId: caller.unitId, unitRunId: caller.unitRunId, runId: caller.runId,
     systemId: caller.businessSystemId, projectId: caller.projectId ?? null,
@@ -71,9 +72,12 @@ export function verifyRegistration(row: RegistrationRow | null | undefined, mach
     || digest(saved.products) !== digest(products) || !machine.machineRef) throw new Error("MACHINE_OUTPUT_RECEIPT_INVALID");
   const pin=row.release_id&&row.manifest?decodePinnedMachine({release_id:row.release_id,manifest:row.manifest},machine.id):undefined;
   const sourceRef=pin?.sourceRef??machine.machineRef;
+  if (saved.binding.configurationTaskRef !== undefined && saved.binding.configurationTaskRef !== proof.configurationTaskRef) {
+    throw new Error("MACHINE_OUTPUT_BINDING_CHANGED:configurationTaskRef");
+  }
   const expected = callBinding(pinnedDefinition(machine,pin), { unitId: proof.operator, runId: unit.runId, unitRunId: unit.id, businessSystemId: systemId,
     projectId: row.caller_project ?? undefined, productionContract: row.production_contract, unitInputs: unit.inputs },
-    sourceRef, saved.binding.tool, proof.revisionId, proof.ownershipDigest);
+    sourceRef, saved.binding.tool, proof.revisionId, proof.ownershipDigest, undefined, proof.configurationTaskRef);
   const difference = bindingDifference(saved.binding, { ...expected, database: saved.binding.database });
   if (difference) throw new Error("MACHINE_OUTPUT_BINDING_CHANGED:" + difference);
   const definition = machine.metadata.authoredMachine as { access?: string; tools?: AuthoredMachineTool[] };

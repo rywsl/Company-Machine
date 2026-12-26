@@ -115,7 +115,7 @@ export async function runRemoteOperator(options:Dispatch) {
       await verify();
       const saved=await store.recordMachineOutputs({machineId:machine.id,operatorId:caller.unitId,runId:caller.runId,
         unitRunId:caller.unitRunId,attempt:claimed.attempt,callId:result.callId,revisionId:result.revisionId,
-        ownershipDigest:result.ownershipDigest,products});
+        ownershipDigest:result.ownershipDigest,configurationTaskRef:result.configurationTaskRef,products});
       saved.forEach(ref=>outputs.add(ref));
     },undefined,{},options.a2a);
   const identity=[claimed.id,claimed.attempt];

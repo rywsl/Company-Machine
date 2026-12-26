@@ -1186,7 +1186,7 @@ export class AsyncOperatorCoordinator {
         } : undefined,
         async ({ machine, caller, result, products }) => {
           const refs = await store.recordMachineOutputs({ machineId: machine.id, operatorId: caller.unitId, runId: caller.runId,
-            unitRunId: caller.unitRunId, attempt: claimed.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest, products });
+            unitRunId: caller.unitRunId, attempt: claimed.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest, configurationTaskRef: result.configurationTaskRef, products });
           refs.forEach((ref) => machineOutputs.add(ref));
         }, this.options.researchBrowser, taskContext, this.options.a2a);
       mailbox = openOperatorMailbox(async (args) => {
@@ -1459,7 +1459,7 @@ export class AsyncOperatorCoordinator {
           } : undefined,
           async ({ machine, caller, result, products }) => {
             const refs = await store.recordMachineOutputs({ machineId: machine.id, operatorId: caller.unitId, runId: caller.runId,
-              unitRunId: caller.unitRunId, attempt: claimed.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest, products });
+            unitRunId: caller.unitRunId, attempt: claimed.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest, configurationTaskRef: result.configurationTaskRef, products });
             refs.forEach((ref) => machineOutputs.add(ref));
           }, this.options.researchBrowser, taskContext, this.options.a2a);
         mailbox = openOperatorMailbox(async (args) => {

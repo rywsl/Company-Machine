@@ -14,6 +14,7 @@ import type { AttemptBrowserVision } from "./browser-vision";
 import { invokePerception, perceptionScope, perceptionTools, type OperatorWake } from "./operator-perception";
 import type { PerceptionHarnessCapabilities } from "./perception-harness";
 import { isMachineDevelopmentRead, machineDevelopmentOperations, machineOwnershipDigest, privateMachineTrial, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
+import { configurationTaskRef as configurationTaskReference } from "./machine-lifecycle-contract";
 import type { ResearchBrowserRuntime } from "./research-browser";
 import type { A2AClient } from "./a2a-client";
 import { a2aMailboxError } from "./a2a-mailbox";
@@ -484,6 +485,9 @@ export function operatorMachines(
       const trial = revisionId ? privateMachineTrial(developmentRecord?.state, unit.id, revisionId, machine.machineRef) : undefined;
       const ownershipDigest = trial?.ownershipDigest ?? (developmentRecord?.state.active?.runtime
         ? machineOwnershipDigest(developmentRecord.state.active.runtime) : undefined);
+      const configurationRef = developmentRecord?.state.configurationTask
+        ? configurationTaskReference(developmentRecord.state.configurationTask)
+        : developmentRecord?.state.active?.configurationTaskRef;
       const definition = authoredMachineForCaller(machine, caller.businessSystemId, accessGranted)!;
       const sharedTool = definition.tools?.find(item => item.name === tool);
       if (machine.businessSystemId !== caller.businessSystemId) {
@@ -503,12 +507,13 @@ export function operatorMachines(
       const invocation = { ...caller, ownerToken, revisionId, attempt: attempt.attempt, productionContract, unitInputs: attempt.inputs };
       const result = await runtime.invokeWithReceipt({ machine, project,
         caller: invocation, requestId, input, tool, programFiles,
-        sourceRef: trial?.sourceRef, ownershipDigest, trial,
+        sourceRef: trial?.sourceRef, ownershipDigest, configurationTaskRef: configurationRef, trial,
         revisionId, accessGranted, active: accessGranted ? async () => await active() && await grant() : active });
       let reviews: ReviewSummary[] = [];
       if (!trial && result.products.length && recordProducts) {
         if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "工位已失效，请在重试时使用原请求编号补办登记");
-        try { await recordProducts({ machine, caller, requestId, result, products: result.products }); }
+        const receiptResult = configurationRef ? { ...result, configurationTaskRef: configurationRef } : result;
+        try { await recordProducts({ machine, caller, requestId, result: receiptResult, products: result.products }); }
         catch (error) {
           const code = error instanceof Error && /^MACHINE_[A-Z_]+/.test(error.message) ? error.message.split(":")[0] : "MACHINE_OUTPUT_REGISTRATION_PENDING";
           throw new FactoryError(code, "Machine 已执行。请核对授权和产物，使用原 requestId 和输入补办登记。");
