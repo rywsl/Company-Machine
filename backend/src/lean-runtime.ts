@@ -51,7 +51,7 @@ export type LeanRuntimeStatus = {
 };
 
 function key(platform = process.platform, arch = process.arch) { return `${platform}-${arch}`; }
-function executable(root: string) { return join(root, process.platform === "win32" ? "elan.exe" : "elan"); }
+function executable(root: string) { return join(root, "elan-home", "bin", process.platform === "win32" ? "elan.exe" : "elan"); }
 function checkedDigest(bytes: Uint8Array) { return createHash("sha256").update(bytes).digest("hex"); }
 function fail(message: string): never { throw new FactoryError("LEAN_RUNTIME_INVALID", message); }
 
@@ -66,22 +66,29 @@ export function leanRuntimePlan(root: string, platform = process.platform, arch 
   return asset ? {
     root, platform, arch, elanVersion, leanVersion, toolchain: leanToolchain,
     archive: asset.url, archiveSha256: `sha256:${asset.sha256}`,
-    executable: join(root, platform === "win32" ? "elan.exe" : "elan"),
+    executable: join(root, "elan-home", "bin", platform === "win32" ? "elan.exe" : "elan"),
   } : undefined;
 }
 
 export async function leanRuntimeStatus(root: string, platform = process.platform, arch = process.arch): Promise<LeanRuntimeStatus> {
-  const path = join(root, platform === "win32" ? "elan.exe" : "elan");
-  if (!(await exists(path))) return { state: "disabled", root, platform: `${platform}/${arch}` };
-  const metaPath = join(root, "manifest.json");
+  const resolvedRoot = resolve(root);
+  const metaPath = join(resolvedRoot, "manifest.json");
+  const expectedElan = executable(resolvedRoot);
+  const legacyElan = join(resolvedRoot, platform === "win32" ? "elan.exe" : "elan");
+  if (!(await exists(metaPath))) {
+    if (!(await exists(expectedElan)) && !(await exists(legacyElan))) return { state: "disabled", root, platform: `${platform}/${arch}` };
+    return { state: "blocked", root: resolvedRoot, platform: `${platform}/${arch}`, elan: (await exists(expectedElan)) ? expectedElan : legacyElan, reason: "Lean 工具链缺少可验证清单" };
+  }
   try {
-    const meta = JSON.parse(await readFile(metaPath, "utf8")) as { elanVersion?: string; leanVersion?: string; lean?: string };
-    if (meta.elanVersion !== elanVersion || meta.leanVersion !== leanVersion || !meta.lean || !(await exists(meta.lean))) {
-      return { state: "blocked", root, platform: `${platform}/${arch}`, elan: path, reason: "Lean 工具链版本与固定版本不一致" };
+    const meta = JSON.parse(await readFile(metaPath, "utf8")) as { elanVersion?: string; leanVersion?: string; elan?: string; lean?: string };
+    const elan = typeof meta.elan === "string" ? meta.elan : executable(resolvedRoot);
+    if (meta.elanVersion !== elanVersion || meta.leanVersion !== leanVersion || !(await exists(elan))
+      || !meta.lean || !(await exists(meta.lean))) {
+      return { state: "blocked", root: resolvedRoot, platform: `${platform}/${arch}`, elan, reason: "Lean 工具链版本与固定版本不一致" };
     }
-    return { state: "available", root, platform: `${platform}/${arch}`, elan: path, lean: meta.lean };
+    return { state: "available", root: resolvedRoot, platform: `${platform}/${arch}`, elan, lean: meta.lean };
   } catch {
-    return { state: "blocked", root, platform: `${platform}/${arch}`, elan: path, reason: "Lean 工具链缺少可验证清单" };
+    return { state: "blocked", root: resolvedRoot, platform: `${platform}/${arch}`, elan: executable(resolvedRoot), reason: "Lean 工具链缺少可验证清单" };
   }
 }
 
