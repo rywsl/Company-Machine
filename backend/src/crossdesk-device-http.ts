@@ -1,7 +1,7 @@
 import { FactoryError } from "./legacy/errors";
 import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 
-export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|heartbeat|revoke|projection|projections))?$/;
+export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|heartbeat|revoke|projection|projection\/self|projections))?$/;
 const json=(body:unknown,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
 
 export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDeskDeviceRegistry,admin:boolean) {
@@ -27,6 +27,15 @@ export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDes
     if (match[1]==="heartbeat") {
       const value=body as Record<string,unknown>;
       return json(registry.heartbeat(String(value.deviceId??""),String(value.authToken??"")));
+    }
+    if (match[1]==="projection/self") {
+      const value=body as Record<string,unknown>;
+      const projection=registry.upsertDesktopProjectionSelf(String(value.deviceId??""),String(value.authToken??""),{
+        nodeId:String(value.nodeId??""),machineId:String(value.machineId??""),surfaceId:String(value.surfaceId??""),
+        title:String(value.title??""),platform:String(value.platform??""),endpoint:String(value.endpoint??""),token:String(value.token??""),
+        ...(value.lastSeen!==undefined&&{lastSeen:String(value.lastSeen)}),
+      });
+      return json(projection,201);
     }
     if (!admin) return json({code:"FORBIDDEN_ROLE"},403);
     const value=body as Record<string,unknown>;

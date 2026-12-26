@@ -137,6 +137,11 @@ export class CrossDeskDeviceRegistry {
       .run(now,now,new Date(this.clock.now().getTime()+30_000).toISOString(),deviceId);
     return this.get(deviceId)!;
   }
+  /** Register or refresh a desktop projection from the authenticated host itself. */
+  upsertDesktopProjectionSelf(deviceId:string,authToken:string,input:{nodeId:string;machineId:string;surfaceId:string;title:string;platform:string;endpoint:string;token:string;lastSeen?:string}):CrossDeskDesktopProjection {
+    this.heartbeat(deviceId,authToken);
+    return this.upsertDesktopProjection(deviceId,input);
+  }
   list(clusterId?:string) {
     const rows=clusterId===undefined?this.db.query<any>("SELECT * FROM crossdesk_devices ORDER BY registered_at,device_id").all():
       this.db.query<any>("SELECT * FROM crossdesk_devices WHERE cluster_id=? ORDER BY registered_at,device_id").all(clusterId);

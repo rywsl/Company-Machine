@@ -59,6 +59,27 @@ test("device HTTP registration consumes a one-time token without pre-authenticat
   } finally { registry.close(); }
 });
 
+test("registered CrossDesk devices can self-register a projection with their auth token",async()=>{
+  const registry=new CrossDeskDeviceRegistry(":memory:");
+  try {
+    const issued=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/invite",{method:"POST",body:JSON.stringify({clusterId:"cluster-a",expiresAt:"2026-12-27T00:00:00Z"}),headers:{"content-type":"application/json"}}),registry,true);
+    const invite=await issued.json() as {token:string};
+    const registered=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/register",{method:"POST",body:JSON.stringify({token:invite.token,platform:"linux",arch:"x64"}),headers:{"content-type":"application/json"}}),registry,false);
+    const host=await registered.json() as {deviceId:string;authToken:string};
+    const response=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/projection/self",{method:"POST",body:JSON.stringify({
+      deviceId:host.deviceId,authToken:host.authToken,nodeId:"node-a",machineId:"machine-a",surfaceId:"desktop-a",title:"Linux",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay-secret"
+    }),headers:{"content-type":"application/json"}}),registry,false);
+    expect(response.status).toBe(201);
+    const body=await response.json() as Record<string,unknown>;
+    expect(body).toMatchObject({deviceId:host.deviceId,machineId:"machine-a",status:"active",connectionEpoch:1});
+    expect(body).not.toHaveProperty("token");
+    const denied=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/projection/self",{method:"POST",body:JSON.stringify({
+      deviceId:host.deviceId,authToken:"wrong-token-value",nodeId:"node-a",machineId:"machine-a",surfaceId:"desktop-a",title:"Linux",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay-secret"
+    }),headers:{"content-type":"application/json"}}),registry,false);
+    expect(denied.status).toBe(409);
+  } finally { registry.close(); }
+});
+
 test("desktop projections are protected metadata and keep relay credentials internal",async()=>{
   const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
   const registry=new CrossDeskDeviceRegistry(":memory:",clock);
