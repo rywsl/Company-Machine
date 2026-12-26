@@ -248,7 +248,7 @@ function BrowserViewport({path,act,onError,link,tab,controlled}:{path:string;act
     send({type:"key",action,key:e.key,code:e.code,keyCode:e.keyCode,modifiers:(e.altKey?1:0)|(e.ctrlKey?2:0)|(e.metaKey?4:0)|(e.shiftKey?8:0)});
   };
   return <div ref={viewport} className="browser-viewport">
-    <canvas data-controlled={controlled} ref={image} role="img" aria-label={tab.desktop ? tr(locale,"本机 · Windows") : tr(locale, "Chrome 页面投影")} hidden={!connected} onContextMenu={e=>e.preventDefault()}
+    <canvas data-controlled={controlled} ref={image} role="img" aria-label={tab.desktop ? (tab.title || tr(locale,"本机 · Windows")) : tr(locale, "Chrome 页面投影")} hidden={!connected} onContextMenu={e=>e.preventDefault()}
       onPointerDown={e=>pointer(e,"down")} onPointerMove={e=>pointer(e,"move")} onPointerUp={e=>pointer(e,"up")} onPointerCancel={e=>pointer(e,"up")}/>
     {!connected && <span>{tr(locale, "正在连接页面…")}</span>}
     <textarea disabled={!controlled} ref={keyboard} className="browser-keyboard" aria-label={tab.desktop ? tr(locale,"本机桌面控制") : tr(locale, "向浏览器页面输入")} autoComplete="off" spellCheck={false}
@@ -410,7 +410,7 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
     {(status?.state==="ready" || desktopReady) && <section className="browser-window">
       <div className="browser-tabs" role="tablist" aria-label={tr(locale, "浏览器标签页")}>
         {workspace.tabs.map(t=>{
-          const path=tabPath(t), title=t.desktop ? tr(locale,"本机 · Windows") : browserTabTitle(t, Boolean(authorizationId), locale);
+          const path=tabPath(t), title=t.desktop ? (t.title || tr(locale,"本机 · Windows")) : browserTabTitle(t, Boolean(authorizationId), locale);
           return <div className="browser-tab" data-active={activePath===path} key={path} onAuxClick={e=>{if(!t.desktop && controlled && activePath===path && !authorizationId && e.button===1){e.preventDefault();guarded(()=>close(t));}}}>
             <button role="tab" className="browser-tab-select" aria-selected={activePath===path} title={title} onClick={()=>setSelected(path)}
               onKeyDown={e=>{if(!t.desktop && controlled && activePath===path && !authorizationId && e.key==="Delete"){e.preventDefault();guarded(()=>close(t));}}}><span className="browser-globe" aria-hidden="true"/><span>{title}</span></button>
