@@ -3,7 +3,7 @@
  * Tests that need a browser, CrossDesk, Lean, a container or a remote data
  * service belong to the external acceptance entry point.
  */
-const externalPrefixes = ["MAO_TEST_", "MAO_CROSSDESK_", "MAO_MCU_TEST_"];
+const externalPrefixes = ["MAO_TEST_", "MAO_CROSSDESK_", "MAO_MCU_TEST_", "GIT_"];
 const externalKeys = new Set([
   "LEAN_EXE",
   "MAO_ACCEPTANCE_CHROME",

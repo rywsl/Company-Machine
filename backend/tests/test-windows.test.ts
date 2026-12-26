@@ -177,6 +177,7 @@ test("default test runners strip external host and service configuration", () =>
     MAO_TEST_WEB_RUNTIME: "1",
     MAO_POSTGRES_DSN: "postgres://outside",
     MAO_CONTAINER_RUNTIME: "podman",
+    GIT_CONFIG_GLOBAL: "host-config",
     MAO_UNRELATED_ENV: "keep",
   });
   expect(env).toEqual({ MAO_UNRELATED_ENV: "keep" });
