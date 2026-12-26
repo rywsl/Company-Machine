@@ -106,10 +106,18 @@ async function serve() {
       }
       else if (method === "tools/call") {
         const meta = params?._meta && typeof params._meta === "object" ? params._meta : {};
+        const described = await call("describe", { id: params?.name });
+        const revision = typeof meta["mao/revision"] === "string" ? meta["mao/revision"] : undefined;
+        const requestId = typeof meta["mao/requestId"] === "string" ? meta["mao/requestId"] : undefined;
+        const apply = meta["mao/apply"] === true;
+        if (described.effect === "write") {
+          if (!apply || !requestId || !revision) throw Error("WRITE_REQUIRES_METADATA");
+          if (revision !== described.revision) throw Error("STALE_REVISION");
+        } else if (apply || requestId || revision) {
+          throw Error("WRITE_OPTIONS_ON_READ");
+        }
         const receipt = await call("call",{id:params.name, input:params.arguments ?? {},
-          ...(typeof meta["mao/revision"] === "string" && {revision:meta["mao/revision"]}),
-          ...(meta["mao/apply"] === true && {apply:true}),
-          ...(typeof meta["mao/requestId"] === "string" && {requestId:meta["mao/requestId"]})});
+          ...(revision && {revision}), ...(apply && {apply}), ...(requestId && {requestId})});
         const data = receipt.data;
         const value = receipt.protocol === "mcp" ? { content:data.content, structuredContent:data.structuredContent }
           : { content:[{type:"text",text:JSON.stringify(data)}], structuredContent:{ data } };
