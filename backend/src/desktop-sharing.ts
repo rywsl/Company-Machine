@@ -85,7 +85,8 @@ export class DesktopSharingHub implements DesktopControl {
     const tab=desktop.tab();
     if (op==="bind") {
       if (!tab) throw new Error("桌面未启用");
-      return {generation:tab.id,accountId:tab.accountId,surfaceId:registration.surfaceId??id,title:registration.platform??tab.title,platform:registration.platform??"unknown"};
+      return {generation:tab.id,accountId:tab.accountId,surfaceId:registration.surfaceId??id,
+        title:registration.title??tab.title,platform:registration.platform??"unknown"};
     }
     if (!tab || typeof request.generation!=="string" || request.generation!==tab.id) throw new Error("桌面代次无效");
     if (op==="capture") {
