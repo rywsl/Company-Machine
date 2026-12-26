@@ -74,6 +74,7 @@
 - 验收：`tests/fakes/fakes.test.ts#emits the official stream-json-shaped fake agent result`
 - 验收：`tests/fakes/fakes.test.ts#serves the scripted Anthropic fixture without a model API`
 - 验收：`backend/mrl/mrl.test.ts#reports stable MRL runtime codes`
+- 验收：`backend/mrl/proof.test.ts#MRL closed-loop proof establishes an owner and a finite next step`
 - 验收：`backend/tests/async-portability.test.ts#async business portability remaps business references across a provider boundary`
 
 ### 7.1 活动 Bun 验收
@@ -311,6 +312,7 @@
 | `backend/mrl/factory.test.ts` | Registry YAML、布局和 schema |
 | `backend/mrl/mrl.test.ts` | MRL 求值、宏和关系查询 |
 | `backend/mrl/rules.test.ts` | MRL 规则解析、连接、守卫、否定和派生步骤预算 |
+| `backend/mrl/proof.test.ts` | MRL 责任人、下一步决策和有限期限的闭环证明 |
 | `tests/fakes/fakes.test.ts` | Bun validator、官方转录形状和模型上游夹具 |
 
 ### 7.2 独立验证

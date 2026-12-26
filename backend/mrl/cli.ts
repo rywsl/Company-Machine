@@ -7,6 +7,7 @@ import {
   MrlRuleError,
   MrlStaticError,
   parseType,
+  proveClosedLoop,
   type MrlValue,
 } from "./index";
 import { mrlJsonReplacer, parseNumericScalar } from "./numbers";
@@ -19,6 +20,7 @@ export const mrlUsage = `mrl (Bun/TypeScript)
   template TEXT [--env JSON|@FILE] [--types JSON|@FILE] [--budget N] [--json]
   check FILE... [--json]
   run FILE... [--facts JSON|@FILE] [--rel NAME]... [--json]
+  prove FILE... [--facts JSON|@FILE] [--responsibility NAME] [--decision NAME] [--json]
 `;
 
 function mrlHelp(): string {
@@ -153,6 +155,30 @@ async function ruleCommand(command: "check" | "run", args: string[]): Promise<nu
   }
 }
 
+async function proofCommand(args: string[]): Promise<number> {
+  const jsonMode = hasFlag(args, "--json");
+  const files = positional(args, new Set(["--facts", "--responsibility", "--decision", "--budget"]));
+  try {
+    const program = buildRuleProgram(await sourceFiles(files));
+    const facts = await readMapping(flag(args, "--facts"), "--facts");
+    const budgetText = flag(args, "--budget");
+    const budget = budgetText === undefined ? undefined : Number(budgetText);
+    if (budget !== undefined && (!Number.isSafeInteger(budget) || budget < 1)) throw new Error(cliText("positive", "--budget"));
+    const result = proveClosedLoop(program, facts as Record<string, MrlValue[][]>, {
+      ...(flag(args, "--responsibility") && { responsibilityRelation: flag(args, "--responsibility") }),
+      ...(flag(args, "--decision") && { decisionRelation: flag(args, "--decision") }),
+      ...(budget !== undefined && { budget }),
+    });
+    output(jsonMode ? result : (result.ok ? "✔ MRL closed-loop proof passed" : result.obligations.filter(item => item.status === "failed").map(item => `${item.code}: ${item.message}`).join("\n")), jsonMode);
+    return result.ok ? 0 : 3;
+  } catch (error) {
+    if (error instanceof MrlStaticError) return diagnostics(error, jsonMode);
+    if (error instanceof MrlRuleError) return ruleError(error, jsonMode, "check");
+    if (error instanceof MrlEvalError) return runtimeError(error, jsonMode);
+    throw error;
+  }
+}
+
 export async function main(argv = Bun.argv.slice(2)): Promise<number> {
   const [command, ...args] = argv;
   if (!command || command === "help" || command === "--help") {
@@ -161,6 +187,7 @@ export async function main(argv = Bun.argv.slice(2)): Promise<number> {
   }
   if (command === "eval" || command === "template") return expressionCommand(command, args);
   if (command === "check" || command === "run") return ruleCommand(command, args);
+  if (command === "prove") return proofCommand(args);
   console.error(unknownCommand("mrl", command));
   console.error(mrlHelp());
   return 2;

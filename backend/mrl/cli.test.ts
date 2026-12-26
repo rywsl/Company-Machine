@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { main } from "./cli";
 
 async function capture(run: () => Promise<number>): Promise<{ code: number; lines: string[] }> {
@@ -25,5 +28,23 @@ describe("Bun MRL CLI", () => {
     expect(rendered.lines).toEqual(["hello MAO"]);
     const unknown = await capture(() => main(["missing"]));
     expect(unknown.code).toBe(2);
+  });
+
+  test("runs the closed-loop proof command", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mao-mrl-proof-"));
+    const file = join(root, "policy.mrl");
+    await writeFile(file, `module policy.
+      @input rel state(name: string, mode: string).
+      rel responsibility(role: string, actor: string, context: string, dispatch: string).
+      rel candidate(action: string, stage: string, seconds: int).
+      responsibility("operator", "op-1", "ctx-1", "script") :- state("job-1", "open").
+      candidate("verify", "checking", 30) :- state("job-1", "open").`);
+    try {
+      const result = await capture(() => main(["prove", file, "--facts", '{"state":[["job-1","open"]]}', "--json"]));
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.lines.join("\n"))).toMatchObject({ ok: true });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

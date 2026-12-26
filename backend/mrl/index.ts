@@ -6,4 +6,5 @@ export * from "./types";
 export * from "./checker";
 export * from "./template";
 export * from "./rules";
+export * from "./proof";
 export * from "./factory";

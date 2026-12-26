@@ -1266,6 +1266,16 @@ i(V) :- x(V).                          // x(v: float)、i(v: int)：MRL-TYPE（�
 | MRL-COST | 运行期 | 超出资源上限 | 表达式求值或规则体绑定步数超过相应预算 |
 | MRL-DUP-KEY | 静态与运行期 | map 字面量中出现重复的键 | `{"a": 1, "a": 2}`（静态）；计算出的键重复（运行期） |
 | MRL-FACT | 运行期 | 宿主提供的事实不符合关系声明 | 关系未声明或不是 `@input`；列数不对；值不能规范化为列类型（包括超出 int64、非有限 float） |
+| MRL-PROOF-EVALUATION | 运行期证明 | 闭环证明求值失败 | 证明所用规则程序超出预算或产生其他求值错误 |
+| MRL-PROOF-RELATION-MISSING | 运行期证明 | 闭环证明缺少必需关系 | 未声明责任关系或下一步决策关系 |
+| MRL-PROOF-OWNER-MISSING | 运行期证明 | 没有责任人 | 责任关系求值后为空 |
+| MRL-PROOF-OWNER-AMBIGUOUS | 运行期证明 | 责任人不唯一 | 相同责任键派生出多个责任行 |
+| MRL-PROOF-OWNER-INVALID | 运行期证明 | 责任人字段无效 | 角色、Actor 或上下文为空 |
+| MRL-PROOF-OWNER-COVERAGE | 运行期证明 | 责任覆盖证明通过 | 每个派生责任键都有有效责任行 |
+| MRL-PROOF-DECISION-MISSING | 运行期证明 | 没有下一步决策 | 决策关系求值后为空 |
+| MRL-PROOF-DECISION-INVALID | 运行期证明 | 下一步决策字段无效 | 动作或阶段为空 |
+| MRL-PROOF-TERMINATION | 运行期证明 | 没有有限终止期限 | 唤醒期限不是正的安全整数 |
+| MRL-PROOF-DECISION-COVERAGE | 运行期证明 | 下一步决策证明通过 | 每个派生决策行都有动作、阶段和有限期限 |
 
 查错时按本章的诊断码定位阶段和说明。工厂诊断另见 [Factory Profile 第 7 章](factory-profile.md)。
 

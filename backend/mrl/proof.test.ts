@@ -1,0 +1,28 @@
+import { expect, test } from "bun:test";
+import { buildRuleProgram, proveClosedLoop } from "./index";
+
+const source = `module policy.
+@input rel state(name: string, mode: string).
+rel responsibility(role: string, actor: string, context: string, dispatch: string).
+rel candidate(action: string, stage: string, seconds: int).
+responsibility("operator", "op-1", "ctx-1", "script") :- state("job-1", "open").
+candidate("verify", "checking", 30) :- state("job-1", "open").`;
+
+test("MRL closed-loop proof establishes an owner and a finite next step", () => {
+  const result = proveClosedLoop(buildRuleProgram([{ name: "policy", source }]), { state: [["job-1", "open"]] });
+  expect(result.ok).toBe(true);
+  expect(result.obligations.map(item => item.code)).toEqual(["MRL-PROOF-OWNER-COVERAGE", "MRL-PROOF-DECISION-COVERAGE"]);
+});
+
+test("MRL closed-loop proof rejects missing responsibility and non-positive deadlines", () => {
+  const broken = `module broken.
+@input rel state(name: string).
+rel responsibility(role: string, actor: string, context: string, dispatch: string).
+rel candidate(action: string, stage: string, seconds: int).
+candidate("wait", "waiting", 0) :- state("job-1").`;
+  const result = proveClosedLoop(buildRuleProgram([{ name: "broken", source: broken }]), { state: [["job-1"]] });
+  expect(result.ok).toBe(false);
+  expect(result.obligations.map(item => item.code)).toEqual(expect.arrayContaining([
+    "MRL-PROOF-OWNER-MISSING", "MRL-PROOF-TERMINATION",
+  ]));
+});
