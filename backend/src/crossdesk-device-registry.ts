@@ -14,6 +14,7 @@ type InviteRow = { token_digest:string; cluster_id:string; expires_at:string; al
 const fail=(code:string,message:string)=>new FactoryError(code,message);
 const digest=(value:string)=>createHash("sha256").update(value).digest("hex");
 const safeId=/^[A-Za-z0-9_.:-]{1,128}$/;
+const maxInviteLifetimeMs=7*24*60*60*1000;
 
 /** Durable, one-time CrossDesk device bootstrap registration. */
 export class CrossDeskDeviceRegistry {
@@ -37,7 +38,8 @@ export class CrossDeskDeviceRegistry {
   }
 
   issue(input:{clusterId:string;expiresAt:string;allowedPlatform?:string;allowedArch?:string}):CrossDeskInvite {
-    if (!safeId.test(input.clusterId) || !Number.isFinite(Date.parse(input.expiresAt)) || Date.parse(input.expiresAt)<=this.clock.now().getTime())
+    const expires=Date.parse(input.expiresAt), now=this.clock.now().getTime();
+    if (!safeId.test(input.clusterId) || !Number.isFinite(expires) || expires<=now || expires>now+maxInviteLifetimeMs)
       throw fail("CROSSDESK_INVITE_INVALID","CrossDesk 设备引导期限或集群标识无效");
     if (input.allowedPlatform!==undefined && !safeId.test(input.allowedPlatform)) throw fail("CROSSDESK_INVITE_INVALID","平台标识无效");
     if (input.allowedArch!==undefined && !safeId.test(input.allowedArch)) throw fail("CROSSDESK_INVITE_INVALID","架构标识无效");
