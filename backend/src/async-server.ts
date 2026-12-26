@@ -1000,7 +1000,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         // Device bootstrap and authenticated self-projection calls intentionally
         // bypass the normal MAO Bearer guard. The handler authenticates these
         // requests with the one-time registration token or the device auth token.
-        const crossdeskRegistration = method === "POST" && /\/crossdesk\/devices\/(?:register|heartbeat|projection\/self(?:\/revoke)?)$/.test(url.pathname);
+        const crossdeskRegistration = method === "POST" && /\/crossdesk\/devices\/(?:register|heartbeat|projection\/self(?:\/revoke)?|lease\/(?:acquire|renew|release))$/.test(url.pathname);
         if (method === "GET" && url.pathname === "/healthz") {
           const health = releaseHealth();
           return response(health, health.ok ? 200 : 503);

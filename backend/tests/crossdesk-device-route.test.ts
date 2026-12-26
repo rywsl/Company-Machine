@@ -10,7 +10,7 @@ test("sync app permits authenticated CrossDesk self projection without an MAO be
   const registry = new CrossDeskDeviceRegistry(":memory:");
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", crossdeskDevices: registry, dispatchWork: false });
   try {
-    const invite = registry.issue({ clusterId: "cluster-a", expiresAt: "2026-12-27T00:00:00.000Z" });
+    const invite = registry.issue({ clusterId: "cluster-a", expiresAt: new Date(Date.now() + 60 * 60_000).toISOString() });
     const registered = await app.fetch(new Request("http://localhost/api/v1/crossdesk/devices/register", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ token: invite.token, platform: "linux", arch: "x64" }),
@@ -39,6 +39,35 @@ test("sync app still rejects malformed self projection credentials", async () =>
       body: JSON.stringify({ deviceId: "desktop:missing", authToken: "invalid-device-token" }),
     }));
     expect(response.status).toBe(409);
+  } finally {
+    await app.shutdown();
+    registry.close();
+  }
+});
+
+test("sync app exposes device-authenticated clustered desktop lease mutations", async () => {
+  const registry = new CrossDeskDeviceRegistry(":memory:");
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", crossdeskDevices: registry, dispatchWork: false });
+  try {
+    const invite = registry.issue({ clusterId: "cluster-a", expiresAt: "2026-12-27T00:00:00.000Z" });
+    const device = registry.register(invite.token, { platform: "linux", arch: "x64" });
+    registry.upsertDesktopProjection(device.device.deviceId, { nodeId: "node-a", machineId: "machine-a", surfaceId: "surface-a",
+      title: "Linux", platform: "linux", endpoint: "https://node.example.invalid/relay", token: "relay-token" });
+    const body = (extra: object) => JSON.stringify({ deviceId: device.device.deviceId, authToken: device.authToken,
+      machineId: "machine-a", surfaceId: "surface-a", holderId: "agent-a", ...extra });
+    const acquire = await app.fetch(new Request("http://localhost/api/v1/crossdesk/devices/lease/acquire", {
+      method: "POST", headers: { "content-type": "application/json" }, body: body({ kind: "agent" }),
+    }));
+    expect(acquire.status).toBe(201);
+    const grant = await acquire.json() as { token: string; lease: { epoch: number } };
+    const renew = await app.fetch(new Request("http://localhost/api/v1/crossdesk/devices/lease/renew", {
+      method: "POST", headers: { "content-type": "application/json" }, body: body({ epoch: grant.lease.epoch, leaseToken: grant.token }),
+    }));
+    expect(renew.status).toBe(200);
+    const release = await app.fetch(new Request("http://localhost/api/v1/crossdesk/devices/lease/release", {
+      method: "POST", headers: { "content-type": "application/json" }, body: body({ epoch: grant.lease.epoch, leaseToken: grant.token }),
+    }));
+    expect(release.status).toBe(200);
   } finally {
     await app.shutdown();
     registry.close();

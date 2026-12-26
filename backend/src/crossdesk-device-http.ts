@@ -1,7 +1,7 @@
 import { FactoryError } from "./legacy/errors";
 import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 
-export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|heartbeat|revoke|projection|projection\/self(?:\/revoke)?|projections|relay-projections))?$/;
+export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|heartbeat|revoke|projection|projection\/self(?:\/revoke)?|projections|relay-projections|lease\/(?:acquire|renew|release)))?$/;
 const json=(body:unknown,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
 
 export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDeskDeviceRegistry,admin:boolean) {
@@ -41,6 +41,23 @@ export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDes
       const value=body as Record<string,unknown>;
       const removed=registry.removeDesktopProjectionSelf(String(value.deviceId??""),String(value.authToken??""));
       return json({removed});
+    }
+    if (match[1]==="lease/acquire" || match[1]==="lease/renew" || match[1]==="lease/release") {
+      const value=body as Record<string,unknown>;
+      const deviceId=String(value.deviceId??""), authToken=String(value.authToken??"");
+      const device=registry.heartbeat(deviceId,authToken);
+      const input={machineId:String(value.machineId??""),surfaceId:String(value.surfaceId??""),holderId:String(value.holderId??"")};
+      if (match[1]==="lease/acquire") {
+        const result=registry.acquireDesktopLease(device.deviceId,{...input,
+          ...(value.kind!==undefined&&{kind:String(value.kind) as "agent"|"human"|"service"}),
+          ...(value.ttlMs!==undefined&&{ttlMs:Number(value.ttlMs)})});
+        return json(result,201);
+      }
+      const epoch=Number(value.epoch), token=String(value.leaseToken??value.token??"");
+      if (match[1]==="lease/renew") return json(registry.renewDesktopLease(device.deviceId,{...input,epoch,token,
+        ...(value.ttlMs!==undefined&&{ttlMs:Number(value.ttlMs)})}));
+      registry.releaseDesktopLease(device.deviceId,{...input,epoch,token});
+      return json({ok:true});
     }
     if (!admin) return json({code:"FORBIDDEN_ROLE"},403);
     const value=body as Record<string,unknown>;

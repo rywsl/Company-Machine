@@ -1394,7 +1394,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     // Device bootstrap and authenticated self-projection calls intentionally
     // bypass the normal MAO Bearer guard. The handler authenticates these
     // requests with the one-time registration token or the device auth token.
-    const crossdeskRegistration = request.method === "POST" && /\/crossdesk\/devices\/(?:register|heartbeat|projection\/self(?:\/revoke)?)$/.test(url.pathname);
+    const crossdeskRegistration = request.method === "POST" && /\/crossdesk\/devices\/(?:register|heartbeat|projection\/self(?:\/revoke)?|lease\/(?:acquire|renew|release))$/.test(url.pathname);
     if (url.pathname.startsWith("/api/") && !publicIngress && !crossdeskRegistration && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
     if (a2aAdminRoute(url.pathname)) return a2aAdmin(request, a2a, !foremanMailboxRequests.has(request) && principal?.role === "admin");
     if (managementPath.test(new URL(request.url).pathname)) return management.admin(request, !foremanMailboxRequests.has(request) && principal?.role === "admin");
