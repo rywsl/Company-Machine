@@ -92,6 +92,10 @@ export async function registerCrossDeskDevice(input: CrossDeskDeviceBootstrap, f
 
 async function registerCrossDeskProjection(registration: CrossDeskDeviceRegistration, projection: CrossDeskDeviceProjectionBootstrap,
   platform: string, fetcher: typeof fetch): Promise<void> {
+  // Validate the server-provided heartbeat endpoint before deriving the
+  // projection route. This prevents a malformed registration response from
+  // receiving the device credentials over an insecure or remote HTTP URL.
+  crossDeskDeviceHeartbeat(registration.endpoint, registration.deviceId, registration.authToken, fetcher);
   const url = new URL(registration.endpoint);
   if (!url.pathname.endsWith("/crossdesk/devices/heartbeat")) {
     throw new FactoryError("CROSSDESK_DEVICE_REGISTRATION_FAILED", "CrossDesk 注册响应中的心跳地址无效");
@@ -115,7 +119,8 @@ async function registerCrossDeskProjection(registration: CrossDeskDeviceRegistra
     signal: AbortSignal.timeout(10_000),
   });
   const body = await response.json().catch(() => undefined);
-  if (!response.ok || !body || typeof body !== "object" || Array.isArray(body)) {
+  if (!response.ok || !body || typeof body !== "object" || Array.isArray(body)
+    || (body as Record<string, unknown>).status !== "active") {
     throw new FactoryError("CROSSDESK_DEVICE_REGISTRATION_FAILED", "CrossDesk 桌面投影注册失败");
   }
 }

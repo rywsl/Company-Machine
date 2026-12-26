@@ -145,6 +145,23 @@ test("CrossDesk bootstrap rejects malformed registration responses without start
   lease.stop();
 });
 
+test("CrossDesk bootstrap rejects an insecure server-provided heartbeat endpoint before projection", async () => {
+  const requests: Request[] = [];
+  const lease = new CrossDeskDeviceBootstrapLease({
+    endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/register",
+    token: "invite-token-123456",
+    platform: "win32",
+    arch: "x64",
+    projection: { nodeId: "node-a", machineId: "machine-a", surfaceId: "desktop-a", title: "Windows", endpoint: "https://node.example.invalid/relay", token: "relay-token" },
+  }, async (input, init) => {
+    const request = new Request(input, init);
+    requests.push(request);
+    return Response.json({ deviceId: "desktop:boot", authToken: "z".repeat(32), endpoint: "http://remote.example.invalid/api/v1/crossdesk/devices/heartbeat" }, { status: 201 });
+  });
+  await expect(lease.start()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_INVALID" });
+  expect(requests).toHaveLength(1);
+});
+
 test("CrossDesk bootstrap rejects invalid endpoint and token before network access", async () => {
   let calls = 0;
   const fetcher = async () => {
