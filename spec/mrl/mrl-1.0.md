@@ -1336,6 +1336,7 @@ set until its soundness and elaboration stages are accepted.
 | MRL-DUP-KEY | 静态与运行期 | map 字面量中出现重复的键 | `{"a": 1, "a": 2}`（静态）；计算出的键重复（运行期） |
 | MRL-FACT | 运行期 | 宿主提供的事实不符合关系声明 | 关系未声明或不是 `@input`；列数不对；值不能规范化为列类型（包括超出 int64、非有限 float） |
 | MRL-PROOF-EVALUATION | 运行期证明 | 闭环证明求值失败 | 证明所用规则程序超出预算或产生其他求值错误 |
+| MRL-PROOF-KEY-INVALID | 运行期证明 | 闭环证明键或列索引无效 | 责任或决策关系的身份列为空、为负数、超出派生行，或动作、阶段、期限列越界 |
 | MRL-PROOF-WARNINGS | 运行期证明 | 证明前仍有静态警告 | 默认拒绝带有未处理静态警告的证明程序 |
 | MRL-PROOF-RELATION-MISSING | 运行期证明 | 闭环证明缺少必需关系 | 未声明责任关系或下一步决策关系 |
 | MRL-PROOF-OUTPUT-MUTABLE | 运行期证明 | 证明输出关系不是闭合派生关系 | 责任或决策关系不能是 `@input` 或 `@open` |
