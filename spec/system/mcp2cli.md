@@ -36,6 +36,7 @@
 13. `Catalog.invoke` 在读操作遇到传输断连、EOF 或过期 revision 时执行一次共享重握手，并在新目录仍匹配原 revision 时重试一次。写操作只完成重握手并返回 `RECONNECT_REQUIRED`，不得自动重放外部效果。`connectionStatus()` 暴露当前握手状态和 epoch，供 Foreman/MRL 绑定生命周期证据。
 14. `reconcile` 的证据必须携带与台账完全一致的 `sourceId`、`machineId`、`actionId`、`revision` 和 `inputDigest`，有 generation 的操作还必须携带相同 `sourceGeneration`。没有 generation 的旧台账也不得接受额外 generation。证据可以附带 `observedAt` 和 `payload`，但不能替代这些绑定字段。绑定失败返回 `MCP2CLI_EVIDENCE_MISMATCH`。
 15. 台账可分别注入 machine、operator 和 foreman 授权回调。`begin` 先检查 machine，`claim` 检查 operator 或 foreman，`reconcile` 默认检查 foreman。回调返回 `false` 时返回 `MCP2CLI_AUTHZ_DENIED`，不会创建或推进状态。
+16. 受控主机的 application MCP 目录通过 CrossDesk pipe 的 `application.catalog` 和 `application.call` 发现与调用。集群 relay 只转发已登记桌面、匹配当前 desktop generation 和 connection epoch 的请求，catalog 仅返回受限的 tools、resources、prompts，调用必须携带 application revision 和 generation。该路径不接受任意 URL、TCP 端口或未登记桌面。
 
 ## 6. 错误
 
@@ -47,6 +48,8 @@
 - 验收：`backend/tests/mcp2cli-ledger.test.ts#event sequence preserves causal order when timestamps are identical`
 - 验收：`backend/tests/inside-capabilities.test.ts#external application loop records CrossDesk configuration, MCP production, repair fallback and MCP resume`
 - 验收：`backend/tests/external-app-process.test.ts#independent external app process closes CrossDesk to MCP and reconciles a lost reply`
+- 验收：`backend/tests/crossdesk-application-catalog.test.ts#CrossDesk application catalog discovers a bounded host MCP surface and invokes through the same pipe`
+- 验收：`backend/tests/desktop-sharing.test.ts#cluster desktop relay exposes only the registered CrossDesk application catalog`
 
 ## 8. 错误示范与正确示范
 
