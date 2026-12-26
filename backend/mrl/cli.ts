@@ -11,6 +11,7 @@ import {
   type MrlValue,
 } from "./index";
 import { mrlJsonReplacer, parseNumericScalar } from "./numbers";
+import { dirname, resolve } from "node:path";
 
 type JsonMap = Record<string, MrlValue>;
 
@@ -21,7 +22,7 @@ export const mrlUsage = `mrl (Bun/TypeScript)
   check FILE... [--json]
   run FILE... [--facts JSON|@FILE] [--rel NAME]... [--json]
   prove FILE... [--facts JSON|@FILE] [--responsibility NAME] [--decision NAME] [--terminal ACTION]... [--json]
-  kernel FILE... [--json]
+  kernel FILE... [--root DIR] [--json]
 `;
 
 function mrlHelp(): string {
@@ -193,10 +194,14 @@ export async function main(argv = Bun.argv.slice(2)): Promise<number> {
   if (command === "kernel") {
     const jsonMode = hasFlag(args, "--json");
     try {
-      const files = positional(args, new Set<string>());
+      const files = positional(args, new Set(["--root"]));
       if (!files.length) throw new Error("kernel requires at least one file");
-      const { MrlKernel, parseKernelModule } = await import("./kernel");
-      const modules = await Promise.all(files.map(async file => parseKernelModule(await Bun.file(file).text())));
+      // An explicit root is preferred. Without it, anchor module resolution
+      // to the first entry supplied by the caller instead of consulting the
+      // control-plane process working directory implicitly.
+      const root = flag(args, "--root") ?? dirname(resolve(files[0]));
+      const { MrlKernel, resolveKernelModules } = await import("./kernel");
+      const modules = await resolveKernelModules({ root, entries: files });
       const kernel = new MrlKernel(modules);
       output(jsonMode ? { ok: true, modules: modules.map(item => item.name), theorems: modules.flatMap(item => item.theorems.map(theorem => theorem.name)) } : "✔ MRL kernel accepted", jsonMode);
       void kernel;

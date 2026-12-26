@@ -9,6 +9,9 @@
  * not a claim of Lean4 language compatibility.
  */
 
+import { access, readFile } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+
 export class MrlKernelError extends Error {
   constructor(public readonly code: string, message: string) { super(message); this.name = "MrlKernelError"; }
 }
@@ -112,6 +115,31 @@ function isNatSucc(term: Term): { value: Term } | undefined {
   if (term.kind === "app" && term.fn.kind === "var" && term.fn.name.endsWith(".succ") && term.args.length === 1) return { value: term.args[0] };
 }
 
+function containsDefinitionReference(term: Term, definitionName: string): boolean {
+  if (term.kind === "var") return term.name === definitionName;
+  if (term.kind === "nat" || term.kind === "bool") return false;
+  if (term.kind === "app") return containsDefinitionReference(term.fn, definitionName) || term.args.some(arg => containsDefinitionReference(arg, definitionName));
+  return containsDefinitionReference(term.scrutinee, definitionName) || term.cases.some(item => containsDefinitionReference(item.body, definitionName));
+}
+
+function recursiveCalls(term: Term, definitionName: string): Term[][] {
+  const calls: Term[][] = [];
+  const visit = (current: Term): void => {
+    if (current.kind === "app") {
+      if (current.fn.kind === "var" && current.fn.name === definitionName) calls.push(current.args);
+      visit(current.fn);
+      current.args.forEach(visit);
+      return;
+    }
+    if (current.kind === "match") {
+      visit(current.scrutinee);
+      current.cases.forEach(item => visit(item.body));
+    }
+  };
+  visit(term);
+  return calls;
+}
+
 export class MrlKernel {
   private readonly inductives = new Map<string, Inductive>();
   private readonly definitions = new Map<string, Definition>();
@@ -172,19 +200,35 @@ export class MrlKernel {
   }
   private isClosedBool(term: Term): boolean { const value = this.normalize(term); return value.kind === "bool" && value.value; }
   private checkStructuralRecursion(definition: Definition): void {
-    const body = JSON.stringify(definition.body); if (!body.includes(definition.name)) return;
+    if (!containsDefinitionReference(definition.body, definition.name)) return;
     if (!definition.params.length) throw new MrlKernelError("MRL-KERNEL-TERMINATION", `recursive definition ${definition.name} has no structural parameter`);
     if (definition.body.kind !== "match") throw new MrlKernelError("MRL-KERNEL-TERMINATION", `recursive definition ${definition.name} must match its first argument`);
     const first = definition.params[0].name;
     if (definition.body.scrutinee.kind !== "var" || definition.body.scrutinee.name !== first) throw new MrlKernelError("MRL-KERNEL-TERMINATION", `recursive definition ${definition.name} must match ${first}`);
-    for (const item of definition.body.cases) if (JSON.stringify(item.body).includes(`${definition.name} ${first}`)) throw new MrlKernelError("MRL-KERNEL-TERMINATION", `recursive call in ${definition.name} does not use a smaller pattern`);
+    for (const item of definition.body.cases) {
+      const smallerNames = item.pattern.kind === "ctor" ? new Set(item.pattern.args) : new Set<string>();
+      for (const args of recursiveCalls(item.body, definition.name)) {
+        const recursiveArgument = args[0];
+        if (!recursiveArgument || recursiveArgument.kind !== "var" || !smallerNames.has(recursiveArgument.name)) {
+          throw new MrlKernelError("MRL-KERNEL-TERMINATION", `recursive call in ${definition.name} does not use a smaller pattern`);
+        }
+      }
+    }
   }
   private checkTerm(term: Term, scope: Map<string, Type>, expected: Type): void {
     if (term.kind === "var") { if (!scope.has(term.name) && !this.definitions.has(term.name)) throw new MrlKernelError("MRL-KERNEL-UNBOUND", `unbound name ${term.name}`); return; }
     if (term.kind === "nat" && expected.name !== "Nat") throw new MrlKernelError("MRL-KERNEL-TYPE", "natural literal requires Nat");
     if (term.kind === "bool" && expected.name !== "Bool") throw new MrlKernelError("MRL-KERNEL-TYPE", "boolean literal requires Bool");
     if (term.kind === "app") { this.checkTerm(term.fn, scope, expected); for (const arg of term.args) this.checkTerm(arg, scope, { kind: "name", name: "Type" }); return; }
-    if (term.kind === "match") { this.checkTerm(term.scrutinee, scope, { kind: "name", name: "Type" }); for (const item of term.cases) this.checkTerm(item.body, scope, expected); }
+    if (term.kind === "match") {
+      this.checkTerm(term.scrutinee, scope, { kind: "name", name: "Type" });
+      for (const item of term.cases) {
+        const caseScope = new Map(scope);
+        if (item.pattern.kind === "ctor") item.pattern.args.forEach(name => caseScope.set(name, { kind: "name", name: "Type" }));
+        else if (item.pattern.name) caseScope.set(item.pattern.name, { kind: "name", name: "Type" });
+        this.checkTerm(item.body, caseScope, expected);
+      }
+    }
   }
 }
 
@@ -203,4 +247,67 @@ export function parseKernelModule(source: string): KernelModule {
     else { const proof = /by\s+(rfl|decide)/.exec(bodyText)?.[1] as "rfl" | "decide" | undefined; if (!proof) throw new MrlKernelError("MRL-KERNEL-PROOF", `theorem ${itemName} needs by rfl or by decide`); const proposition = parseTerm(resultText.trim()); module.theorems.push({ name: itemName, params, proposition, proof }); }
   }
   return module;
+}
+
+export type KernelModuleResolverOptions = {
+  root: string;
+  entries: string[];
+};
+
+function modulePath(root: string, name: string): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(name)) {
+    throw new MrlKernelError("MRL-KERNEL-IMPORT", `invalid module name ${name}`);
+  }
+  const candidate = resolve(root, ...name.split(".")) + ".mrl";
+  const rel = relative(root, candidate);
+  if (rel.startsWith(".." + sep) || isAbsolute(rel)) {
+    throw new MrlKernelError("MRL-KERNEL-IMPORT", `module escapes resolver root: ${name}`);
+  }
+  return candidate;
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  try { await access(path); return true; } catch { return false; }
+}
+
+/** Resolve a closed kernel module graph from a directory. Imports are loaded
+ * by module name, each module is read once, and cycles are rejected before the
+ * kernel receives the declarations. */
+export async function resolveKernelModules(options: KernelModuleResolverOptions): Promise<KernelModule[]> {
+  const root = resolve(options.root);
+  if (!Array.isArray(options.entries) || !options.entries.length) {
+    throw new MrlKernelError("MRL-KERNEL-IMPORT", "at least one module entry is required");
+  }
+  const loaded = new Map<string, KernelModule>();
+  const loadedFiles = new Map<string, string>();
+  const visiting = new Set<string>();
+  const visit = async (fileOrName: string): Promise<void> => {
+    const file = isAbsolute(fileOrName) || fileOrName.includes(sep) || fileOrName.endsWith(".mrl")
+      ? resolve(fileOrName)
+      : modulePath(root, fileOrName);
+    if (!file.startsWith(root + sep) && file !== root) {
+      throw new MrlKernelError("MRL-KERNEL-IMPORT", `module path escapes resolver root: ${fileOrName}`);
+    }
+    const source = await readFile(file, "utf8").catch(() => {
+      throw new MrlKernelError("MRL-KERNEL-IMPORT", `module file not found: ${fileOrName}`);
+    });
+    const module = parseKernelModule(source);
+    const previousFile = loadedFiles.get(module.name);
+    if (previousFile) {
+      if (previousFile === file) return;
+      throw new MrlKernelError("MRL-KERNEL-DUP", `duplicate module ${module.name}`);
+    }
+    if (visiting.has(module.name)) throw new MrlKernelError("MRL-KERNEL-IMPORT", `cyclic import: ${module.name}`);
+    visiting.add(module.name);
+    for (const imported of module.imports) {
+      const importedFile = modulePath(root, imported);
+      if (!await fileExists(importedFile)) throw new MrlKernelError("MRL-KERNEL-IMPORT", `module file not found: ${imported}`);
+      await visit(importedFile);
+    }
+    visiting.delete(module.name);
+    loadedFiles.set(module.name, file);
+    loaded.set(module.name, module);
+  };
+  for (const entry of options.entries) await visit(entry);
+  return [...loaded.values()];
 }

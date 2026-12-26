@@ -1251,6 +1251,7 @@ set until its soundness and elaboration stages are accepted.
 | `MRL-KERNEL-TYPE` | kernel check | A declaration or term has an invalid type |
 | `MRL-KERNEL-DUP` | kernel check | A module, inductive, definition or theorem is duplicated |
 | `MRL-KERNEL-FUEL` | kernel normalization | Normalization exceeded its bounded fuel |
+| `MRL-KERNEL-IMPORT` | kernel module resolution | A module import is invalid, missing, cyclic or outside the resolver root |
 | `MRL-KERNEL-MATCH` | kernel normalization | Pattern matching is non-exhaustive or invalid |
 | `MRL-KERNEL-PROOF` | kernel proof | The declared proof does not establish its proposition |
 | `MRL-KERNEL-TERMINATION` | kernel check | Structural recursion cannot be established |

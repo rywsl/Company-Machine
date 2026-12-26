@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { MrlKernel, MrlKernelError, parseKernelModule } from "./kernel";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { MrlKernel, MrlKernelError, parseKernelModule, resolveKernelModules } from "./kernel";
 
 test("MRL kernel parses modules, imports and inductive declarations", () => {
   const module = parseKernelModule(`module NatOps.
@@ -28,4 +31,54 @@ test("MRL kernel rejects recursive definitions without a structural match", () =
 def loop (n : Nat) : Nat := loop n`);
   expect(() => new MrlKernel([module])).toThrow(MrlKernelError);
   try { new MrlKernel([module]); } catch (error) { expect((error as MrlKernelError).code).toBe("MRL-KERNEL-TERMINATION"); }
+});
+
+test("MRL kernel accepts structural recursion with constructor-bound variables", () => {
+  const module = parseKernelModule(`module Recursion.
+inductive Nat where
+| zero
+| succ (value : Nat)
+def countdown (n : Nat) : Nat := match n with | zero => 0 | succ k => countdown k`);
+  expect(() => new MrlKernel([module])).not.toThrow();
+});
+
+test("MRL kernel resolver loads imports once in dependency order", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mao-mrl-kernel-"));
+  try {
+    await Bun.write(join(root, "Prelude.mrl"), "module Prelude.\ndef zero : Nat := 0");
+    await Bun.write(join(root, "NatOps.mrl"), "module NatOps.\nimport Prelude.\ndef one : Nat := 1");
+    const modules = await resolveKernelModules({ root, entries: ["NatOps"] });
+    expect(modules.map(item => item.name)).toEqual(["Prelude", "NatOps"]);
+    new MrlKernel(modules);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("MRL kernel resolver rejects missing and cyclic imports", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mao-mrl-kernel-"));
+  try {
+    await Bun.write(join(root, "A.mrl"), "module A.\nimport Missing.");
+    await expect(resolveKernelModules({ root, entries: ["A"] })).rejects.toMatchObject({ code: "MRL-KERNEL-IMPORT" });
+    await Bun.write(join(root, "A.mrl"), "module A.\nimport B.");
+    await Bun.write(join(root, "B.mrl"), "module B.\nimport A.");
+    await expect(resolveKernelModules({ root, entries: ["A"] })).rejects.toMatchObject({ code: "MRL-KERNEL-IMPORT" });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("MRL kernel resolver accepts absolute entries, enforces root boundaries and rejects module name conflicts", async () => {
+  const base = await mkdtemp(join(tmpdir(), "mao-mrl-kernel-"));
+  const root = join(base, "root");
+  try {
+    await mkdir(root);
+    const entry = join(root, "Entry.mrl");
+    await Bun.write(entry, "module Entry.\ndef value : Nat := 1");
+    expect((await resolveKernelModules({ root, entries: [entry] })).map(item => item.name)).toEqual(["Entry"]);
+
+    const outside = join(base, "outside.mrl");
+    await Bun.write(outside, "module Outside.\ndef value : Nat := 1");
+    await expect(resolveKernelModules({ root, entries: [outside] })).rejects.toMatchObject({ code: "MRL-KERNEL-IMPORT" });
+
+    await Bun.write(join(root, "First.mrl"), "module Collision.\ndef first : Nat := 1");
+    await Bun.write(join(root, "Second.mrl"), "module Collision.\ndef second : Nat := 2");
+    await expect(resolveKernelModules({ root, entries: ["First", "Second"] })).rejects.toMatchObject({ code: "MRL-KERNEL-DUP" });
+  } finally { await rm(base, { recursive: true, force: true }); }
 });
