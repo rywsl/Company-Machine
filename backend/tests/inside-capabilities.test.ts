@@ -218,12 +218,12 @@ export async function request(op, args, { signal } = {}) {
     }, windowsHide: true,
   });
   try {
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } }) + "\n");
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "slow.internal", arguments: {} } }) + "\n");
-    await Bun.sleep(50);
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 7 } }) + "\n");
-    child.stdin.end();
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } }) + "\n");
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "slow.internal", arguments: {} } }) + "\n");
+    await new Promise(resolve => setTimeout(resolve, 50));
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 7 } }) + "\n");
+    child.stdin!.end();
     const output = await new Response(child.stdout).text();
     await child.exited;
     const replies = output.trim().split("\n").map(line => JSON.parse(line));
