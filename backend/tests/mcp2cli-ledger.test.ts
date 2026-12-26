@@ -82,3 +82,43 @@ test("Catalog bridge replays durable returns and blocks unknown effects", async 
     await expect(bridge.call({ ...input, requestId: "req-6" }, async () => ({ ok: true }))).rejects.toMatchObject({ code: "MCP2CLI_RECONCILIATION_REQUIRED" });
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+
+test("claim contention returns a classified lease conflict and preserves one active winner", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    await ledger.begin({ requestId: "req-race", sourceId: "orders", actionId: "orders.draft", surface: "cli", revision: "rev-1", input: { id: "A" } });
+    const results = await Promise.allSettled([
+      ledger.claim("req-race", "worker-a", 30, "2026-12-26T12:00:01.000Z"),
+      ledger.claim("req-race", "worker-b", 30, "2026-12-26T12:00:01.000Z"),
+    ]);
+    expect(results.filter(item => item.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.find(item => item.status === "rejected") as PromiseRejectedResult;
+    expect(rejected.reason.code).toBe("MCP2CLI_LEASE_HELD");
+    const operation = await ledger.get("req-race");
+    expect(operation?.state).toBe("leased");
+    expect((await ledger.events("req-race")).map(item => item.kind)).toEqual(["created", "claimed"]);
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("same request id cannot switch native and cli surfaces", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    const input = { requestId: "req-surface", sourceId: "inside", actionId: "inside.inspect", revision: "rev-1", input: { id: "A" } };
+    await ledger.begin({ ...input, surface: "native" });
+    await expect(ledger.begin({ ...input, surface: "cli" })).rejects.toMatchObject({ code: "MCP2CLI_REQUEST_CONFLICT" });
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("event sequence preserves causal order when timestamps are identical", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    await ledger.begin({ requestId: "req-order", sourceId: "inside", actionId: "inside.inspect", surface: "native", revision: "rev-1", input: { id: "A" }, now: "2026-12-26T12:00:00.000Z" });
+    const lease = await ledger.claim("req-order", "worker-a", 30, "2026-12-26T12:00:00.000Z");
+    await ledger.returned(lease.leaseId, "worker-a", { ok: true }, "2026-12-26T12:00:00.000Z");
+    expect((await ledger.events("req-order")).map(item => item.kind)).toEqual(["created", "claimed", "returned"]);
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
