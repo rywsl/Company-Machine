@@ -46,9 +46,15 @@ test("expired leases become unknown and can be reconciled exactly once", async (
     await ledger.claim("req-3", "operator-1", 5);
     expect(await ledger.expire("2026-12-26T12:00:06.000Z")).toEqual(["req-3"]);
     expect((await ledger.get("req-3"))?.state).toBe("unknown");
-    const receipt = await ledger.reconcile("req-3", { state: "returned", result: { id: "A", status: "draft" }, evidence: { provider: "query" } }, "2026-12-26T12:00:07.000Z");
+    const reconciliation = { reconciliationId: "reconcile-3", reconcilerId: "operator-1" };
+    const outcome = { state: "returned" as const, result: { id: "A", status: "draft" }, evidence: { provider: "query" }, ...reconciliation };
+    const receipt = await ledger.reconcile("req-3", outcome, "2026-12-26T12:00:07.000Z");
     expect(receipt.reconciled).toBe(true);
-    await expect(ledger.reconcile("req-3", { state: "returned", result: {}, evidence: {} })).rejects.toMatchObject({ code: "MCP2CLI_RECONCILE_INVALID" });
+    expect(receipt.evidenceDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(receipt.reconciliationId).toBe("reconcile-3");
+    const replay = await ledger.reconcile("req-3", outcome, "2026-12-26T12:00:08.000Z");
+    expect(replay).toEqual(receipt);
+    await expect(ledger.reconcile("req-3", { ...outcome, result: { id: "B" } }, "2026-12-26T12:00:09.000Z")).rejects.toMatchObject({ code: "MCP2CLI_RECONCILE_CONFLICT" });
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

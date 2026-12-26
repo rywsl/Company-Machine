@@ -24,22 +24,23 @@
 2. 并发 claim 只有一个执行者可以进入 leased 状态，竞争失败返回可分类的租约错误。
 3. invoke 失败会进入 unknown 并保留恢复边界。结果产生但回执提交失败时返回 `MCP2CLI_COMMIT_FAILED`，不得伪装成传输失败。
 4. 过期租约进入 unknown。重复执行未知效果前必须先 reconcile。
-5. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序和 CrossDesk 配置到应用 MCP 的 localhost 闭环。证据身份绑定和独立外部进程验收仍是后续工作。
+5. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序、对账人和证据摘要绑定，以及独立外部应用进程的 CrossDesk 配置到应用 MCP 闭环和丢回复后的 evidence/reconcile。
 
 ## 6. 错误
 
-常见错误包括 `MCP2CLI_REQUEST_CONFLICT`、`MCP2CLI_LEASE_HELD`、`MCP2CLI_LEASE_EXPIRED`、`MCP2CLI_RECONCILIATION_REQUIRED` 和 `MCP2CLI_COMMIT_FAILED`。
+常见错误包括 `MCP2CLI_REQUEST_CONFLICT`、`MCP2CLI_LEASE_HELD`、`MCP2CLI_LEASE_EXPIRED`、`MCP2CLI_RECONCILIATION_REQUIRED`、`MCP2CLI_RECONCILE_CONFLICT` 和 `MCP2CLI_COMMIT_FAILED`。
 
 ## 7. 验收测试
 
 - 验收：`backend/tests/mcp2cli-ledger.test.ts#claim contention returns a classified lease conflict and preserves one active winner`
 - 验收：`backend/tests/mcp2cli-ledger.test.ts#event sequence preserves causal order when timestamps are identical`
-- 验收：`backend/tests/inside-capabilities.test.ts#external application loop records CrossDesk configuration, MCP production, repair fallback and MCP resume`
+- 验收：`backend/tests/inside-capabilities.test.ts#external application loop records CrossDesk configuration, MCP production, repair fallback and MCP resume`\n- 验收：`backend/tests/external-app-process.test.ts#independent external app process closes CrossDesk to MCP and reconciles a lost reply`
 
 ## 8. 错误示范与正确示范
 
-错误做法是在 unknown 结果上重新 dispatch。正确做法是先读取同一 request 的外部证据并调用 reconcile，再按新的 requestId 发起新的动作。
+错误做法是在 unknown 结果上重新 dispatch，或者重复使用同一 reconciliationId 提交不同证据。正确做法是由明确的 reconcilerId 使用唯一 reconciliationId 提交证据摘要。相同对账请求可安全重放，不同结果会被拒绝。
 
 ## 9. 风险与注意事项
 
-当前 hardening 已覆盖并发竞争、状态转换事务、事件因果序号和基础 schema version。仍需要补充证据身份绑定和独立外部应用进程的断连对账验收。
+当前 hardening 已覆盖并发竞争、状态转换事务、事件因果序号、schema version 和对账证据摘要、独立外部应用进程的断连对账验收。
+

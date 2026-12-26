@@ -8,6 +8,7 @@ export type Mcp2CliOperationRow = {
   request_id: string; source_id: string; action_id: string; surface: string; revision: string;
   input_digest: string; state: LedgerState; lease_id: string | null; lease_epoch: number;
   result_json: string | null; receipt_json: string | null; error_code: string | null;
+  reconciliation_id: string | null; reconciler_id: string | null; evidence_digest: string | null; reconciliation_digest: string | null;
   created_at: string; updated_at: string;
 };
 type LeaseRow = { lease_id: string; request_id: string; owner: string; epoch: number; status: LeaseStatus | "provisional"; expires_at: string; heartbeat_at: string };
@@ -20,7 +21,8 @@ export type OperationInput = {
 };
 export type OperationReceipt = {
   requestId: string; sourceId: string; actionId: string; surface: "native" | "cli"; revision: string;
-  inputDigest: string; state: "returned" | "failed"; result?: unknown; errorCode?: string; reconciled?: boolean; at: string;
+  inputDigest: string; state: "returned" | "failed"; result?: unknown; errorCode?: string; reconciled?: boolean;
+  reconciliationId?: string; reconcilerId?: string; evidenceDigest?: string; at: string;
 };
 export type Lease = { leaseId: string; requestId: string; owner: string; epoch: number; expiresAt: string; heartbeatAt: string };
 
@@ -79,6 +81,10 @@ export async function ensureMcp2CliLedgerSchema(db: Database): Promise<void> {
       result_json TEXT,
       receipt_json TEXT,
       error_code VARCHAR(192),
+      reconciliation_id VARCHAR(192),
+      reconciler_id VARCHAR(192),
+      evidence_digest VARCHAR(255),
+      reconciliation_digest VARCHAR(255),
       created_at VARCHAR(64) NOT NULL,
       updated_at VARCHAR(64) NOT NULL
     );
@@ -118,10 +124,19 @@ export async function ensureMcp2CliLedgerSchema(db: Database): Promise<void> {
   // ordering contract. SQLite and provider backends expose the same ALTER TABLE
   // boundary. Existing rows are backfilled on first read by their timestamp.
   try { await promise(db.exec("ALTER TABLE mcp2cli_events ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0")); } catch (error) { if (!/duplicate|already exists|exists/i.test(String(error))) throw error; }
+  for (const column of [
+    ["reconciliation_id", "VARCHAR(192)"],
+    ["reconciler_id", "VARCHAR(192)"],
+    ["evidence_digest", "VARCHAR(255)"],
+    ["reconciliation_digest", "VARCHAR(255)"],
+  ] as const) {
+    try { await promise(db.exec(`ALTER TABLE mcp2cli_operations ADD COLUMN ${column[0]} ${column[1]}`)); }
+    catch (error) { if (!/duplicate|already exists|exists/i.test(String(error))) throw error; }
+  }
   if (db.dialect === "mysql") {
-    await run(db, "INSERT INTO mcp2cli_schema(id,version) VALUES (1,2) ON DUPLICATE KEY UPDATE version=GREATEST(version,2)");
+    await run(db, "INSERT INTO mcp2cli_schema(id,version) VALUES (1,3) ON DUPLICATE KEY UPDATE version=GREATEST(version,3)");
   } else {
-    await run(db, "INSERT INTO mcp2cli_schema(id,version) VALUES (1,2) ON CONFLICT(id) DO UPDATE SET version=CASE WHEN version<2 THEN 2 ELSE version END");
+    await run(db, "INSERT INTO mcp2cli_schema(id,version) VALUES (1,3) ON CONFLICT(id) DO UPDATE SET version=CASE WHEN version<3 THEN 3 ELSE version END");
   }
 }
 
@@ -257,14 +272,26 @@ export class Mcp2CliLedger {
     });
   }
 
-  async reconcile(requestId: string, outcome: { state: "returned" | "failed"; result?: unknown; errorCode?: string; evidence: unknown }, now?: string): Promise<OperationReceipt> {
+  async reconcile(requestId: string, outcome: { state: "returned" | "failed"; result?: unknown; errorCode?: string; evidence: unknown; reconciliationId: string; reconcilerId: string }, now?: string): Promise<OperationReceipt> {
     return withTransaction(this.db, async tx => {
+      identifier(requestId, "requestId");
+      const reconciliationId = identifier(outcome.reconciliationId, "reconciliationId");
+      const reconcilerId = identifier(outcome.reconcilerId, "reconcilerId");
       const at = this.now(now), op = await this.operation(requestId, tx);
       if (!op) throw new FactoryError("MCP2CLI_OPERATION_NOT_FOUND", "操作台账不存在", { requestId });
-      if (op.state !== "unknown") throw new FactoryError("MCP2CLI_RECONCILE_INVALID", "只有未知效果可以对账", { requestId, state: op.state });
-      const state = outcome.state, receipt: OperationReceipt = { requestId: op.request_id, sourceId: op.source_id, actionId: op.action_id, surface: op.surface as "native" | "cli", revision: op.revision, inputDigest: op.input_digest, state, ...(state === "returned" ? { result: outcome.result } : { errorCode: outcome.errorCode ?? "EFFECT_FAILED" }), reconciled: true, at };
-      await run(tx, "UPDATE mcp2cli_operations SET state=?,result_json=?,receipt_json=?,error_code=?,updated_at=? WHERE request_id=? AND state='unknown'", state, state === "returned" ? json(outcome.result) : null, json(receipt), state === "failed" ? identifier(outcome.errorCode ?? "EFFECT_FAILED", "errorCode") : null, at, requestId);
-      await this.event(requestId, "reconciled", { receipt, evidence: outcome.evidence }, at, tx);
+      const evidenceDigest = digest(outcome.evidence);
+      const state = outcome.state;
+      const errorCode = state === "failed" ? identifier(outcome.errorCode ?? "EFFECT_FAILED", "errorCode") : undefined;
+      const reconciliationDigest = digest({ state, result: outcome.result ?? null, errorCode: errorCode ?? null, evidenceDigest });
+      if (op.state !== "unknown") {
+        if (op.state === state && op.reconciliation_id === reconciliationId && op.reconciliation_digest === reconciliationDigest && op.receipt_json) {
+          return JSON.parse(op.receipt_json) as OperationReceipt;
+        }
+        throw new FactoryError("MCP2CLI_RECONCILE_CONFLICT", "对账标识已经绑定到不同结果", { requestId, reconciliationId });
+      }
+      const receipt: OperationReceipt = { requestId: op.request_id, sourceId: op.source_id, actionId: op.action_id, surface: op.surface as "native" | "cli", revision: op.revision, inputDigest: op.input_digest, state, ...(state === "returned" ? { result: outcome.result } : { errorCode: errorCode ?? "EFFECT_FAILED" }), reconciled: true, reconciliationId, reconcilerId, evidenceDigest, at };
+      await run(tx, "UPDATE mcp2cli_operations SET state=?,result_json=?,receipt_json=?,error_code=?,reconciliation_id=?,reconciler_id=?,evidence_digest=?,reconciliation_digest=?,updated_at=? WHERE request_id=? AND state='unknown'", state, state === "returned" ? json(outcome.result) : null, json(receipt), errorCode ?? null, reconciliationId, reconcilerId, evidenceDigest, reconciliationDigest, at, requestId);
+      await this.event(requestId, "reconciled", { receipt, evidenceDigest, reconciliationId, reconcilerId }, at, tx);
       return receipt;
     });
   }
