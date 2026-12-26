@@ -115,6 +115,14 @@ test("CrossDesk fixture launches always hide the Windows console host", () => {
   expect(testProcessWindowPolicy.unhiddenCrossDeskFixtureCalls(
     'Bun.spawn([process.env.MAO_CROSSDESK_TEST_HOST], { windowsHide: true });',
   )).toHaveLength(0);
+  expect(testProcessWindowPolicy.unhiddenCrossDeskFixtureCalls([
+    'const fixture = process.env.MAO_CROSSDESK_TEST_WINDOW;',
+    'Bun.spawn([fixture], { stderr: "inherit" });',
+  ].join("\n"))).toHaveLength(1);
+  expect(testProcessWindowPolicy.unhiddenCrossDeskFixtureCalls([
+    'const fixture = process.env.MAO_CROSSDESK_TEST_WINDOW;',
+    'Bun.spawn([fixture], { stderr: "inherit", windowsHide: true });',
+  ].join("\n"))).toHaveLength(0);
 });
 
 test("Bun acceptance uses exact repository-relative files and cannot select output copies", () => {

@@ -49,12 +49,21 @@ function unhiddenChildProcessCalls(source: string): string[] {
  * headless subprocesses can continue to use inherited stdio where needed. */
 function unhiddenCrossDeskFixtureCalls(source: string): string[] {
   const violations: string[] = [];
+  // A fixture path is often assigned to a local variable before spawning it.
+  // Track those bindings so an indirect CrossDesk launch cannot bypass the
+  // explicit windowsHide check while unrelated headless helpers stay valid.
+  const fixtureBindings = new Set<string>();
+  for (const match of source.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*process\.env\.MAO_CROSSDESK_TEST_(?:WINDOW|HOST)\b/g)) {
+    fixtureBindings.add(match[1]!);
+  }
+  if (!/MAO_CROSSDESK_TEST_(?:WINDOW|HOST)\b/.test(source)) return violations;
   for (const match of source.matchAll(/\bBun\.spawn(?:Sync)?\s*\(/g)) {
     const start = match.index!;
     const end = source.indexOf(";", start);
     const statement = source.slice(start, end < 0 ? Math.min(source.length, start + 4000) : end);
-    if (/MAO_CROSSDESK_TEST_(?:WINDOW|HOST)/.test(statement)
-      && !/\bwindowsHide\s*:\s*true\b/.test(statement)) {
+    const directFixture = /MAO_CROSSDESK_TEST_(?:WINDOW|HOST)\b/.test(statement);
+    const indirectFixture = [...fixtureBindings].some(binding => new RegExp(`\\b${binding.replace(/[.*+?^${}()|[\\]\\]/g, "\\\\$&")}\\b`).test(statement));
+    if ((directFixture || indirectFixture) && !/\bwindowsHide\s*:\s*true\b/.test(statement)) {
       violations.push(`CrossDesk fixture call at offset ${start}`);
     }
   }
