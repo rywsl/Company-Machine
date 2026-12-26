@@ -28,7 +28,7 @@ test("mcp2cli lease renewal fences owners and records a returned receipt", async
   try {
     const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
     await ledger.begin({ requestId: "req-2", sourceId: "inside", actionId: "inside.inspect", surface: "native", revision: "rev-2", input: { id: "A" } });
-    const lease = await ledger.claim("req-2", "operator-1", 30);
+    const lease = await ledger.claim("req-2", "operator-1", 30, "2026-12-26T12:00:01.000Z");
     await expect(ledger.renew(lease.leaseId, "operator-2", 30)).rejects.toMatchObject({ code: "MCP2CLI_LEASE_EXPIRED" });
     const renewed = await ledger.renew(lease.leaseId, "operator-1", 30, "2026-12-26T12:00:10.000Z");
     const receipt = await ledger.returned(renewed.leaseId, "operator-1", { ok: true }, "2026-12-26T12:00:11.000Z");
