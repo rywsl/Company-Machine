@@ -4,12 +4,12 @@ import { expect, test } from "bun:test";
 import { exactBunTestPath } from "../../tools/acceptance-paths";
 import { testProcessWindowPolicy } from "../../tools/test-windows";
 
-test("Windows test processes hide console windows while the CrossDesk target remains visible", () => {
+test("Windows test processes hide console windows including CrossDesk fixtures", () => {
   const original = process.env.MAO_CROSSDESK_TEST_WINDOW;
   try {
     process.env.MAO_CROSSDESK_TEST_WINDOW = "D:/fixtures/crossdesk-window.exe";
     expect(testProcessWindowPolicy.hideUnlessVisibleFixture(["bun", "test"], "win32")).toBe(true);
-    expect(testProcessWindowPolicy.hideUnlessVisibleFixture(["D:/fixtures/CROSSDESK-WINDOW.exe"], "win32")).toBe(false);
+    expect(testProcessWindowPolicy.hideUnlessVisibleFixture(["D:/fixtures/CROSSDESK-WINDOW.exe"], "win32")).toBe(true);
     expect(testProcessWindowPolicy.hideUnlessVisibleFixture({ cmd: ["bun", "test"], windowsHide: false }, "win32")).toBe(true);
     expect(testProcessWindowPolicy.withHiddenConsole({ windowsHide: false }, "win32")).toEqual({ windowsHide: true });
     expect(testProcessWindowPolicy.withHiddenConsole(undefined, "linux")).toBeUndefined();

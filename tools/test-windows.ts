@@ -1,5 +1,3 @@
-import { resolve } from "node:path";
-
 type TestProcessOptions = { windowsHide?: boolean; [key: string]: unknown };
 type TestCommand = string[] | { cmd: string[]; windowsHide?: boolean; [key: string]: unknown };
 
@@ -7,15 +5,10 @@ function commandOf(command: TestCommand): string[] | undefined {
   return Array.isArray(command) ? command : command.cmd;
 }
 
-function isVisibleDesktopFixture(command: TestCommand, platform = process.platform): boolean {
-  if (platform !== "win32") return false;
-  const expected = process.env.MAO_CROSSDESK_TEST_WINDOW;
-  const executable = commandOf(command)?.[0];
-  return Boolean(expected && executable && resolve(expected).toLowerCase() === resolve(executable).toLowerCase());
-}
-
 function hideUnlessVisibleFixture(command: TestCommand, platform = process.platform): boolean {
-  return platform === "win32" && !isVisibleDesktopFixture(command, platform);
+  // Native fixtures may create their own top-level GUI window, but their
+  // console host is still test infrastructure and must remain hidden.
+  return platform === "win32";
 }
 
 function withHiddenConsole(options: TestProcessOptions | undefined, platform = process.platform): TestProcessOptions | undefined {
