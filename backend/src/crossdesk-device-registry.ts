@@ -230,26 +230,26 @@ export class CrossDeskDeviceRegistry {
       throw fail("CROSSDESK_PROJECTION_INVALID","中继地址必须为 HTTPS 或本机回环 HTTP");
     const now=this.clock.now().toISOString(), lastSeen=input.lastSeen ?? now;
     if (!Number.isFinite(Date.parse(lastSeen))) throw fail("CROSSDESK_PROJECTION_INVALID","lastSeen 无效");
-    this.expireLeases();
-    const conflict=this.db.query<{device_id:string}>("SELECT device_id FROM crossdesk_desktop_projections WHERE cluster_id=? AND machine_id=? AND surface_id=? AND status='active' AND device_id<>? ORDER BY device_id LIMIT 1")
-      .get(device.clusterId,input.machineId,input.surfaceId,deviceId);
-    if (conflict && conflict.device_id < deviceId) {
-      throw fail("CROSSDESK_PROJECTION_CONFLICT","同一集群的 Machine 桌面表面已由更早登记占用");
-    }
-    if (conflict) {
-      this.db.query("UPDATE crossdesk_desktop_projections SET status='revoked',updated_at=? WHERE device_id=?").run(now,conflict.device_id);
-      this.db.query("DELETE FROM crossdesk_desktop_leases WHERE device_id=? AND cluster_id=? AND machine_id=? AND surface_id=?")
-        .run(conflict.device_id,device.clusterId,input.machineId,input.surfaceId);
-      this.recordEvent({kind:"projection_expired",clusterId:device.clusterId,deviceId:conflict.device_id,machineId:input.machineId,surfaceId:input.surfaceId,at:now});
-    }
-    const existing=this.db.query<{connection_epoch:number;endpoint:string;relay_token:string;node_id:string;machine_id:string;surface_id:string;status:string}>(
-      "SELECT connection_epoch,endpoint,relay_token,node_id,machine_id,surface_id,status FROM crossdesk_desktop_projections WHERE device_id=?").get(deviceId);
+    this.sweepExpired();
+    let connectionEpoch=1;
+    this.db.transaction(()=>{
+      const conflict=this.db.query<{device_id:string}>("SELECT device_id FROM crossdesk_desktop_projections WHERE cluster_id=? AND machine_id=? AND surface_id=? AND status='active' AND device_id<>? ORDER BY device_id LIMIT 1")
+        .get(device.clusterId,input.machineId,input.surfaceId,deviceId);
+      if (conflict && conflict.device_id < deviceId) throw fail("CROSSDESK_PROJECTION_CONFLICT","同一集群的 Machine 桌面表面已由更早登记占用");
+      if (conflict) {
+        this.db.query("UPDATE crossdesk_desktop_projections SET status='revoked',updated_at=? WHERE device_id=?").run(now,conflict.device_id);
+        this.db.query("DELETE FROM crossdesk_desktop_leases WHERE device_id=? AND cluster_id=? AND machine_id=? AND surface_id=?")
+          .run(conflict.device_id,device.clusterId,input.machineId,input.surfaceId);
+        this.recordEvent({kind:"projection_expired",clusterId:device.clusterId,deviceId:conflict.device_id,machineId:input.machineId,surfaceId:input.surfaceId,at:now});
+      }
+      const existing=this.db.query<{connection_epoch:number;endpoint:string;relay_token:string;node_id:string;machine_id:string;surface_id:string;status:string}>(
+        "SELECT connection_epoch,endpoint,relay_token,node_id,machine_id,surface_id,status FROM crossdesk_desktop_projections WHERE device_id=?").get(deviceId);
     // Rotating the relay credential changes the authority of every caller that
     // was bound through the previous projection. Advance the connection epoch
     // and clear durable write leases even when the gateway address itself is
     // unchanged. Otherwise a source can keep a stale bearer and write lease
     // through a projection that has already been re-keyed.
-    const connectionEpoch = existing && (existing.status!=="active" || existing.endpoint!==endpoint.href || existing.relay_token!==input.token || existing.node_id!==input.nodeId || existing.machine_id!==input.machineId || existing.surface_id!==input.surfaceId)
+    connectionEpoch = existing && (existing.status!=="active" || existing.endpoint!==endpoint.href || existing.relay_token!==input.token || existing.node_id!==input.nodeId || existing.machine_id!==input.machineId || existing.surface_id!==input.surfaceId)
       ? existing.connection_epoch + 1 : existing?.connection_epoch ?? 1;
     if (existing && connectionEpoch!==existing.connection_epoch) {
       // A device owns one projection row, but its previous Machine/surface
@@ -265,6 +265,7 @@ export class CrossDeskDeviceRegistry {
       endpoint=excluded.endpoint,relay_token=excluded.relay_token,status='active',last_seen=excluded.last_seen,updated_at=excluded.updated_at,lease_expires_at=excluded.lease_expires_at,connection_epoch=excluded.connection_epoch`)
       .run(device.deviceId,device.clusterId,input.nodeId,input.machineId,input.surfaceId,input.title,input.platform,endpoint.href,input.token,lastSeen,now,new Date(this.clock.now().getTime()+30_000).toISOString(),connectionEpoch);
     this.recordEvent({kind:"projection_upserted",clusterId:device.clusterId,deviceId:device.deviceId,machineId:input.machineId,surfaceId:input.surfaceId,connectionEpoch,at:now});
+    }).immediate();
     return this.getDesktopProjection(deviceId)!;
   }
   getDesktopProjection(deviceId:string):CrossDeskDesktopProjection|undefined {
