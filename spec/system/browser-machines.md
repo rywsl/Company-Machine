@@ -97,6 +97,7 @@
 - 实现：`backend/src/crossdesk-mcu.ts#crossDeskMcu`
 - 实现：`backend/src/crossdesk-mcu.ts#mergeDesktopControls`
 - 实现：`backend/src/crossdesk-local.ts#LocalDesktop`
+- 实现：`backend/src/crossdesk-local.ts#desktopPlatformTitle`
 - 实现：`backend/src/crossdesk-local.ts#startCrossDesk`
 - 实现：`backend/src/crossdesk-local.ts#desktopBitmap`
 - 实现：`backend/src/desktop-sharing.ts#DesktopSharingHub`

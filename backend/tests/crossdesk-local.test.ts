@@ -5,12 +5,18 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { canonicalBytes, digestBytes, FakeClock } from "../src/legacy/foundation";
 import { CrossDeskRelease, crossDeskProtocol, type HostRelease } from "../src/crossdesk-release";
-import { LocalDesktop, type DesktopCommand } from "../src/crossdesk-local";
+import { LocalDesktop, desktopPlatformTitle, type DesktopCommand } from "../src/crossdesk-local";
 import { WorkbenchViewer } from "../src/browser-socket";
 import type { ManagedBrowser } from "../src/managed-browser";
 import type { BrowserAuthorizations } from "../src/browser-authorization";
 
 const wait = (ms:number) => new Promise(resolve => setTimeout(resolve,ms));
+
+test("desktop platform labels match the native CrossDesk target",()=>{
+  expect(desktopPlatformTitle("win32")).toBe("Windows");
+  expect(desktopPlatformTitle("darwin")).toBe("macOS");
+  expect(desktopPlatformTitle("linux")).toBe("Linux");
+});
 
 test("desktop installation is opt-in, coalesced, pinned to the platform and cancelled by revocation", async () => {
   const root = mkdtempSync(join(tmpdir(),"mao-host-release-"));
@@ -95,7 +101,7 @@ test("a desktop-only workbench streams a real frame format, gates input on sourc
     await wait(5);
     expect(launches).toBe(1);
     const [tab] = states.at(-1).workspace.tabs;
-    expect(tab).toMatchObject({desktop:true,title:"Windows"});
+    expect(tab).toMatchObject({desktop:true,title:desktopPlatformTitle()});
     message({type:"view",account:tab.accountId,tab:tab.id,width:640,height:480,scale:1,generation:1});
     await wait(10);
     expect([...frames[0].slice(4,6)]).toEqual([66,77]);

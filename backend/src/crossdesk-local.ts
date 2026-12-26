@@ -5,6 +5,9 @@ import type { BrowserInput } from "./managed-browser";
 
 const unavailable = () => new FactoryError("CROSSDESK_UNAVAILABLE", "此桌面连接已失效或未获授权");
 const accountId = "::mao-desktop";
+export function desktopPlatformTitle(platform = process.platform) {
+  return platform === "darwin" ? "macOS" : platform === "linux" ? "Linux" : platform === "win32" ? "Windows" : platform;
+}
 export type ControlGeometry={role:string;box:number[];enabled:boolean;checked?:boolean};
 export type CheckboxEnable={type:"enable_checkbox";box:[number,number,number,number]};
 type Reply = { status?:string; elements?:unknown; ok:boolean; epoch:number; writer?:string; frame?:number; format?:string; width?:number; height?:number; pixels?:string };
@@ -274,7 +277,7 @@ export class LocalDesktop {
   status() { return this.mode; }
   tab():DesktopTab|undefined {
     return this.generation && (this.mode === "watch" || this.mode === "paused")
-      ? {accountId,id:this.generation,title:"Windows",url:"",desktop:true} : undefined;
+      ? {accountId,id:this.generation,title:desktopPlatformTitle(),url:"",desktop:true} : undefined;
   }
   matches(account:string,tab:string) { return account === accountId && this.tab()?.id === tab; }
   controlStatus() { return this.token ? "human" : this.agent ? "agent" : this.mode === "paused" ? "paused" : "free"; }
