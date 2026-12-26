@@ -126,6 +126,7 @@ Git 网关导入普通文件时保留 `100644` 和 `100755`，导出修订及生
 
 - `machine.web.json` 描述 `internalPort`、可选 `healthPath`、启动参数、`entrypoint`、`containerfile` 或固定摘要的 `image`，可声明 `tools`、`ownership` 和 `databaseSchema`。没有清单时优先 `Containerfile`，否则按默认 Bun 镜像和 `main.ts` 处理。
 - Machine 状态可包含 `configurationTask` 和 `configurationHistory`。任务状态只能按合同从 `draft` 经 `configuring`、`testing`、`approved` 到 `published`，失败、重新配置和退役均保留证据。任务责任人、截止时间、事件代次和发布绑定摘要不能由下游运行时自行覆盖。
+- 本机 authored Machine 首次执行时若缺少运行记录，必须显式迁移为 `kind=local` 的运行生命周期，并在执行前依次写入 `starting`、`ready`。执行、失败或取消后的回收统一写入 `stopped`。已有其他能力类型的运行记录不得被本机路径静默替换，来源或发布变化会退役旧记录并创建新配置引用。迁移和每次恢复都受 generation fencing 约束。
 - `scope` 包括应用 `path`、`onManagementPort`、可选 `onSharedPort` 与独立 `port`、`access=machine|token`、`publishers` 及可选 `postgres{mode,resourceId}`。数据库模式为 `managed` 或 `binding`。仅用独立端口时可省略路径。已有路径未声明共享开关时沿用共享路径映射。
 - 厂长通过 `machine.gateway.settings.get` 读取 `mappingAddresses.path` 和 `mappingAddresses.port`。工厂范围执行轮可用 `machine.gateway.settings.configure` 指定 1 到 65535 的 `sharedPort` 或用 `null` 关闭共享监听。
 
@@ -178,6 +179,8 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/machine-lifecycle-contract.test.ts#all Machine capability kinds share a generation-fenced runtime lifecycle`
 - 验收：`backend/tests/machine-lifecycle-contract.test.ts#runtime lifecycle blocks unsafe recovery and preserves Foreman accountability`
 - 验收：`backend/tests/machine-lifecycle-contract.test.ts#runtime ready keeps an existing configuration digest stable`
+
+- 验收：`backend/tests/machine-development.test.ts#local authored Machines migrate into a fenced runtime lifecycle and stop on release`
 
 - 验收：`backend/tests/machine-web-runtime.test.ts#Web Machine manual stops survive controller restart and stale requests cannot restart the replacement`
 

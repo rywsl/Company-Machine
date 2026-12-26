@@ -646,7 +646,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     skills: new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString()),
     machineDevelopment:web.development,
     machineGateway: web,
-    authoredMachines: new AuthoredMachineRuntime({ desktopPerception: options.desktopPerception, perceptionRuntime, execution: () => management.execution(), provider: () => runtime, prepareSources, reviewBlob: storage.blob, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser, undefined,
+    authoredMachines: new AuthoredMachineRuntime({ desktopPerception: options.desktopPerception, perceptionRuntime, execution: () => management.execution(), localLifecycle: {
+      acquire: (machineId, sourceRef, releaseId) => web.development.acquireLocalRuntime(machineId, sourceRef, releaseId),
+    }, provider: () => runtime, prepareSources, reviewBlob: storage.blob, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser, undefined,
       options.uiExperience ? options.uiExperience.matcher ?? matchVerifiedStructure : undefined, options.uiExperience, options.browserPerception), postgres:web.callablePostgres }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),

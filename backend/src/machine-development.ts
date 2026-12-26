@@ -4,7 +4,7 @@ import { AuthoredProjectSourceError, readAuthoredProjectSourceArchive, validateF
 import { isDeveloperOperator } from "./operator-binding";
 import type { SqliteStore } from "./db";
 import { FactoryError } from "./legacy/errors";
-import { digestBytes, randomUuid } from "./legacy/foundation";
+import { canonicalBytes, digestBytes, randomUuid } from "./legacy/foundation";
 import {
   machineFailure, machineIdentifier, machineOwnershipDigest, machinePathOwner, parseMachineManifest, parseMachineScope,
   type MachineActor, type MachineCodeChangeRequest, type MachineDecision, type MachineDevelopmentState, type MachinePublishCandidate,
@@ -112,6 +112,94 @@ export class MachineDevelopment {
     });
     if (!changes) machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "Machine 运行生命周期已发生变化，请读取最新状态后重试");
     return next;
+  }
+
+  /**
+   * Acquire the shared runtime contract for a one-shot local authored Machine.
+   *
+   * Older Machines may not have a runtime record yet. The first local call
+   * performs an explicit migration to a `local` lifecycle record, so the
+   * compatibility path is observable and fenced instead of silently bypassing
+   * the Machine supervisor.
+   */
+  async acquireLocalRuntime(machineId: string, sourceRef: string, releaseId?: string): Promise<{
+    generation: number;
+    stop: () => Promise<void>;
+  }> {
+    const record = await this.get(machineId);
+    if (!record) machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 未登记生命周期记录");
+    const unit = await this.store.getBusinessUnit(machineId);
+    if (!unit || unit.kind !== "machine" || unit.status === "archived") {
+      machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 未登记生命周期记录");
+    }
+    const configurationRef = record.state.configurationTask && record.state.configurationTask.status !== "retired"
+      ? configurationTaskRef(record.state.configurationTask)
+      : localRuntimeConfigurationRef(sourceRef);
+    const now = this.store.timestamp();
+    const totalDeadline = new Date(Date.parse(now) + 24 * 60 * 60 * 1000).toISOString();
+    const supervisor: MachineActor = { role: "foreman", id: "machine-supervisor", businessSystemId: unit.businessSystemId, projectId: unit.projectId };
+    let current = (await this.get(machineId))?.state.runtimeLifecycle;
+    if (current && current.kind !== "local" && current.status !== "retired") {
+      machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 已绑定其他运行能力生命周期");
+    }
+    if (current && current.status !== "retired" && (current.configurationRef !== configurationRef || current.releaseId !== releaseId)) {
+      await this.transitionRuntimeLifecycle(machineId, "retire", { reason: "local_source_changed" });
+      current = (await this.get(machineId))?.state.runtimeLifecycle;
+    }
+    if (!current || current.status === "retired") {
+      const runtimeId = `local-${digestBytes(canonicalBytes(["mao.machine-local-runtime/1", machineId, configurationRef])).slice(7, 39)}`;
+      await this.execute("machine.runtime.create", {
+        systemId: unit.businessSystemId,
+        machineId,
+        runtimeId,
+        kind: "local",
+        context: `business:${unit.businessSystemId}`,
+        totalDeadline,
+        configurationRef,
+        ...(releaseId && { releaseId }),
+      }, supervisor);
+    }
+    current = (await this.get(machineId))?.state.runtimeLifecycle;
+    if (!current || current.kind !== "local") machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 生命周期迁移失败");
+    if (current.status === "ready" || current.status === "degraded" || current.status === "blocked") {
+      await this.transitionRuntimeLifecycle(machineId, "stop");
+      current = (await this.get(machineId))?.state.runtimeLifecycle;
+    } else if (current.status === "starting") {
+      await this.transitionRuntimeLifecycle(machineId, "degrade", { reason: "local_runtime_recovered" });
+      await this.transitionRuntimeLifecycle(machineId, "stop");
+      current = (await this.get(machineId))?.state.runtimeLifecycle;
+    }
+    if (current?.status === "stopping") {
+      await this.transitionRuntimeLifecycle(machineId, "stopped");
+      current = (await this.get(machineId))?.state.runtimeLifecycle;
+    }
+    if (current?.status === "declared" || current?.status === "stopped") {
+      await this.transitionRuntimeLifecycle(machineId, "start");
+    }
+    current = (await this.get(machineId))?.state.runtimeLifecycle;
+    if (!current || current.kind !== "local" || current.status !== "starting") {
+      machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 无法进入启动状态");
+    }
+    await this.transitionRuntimeLifecycle(machineId, "ready", { configurationRef, releaseId });
+    const generation = ((await this.get(machineId))?.state.runtimeLifecycle?.generation ?? current.generation);
+    let released = false;
+    return {
+      generation,
+      stop: async () => {
+        if (released) return;
+        released = true;
+        const latest = (await this.get(machineId))?.state.runtimeLifecycle;
+        if (!latest || latest.kind !== "local" || latest.generation !== generation) return;
+        if (["ready", "degraded", "blocked", "starting"].includes(latest.status)) {
+          if (latest.status === "starting") await this.transitionRuntimeLifecycle(machineId, "degrade", { reason: "local_runtime_released" });
+          await this.transitionRuntimeLifecycle(machineId, "stop");
+        }
+        const stopped = (await this.get(machineId))?.state.runtimeLifecycle;
+        if (stopped?.kind === "local" && stopped.generation === generation && stopped.status === "stopping") {
+          await this.transitionRuntimeLifecycle(machineId, "stopped");
+        }
+      },
+    };
   }
 
   async list(systemId?: string) {
@@ -813,6 +901,13 @@ function lifecycleContext(actor: Pick<MachineActor, "role" | "id">, value: unkno
   const context = value === undefined ? `machine:${machineId}` : detail(value, 192, "配置上下文无效");
   if (!machineIdentifier(context)) machineFailure("MACHINE_CONFIGURATION_INVALID", "配置上下文无效");
   return { role: actor.role, actor: actor.id, context };
+}
+
+function localRuntimeConfigurationRef(sourceRef: string): string {
+  const raw = sourceRef.startsWith("cas://") ? sourceRef.slice(6) : sourceRef;
+  return /^sha256:[0-9a-f]{64}$/.test(raw)
+    ? raw
+    : digestBytes(canonicalBytes(["mao.machine-local-configuration/1", sourceRef]));
 }
 
 function detail(value: unknown, max: number, error: string, multiline = false) {

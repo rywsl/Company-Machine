@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ContainerProvider, SandboxSpec } from "../runtime/podman";
@@ -16,6 +16,7 @@ test("authored Machine terminal executes raw argv with stdin and returns raw pro
     id: "project", businessSystemId: "system", name: "Terminal", metadata: {}, secretRequests: [], createdAt: now, updatedAt: now,
     sources: [{ id: "source", projectId: "project", kind: "uploaded_file", fileRef: sourceRef, createdAt: now, metadata: { format: authoredProjectSourceFormat } }],
   };
+  mkdirSync(join(sourceRoot, "tools"));
   await Bun.write(join(sourceRoot, "entry.ts"), "export default {}\n");
   const machine: BusinessUnit = {
     id: "machine", businessSystemId: "system", projectId: "project", kind: "machine", name: "Terminal", status: "ready",
@@ -25,7 +26,7 @@ test("authored Machine terminal executes raw argv with stdin and returns raw pro
   const store = new SqliteStore(":memory:", ":memory:");
   let observed: { argv: string[]; options: Record<string, unknown>; spec: SandboxSpec } | undefined;
   const provider: ContainerProvider = {
-    name: "fixture",
+    name: "local",
     buildRunArgv: () => [],
     async health() { return { available: true, platform: "test", executable: "fixture", machine: null, rootless: true }; },
     async ensureReady() { return this.health(); },
@@ -46,10 +47,12 @@ test("authored Machine terminal executes raw argv with stdin and returns raw pro
       };
     },
   };
+  const lifecycle: string[] = [];
   const runtime = new AuthoredMachineRuntime({
     provider: () => provider,
     prepareSources: async () => ({ mounts: [{ source: sourceRoot, index: 1 }], facts: [], close() {} }),
     state: syncAuthoredMachineState(store.db),
+    localLifecycle: { acquire: async () => { lifecycle.push("ready"); return { generation: 0, stop: async () => { lifecycle.push("stopped"); } }; } },
   });
   try {
     const result = await runtime.execTerminal({
@@ -61,6 +64,7 @@ test("authored Machine terminal executes raw argv with stdin and returns raw pro
     expect(observed?.argv).toEqual(["node", "cli.js"]);
     expect(observed?.options.stdin).toEqual(new TextEncoder().encode("hello"));
     expect(observed?.options.workdir).toBe("/mao/machine/tools");
+    expect(lifecycle).toEqual(["ready", "stopped"]);
   } finally {
     store.close();
     rmSync(sourceRoot, { recursive: true, force: true });

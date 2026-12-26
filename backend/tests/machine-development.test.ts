@@ -575,6 +575,30 @@ test("Machine configuration tasks persist through the lifecycle API and bind the
   }
 });
 
+test("local authored Machines migrate into a fenced runtime lifecycle and stop on release", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-local-runtime-lifecycle-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  try {
+    const system = store.createBusinessSystem({ name: "Local runtime" });
+    const foreman: MachineActor = { role: "foreman", id: "foreman-local", businessSystemId: system.id };
+    const service = new MachineDevelopment({ root, store, blob });
+    const created = await service.execute("machine.dev.create", { systemId: system.id, name: "Local Machine" }, foreman) as MachineDevelopmentRecord;
+    const sourceRef = `cas://sha256:${"a".repeat(64)}`;
+    const first = await service.acquireLocalRuntime(created.machineId, sourceRef, "release-local");
+    expect((await service.get(created.machineId))?.state.runtimeLifecycle).toMatchObject({ kind: "local", status: "ready", generation: 0 });
+    await first.stop();
+    expect((await service.get(created.machineId))?.state.runtimeLifecycle).toMatchObject({ kind: "local", status: "stopped", generation: 0 });
+    const second = await service.acquireLocalRuntime(created.machineId, sourceRef, "release-local");
+    expect(second.generation).toBe(1);
+    await second.stop();
+    expect((await service.get(created.machineId))?.state.runtimeLifecycle).toMatchObject({ kind: "local", status: "stopped", generation: 1 });
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 test("Operator edits to Foreman-owned paths create a request that Foreman can merge", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-machine-code-request-"));
   const store = new SqliteStore(":memory:", ":memory:");

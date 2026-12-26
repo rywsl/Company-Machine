@@ -92,6 +92,9 @@ export type AuthoredMachinePublication = {
   projectId: string; sourceId: string; entrypoint: string; name: string; access?: AuthoredMachine["access"]; unitId?: string; usage?: string; usesPostgres?: boolean; tools?: AuthoredMachineTool[];
 };
 type PostgresCapability = { service: MachinePostgres; grant: (machine: BusinessUnit) => MachinePostgresGrant | undefined | Promise<MachinePostgresGrant | undefined> };
+export type LocalMachineLifecycle = {
+  acquire(machineId: string, sourceRef: string, releaseId?: string): Promise<{ generation: number; stop: () => Promise<void> }>;
+};
 export type AuthoredMachineCaller = {
   attempt?: number; productionContract?: string | null; unitInputs?: string[];
   unitId: string; runId: string; unitRunId: string; businessSystemId: string; projectId?: string; ownerToken?: string; revisionId?: string;
@@ -271,6 +274,7 @@ export class AuthoredMachineRuntime {
     desktopPerception?: import("./desktop-perception").DesktopPerceptionHost;
     perceptionRuntime?: import("./perception-runtime").PerceptionRuntime;
     postgres?: PostgresCapability;
+    localLifecycle?: LocalMachineLifecycle;
   }) {}
 
   get browser() { return this.options.browser; }
@@ -314,10 +318,14 @@ export class AuthoredMachineRuntime {
     const prepared = await prepareEntrypoint(this.options.prepareSources, request.project, source, selectedSourceRef, definition.entrypoint);
     const root = mkdtempSync(join(tmpdir(), "mao-machine-terminal-"));
     let sandbox: Sandbox | undefined;
+    let localLifecycle: Awaited<ReturnType<LocalMachineLifecycle["acquire"]>> | undefined;
     try {
       if (request.active && !await request.active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Machine 调用已结束或重新启动");
       if (this.options.execution) await (await this.options.execution()).ledger.requireUnbound(request.machine.id);
       const local = provider.name === "local";
+      if (local && this.options.localLifecycle) {
+        localLifecycle = await this.options.localLifecycle.acquire(request.machine.id, selectedSourceRef, selectedSourceRef);
+      }
       const directory = local ? await copyMachineSource(root,prepared.directory) : prepared.directory;
       if (local && request.cwd && (request.cwd.includes(":") || request.cwd.split(/[\\/]/).some(part => !part || part === "..")
         || !lstatSync(join(directory, request.cwd), { throwIfNoEntry: false })?.isDirectory())) {
@@ -355,10 +363,16 @@ export class AuthoredMachineRuntime {
       return { exitCode: execution.timedOut ? null : execution.exitCode, timedOut: execution.timedOut, durationMs: execution.durationMs, stdout, stderr };
     } finally {
       try {
-        await sandbox?.close();
-        if (provider.name==="local") confirmInstallerExit(root);
-        rmSync(root, { recursive:true, force:true, maxRetries:3 });
-      } finally { prepared.close(); }
+        try {
+          await sandbox?.close();
+          if (provider.name==="local") confirmInstallerExit(root);
+        } finally {
+          try { await localLifecycle?.stop(); }
+          finally { rmSync(root, { recursive:true, force:true, maxRetries:3 }); }
+        }
+      } finally {
+        prepared.close();
+      }
     }
   }
 
@@ -455,7 +469,9 @@ export class AuthoredMachineRuntime {
     const effectId = pg ? callId : operationId;
     const effectDigest = pg || !externalWrite ? digest :
       digestBytes(canonicalBytes(["mao.machine-effect/1",binding,digest,reviewFilesDigest??null]));
-    for (let attempt = 0; attempt < retryLimit; attempt++) {
+    let localLifecycle: Awaited<ReturnType<LocalMachineLifecycle["acquire"]>> | undefined;
+    try {
+      for (let attempt = 0; attempt < retryLimit; attempt++) {
       await checkActive();
       const replay = await state.replay(callId);
       if (replay) {
@@ -482,6 +498,9 @@ export class AuthoredMachineRuntime {
       }
       const previousClaim = await state.effectClaim(operationId) ?? (operationId!==callId ? await state.effectClaim(callId) : null);
       if (previousClaim) throw previousClaim.digest === effectDigest ? uncertain() : conflict();
+      if (!localLifecycle && this.options.localLifecycle && this.options.provider().name === "local") {
+        localLifecycle = await this.options.localLifecycle.acquire(machine.id, selectedSourceRef, binding.definition);
+      }
       const current = await state.read(machine.id, trial);
       const connection = pg ? await capability!.service.connect({ businessSystemId: machine.businessSystemId, machineId: machine.id }, pg) : undefined;
       let started = false;
@@ -546,8 +565,11 @@ export class AuthoredMachineRuntime {
         if (started) throw uncertain();
         throw error;
       } finally { await connection?.close(); }
+      }
+      throw new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "Machine 的源码、工位或共享状态已变更，请重试调用");
+    } finally {
+      await localLifecycle?.stop();
     }
-    throw new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "Machine 的源码、工位或共享状态已变更，请重试调用");
   }
 
   private async execute(project: Project, source: ProjectSource, definition: AuthoredMachine, sourceRef: string, entrypoint: string, tool: string | undefined, caller: AuthoredMachineCaller, input: unknown,

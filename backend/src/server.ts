@@ -882,7 +882,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     skills: operatorSkills,
     scriptProvider: () => runtime as ContainerProvider,
     machineDevelopment:machineWeb.development,
-    authoredMachines: new AuthoredMachineRuntime({ desktopPerception: options.desktopPerception, perceptionRuntime, execution: () => management.execution(), provider: () => {
+    authoredMachines: new AuthoredMachineRuntime({ desktopPerception: options.desktopPerception, perceptionRuntime, execution: () => management.execution(), localLifecycle: {
+      acquire: (machineId, sourceRef, releaseId) => machineWeb.development.acquireLocalRuntime(machineId, sourceRef, releaseId),
+    }, provider: () => {
       const provider = runtime as Partial<ContainerProvider>;
       if (typeof provider.open !== "function") throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "当前运行时无法启动 Machine 容器");
       return runtime as ContainerProvider;
