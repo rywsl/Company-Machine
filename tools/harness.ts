@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,20 +35,32 @@ function reportProblems(problems: string[]): void {
 function acceptanceFiles(root: string): string[] {
   return acceptanceRoots.flatMap((directory) => listFiles(join(root, directory)))
     .filter((file) => file.endsWith(".test.ts"))
+    .filter((file) => !/^\/\/\s*@external-acceptance-file\b/m.test(readFileSync(file, "utf8")))
     .map((file) => exactBunTestPath(root, file, acceptanceRoots))
     .sort();
 }
 
-function optionalLeanEnvironment(root: string, env: NodeJS.ProcessEnv): void {
-  if (env.LEAN_EXE) return;
-  try {
-    const manifest = JSON.parse(readFileSync(join(root, ".factory", "lean", "manifest.json"), "utf8")) as { lean?: unknown };
-    if (typeof manifest.lean === "string" && existsSync(manifest.lean)) env.LEAN_EXE = manifest.lean;
-  } catch {
-    // Lean is an optional capability. A missing or invalid local manifest keeps
-    // the normal Bun-only verification path and never triggers a download.
-  }
-}
+const externalEnvironmentKeys = [
+  "LEAN_EXE",
+  "MAO_ACCEPTANCE_CHROME",
+  "MAO_TEST_CHROME",
+  "MAO_TEST_CHROME_EXECUTABLE",
+  "MAO_CROSSDESK_TEST_HOST",
+  "MAO_CROSSDESK_TEST_WINDOW",
+  "MAO_CROSSDESK_TEST_CHECKBOX",
+  "MAO_CROSSDESK_PREFLIGHT_HOST",
+  "MAO_CROSSDESK_CANDIDATE_MANIFEST",
+  "MAO_MCU_TEST_MODULE",
+  "MAO_MCU_TEST_LIBRARY",
+  "MAO_MCU_TEST_ORT",
+  "MAO_TEST_MACHINE_POSTGRES_DSN",
+  "MAO_TEST_MACHINE_POSTGRES_PODMAN",
+  "MAO_TEST_POSTGRES_NATIVE_DSN",
+  "MAO_TEST_POSTGRES_NATIVE_CONTAINER",
+  "MAO_TEST_AUTHORED_MACHINE_PODMAN",
+  "MAO_PODMAN_EXECUTABLE",
+  "MAO_TEST_DOCKERHUB_MIRROR",
+];
 
 function workerCount(): number {
   const configured = Number.parseInt(process.env.MAO_VERIFY_WORKERS ?? "4", 10);
@@ -119,15 +131,12 @@ async function runAcceptanceShard(files: string[], report: string, json: boolean
 async function acceptance(spec: Awaited<ReturnType<typeof inspectSpecifications>>, json: boolean) {
   const directory = mkdtempSync(join(tmpdir(), "mao-acceptance-"));
   try {
-    const env = prepareAcceptanceGitFixture(directory);
-    optionalLeanEnvironment(root, env);
-    // Bound headless cases must be registered even when the optional desktop
-    // suite is disabled. Use an existing browser or the verified local cache.
-    const { resolveChrome } = await import("../backend/src/chrome-install");
-    const { executable } = await resolveChrome({ chromeExecutable: env.MAO_TEST_CHROME }).catch(() => {
-      throw new Error("Headless acceptance requires Chrome or Chromium. Set MAO_TEST_CHROME or run bun run verify:local --install --chrome.");
-    });
-    env.MAO_ACCEPTANCE_CHROME = executable;
+    const isolatedEnv = { ...process.env };
+    for (const key of externalEnvironmentKeys) delete isolatedEnv[key];
+    const env = prepareAcceptanceGitFixture(directory, isolatedEnv);
+    // The default unit and acceptance suite is self-contained. Browser,
+    // CrossDesk, database-server and other host integrations are registered
+    // separately and never enter these shards.
     const files = acceptanceFiles(root);
     const shards = splitAcceptanceFiles(files, workerCount());
     const reports = shards.map((_, index) => join(directory, `bun-${index + 1}.junit.xml`));

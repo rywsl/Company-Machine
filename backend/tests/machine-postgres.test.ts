@@ -1,3 +1,4 @@
+// @external-acceptance-file
 import { expect, test } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";

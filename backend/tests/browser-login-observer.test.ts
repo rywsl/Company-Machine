@@ -1,3 +1,4 @@
+// @external-acceptance-file
 import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

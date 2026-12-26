@@ -28,6 +28,7 @@
     "eval:prompt": "bun --no-env-file tools/prompt.ts eval",
     "docs:check": "bun run tools/harness.ts docs",
     "acceptance:bun": "bun run tools/harness.ts acceptance",
+    "acceptance:external": "bun run tools/external-acceptance.ts",
     "verify:local": "bun --no-env-file tools/verify-local.ts",
     "verify:bun": "bun run tools/harness.ts verify"
   },

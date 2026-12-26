@@ -22,6 +22,10 @@ function optionalAcceptanceCases(root: string, files: Set<string>): Set<string> 
   const result = new Set<string>();
   for (const file of files) {
     const source = read(root, file);
+    if (/^\/\/\s*@external-acceptance-file\b/m.test(source)) {
+      result.add(file + "::@external-file");
+      for (const match of source.matchAll(/\btest\(\s*["']([^"']+)["']/g)) result.add(file + "::" + match[1]);
+    }
     for (const match of source.matchAll(/\/\/\s*@optional-acceptance\b[^\r\n]*\r?\n\s*test\(\s*["']([^"']+)["']/g)) {
       result.add(file + "::" + match[1]);
     }
@@ -189,14 +193,16 @@ export function acceptanceProblems(spec: { mappedFiles: Set<string>; bindings: P
     if (passed) fileResults.set(name, (fileResults.get(name) ?? 0) + 1);
   }
   for (const { spec: document, file, name } of spec.bindings.cases) {
-    if (!results.get(file)?.has(name) && !spec.optionalCases?.has(file + "::" + name)) {
+    const optional = spec.optionalCases?.has(file + "::@external-file") || spec.optionalCases?.has(file + "::" + name);
+    if (!results.get(file)?.has(name) && !optional) {
       failures.push(document + ": 绑定用例未通过或未执行 " + file + "#" + name);
     }
   }
   for (const file of spec.mappedFiles) {
     const bindings = spec.bindings.cases.filter(item => item.file === file);
-    const requiresResult = bindings.length === 0
-      || bindings.some(item => !spec.optionalCases?.has(file + "::" + item.name));
+    const externalFile = spec.optionalCases?.has(file + "::@external-file") ?? false;
+    const requiresResult = !externalFile && (bindings.length === 0
+      || bindings.some(item => !spec.optionalCases?.has(file + "::" + item.name)));
     if (requiresResult && !results.has(file)) failures.push(`${file} 没有执行任何验收用例`);
   }
   for (const file of results.keys()) {

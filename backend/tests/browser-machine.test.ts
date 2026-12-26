@@ -1,3 +1,4 @@
+// @external-acceptance-file
 import { request as mailboxRequest } from "../src/legacy/factoryctl";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
