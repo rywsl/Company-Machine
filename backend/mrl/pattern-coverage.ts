@@ -75,7 +75,7 @@ export class PatternCoverageKernel {
     for (let index = 0; index < cases.length; index += 1) {
       const current = cases[index].pattern;
       this.validatePattern(declaration, current, 0);
-      if (cases.slice(0, index).some(item => subsumes(item.pattern, current))) fail("MRL-COVERAGE-REDUNDANT", `redundant pattern at case ${index + 1}`);
+      if (cases.slice(0, index).some(item => subsumes(item.pattern, current))) fail("MRL-COVERAGE-REDUNDANT", `duplicate or redundant pattern at case ${index + 1}`);
     }
     this.ensureCovered(declaration, cases.map(item => item.pattern), 0);
     return { declaration: declarationName, cases: cases.length, checkedDepth: this.maxDepth };
@@ -100,7 +100,7 @@ export class PatternCoverageKernel {
     if (patterns.some(isWildcard)) return;
     for (const constructor of declaration.constructors) {
       const branches = matchingBranches(patterns, constructor);
-      if (!branches.length) fail("MRL-COVERAGE-NONEXHAUSTIVE", `missing pattern for ${constructor.name}`);
+      if (!branches.length) fail("MRL-COVERAGE-NONEXHAUSTIVE", `non-exhaustive coverage: missing pattern for ${constructor.name}`);
       for (let index = 0; index < constructor.fields.length; index += 1) {
         const childType = constructor.fields[index].type;
         if (!childType || !this.declarations.has(childType)) continue;

@@ -9,7 +9,8 @@
  */
 
 import { MrlKernelError } from "./kernel";
-import { dependentEqual, normalizeDependent, type DTerm } from "./dependent";
+import { dependentEqual, dependentPrelude, inferDependentType, normalizeDependent, type DTerm } from "./dependent";
+import { PatternCoverageKernel, type CoverageCase, type CoverageDeclaration, type CoveragePattern } from "./pattern-coverage";
 
 export type InductiveField = { name?: string; type: DTerm };
 export type InductiveConstructor = { name: string; fields: InductiveField[] };
@@ -27,7 +28,13 @@ export type InductiveTerm =
  * terms.  This is deliberately a small non-dependent motive slice rather than
  * Lean's general recursor elaboration.
  */
-export type InductivePattern = { constructor: string; binders: string[]; inductionBinders?: string[] };
+export type InductivePattern = {
+  constructor: string;
+  binders: string[];
+  inductionBinders?: string[];
+  /** Optional nested constructor patterns used by the bounded coverage checker. */
+  subpatterns?: CoveragePattern[];
+};
 export type InductiveCase = { pattern: InductivePattern; body: InductiveTerm };
 export type InductiveContext = ReadonlyMap<string, DTerm>;
 
@@ -108,8 +115,48 @@ export class InductiveKernel {
   }
 
   private validateField(field: InductiveField, owner: string): void {
-    const normalized = normalizeDependent(field.type);
-    if (normalized.kind === "sort" && normalized.level > 1) error("MRL-IND-FIELD", `field of ${owner} has an unsupported universe`);
+    if (!field || typeof field !== "object" || !field.type || typeof field.type !== "object") {
+      error("MRL-IND-FIELD", `field of ${owner} has no valid type declaration`);
+    }
+    const globals = new Map(dependentPrelude);
+    for (const name of this.declarations.keys()) globals.set(name, sort(0));
+    globals.set(owner, sort(0));
+    try {
+      this.validateFieldShape(field.type, new Set(), owner);
+      const inferred = normalizeDependent(inferDependentType(field.type, new Map(), globals));
+      if (inferred.kind !== "sort") error("MRL-IND-FIELD", `field of ${owner} is not a type expression`);
+    } catch (cause) {
+      if (cause instanceof MrlKernelError && cause.code === "MRL-IND-FIELD") throw cause;
+      const detail = cause instanceof Error ? cause.message : "invalid field type";
+      error("MRL-IND-FIELD", `field of ${owner} has an invalid type declaration: ${detail}`);
+    }
+  }
+
+  private validateFieldShape(term: DTerm, bound: Set<string>, owner: string): void {
+    if (term.kind === "var") {
+      if (!bound.has(term.name) && !this.declarations.has(term.name) && term.name !== owner && !dependentPrelude.has(term.name)) {
+        error("MRL-IND-FIELD", `field of ${owner} references unknown type ${term.name}`);
+      }
+      return;
+    }
+    if (term.kind === "sort") {
+      if (term.level !== 0 && term.level !== 1) error("MRL-IND-FIELD", `field of ${owner} has an unsupported universe`);
+      return;
+    }
+    if (term.kind === "pi" || term.kind === "lam") {
+      this.validateFieldShape(term.paramType, bound, owner);
+      const nested = new Set(bound);
+      nested.add(term.param);
+      this.validateFieldShape(term.body, nested, owner);
+      return;
+    }
+    if (term.kind === "app") {
+      this.validateFieldShape(term.fn, bound, owner);
+      this.validateFieldShape(term.arg, bound, owner);
+      return;
+    }
+    this.validateFieldShape(term.term, bound, owner);
+    this.validateFieldShape(term.type, bound, owner);
   }
 
   declaration(name: string): InductiveDeclaration | undefined { return this.declarations.get(name); }
@@ -179,14 +226,32 @@ export class InductiveKernel {
   }
 
   private checkCoverage(declaration: InductiveDeclaration, cases: InductiveCase[]): void {
-    const expected = new Set(declaration.constructors.map(item => item.name));
-    const seen = new Set<string>();
-    for (const item of cases) {
-      if (!expected.has(item.pattern.constructor)) error("MRL-IND-PATTERN", `constructor ${item.pattern.constructor} is not part of ${declaration.name}`);
-      if (seen.has(item.pattern.constructor)) error("MRL-IND-COVERAGE", `duplicate eliminator branch for ${item.pattern.constructor}`);
-      seen.add(item.pattern.constructor);
+    const declarations: CoverageDeclaration[] = [...this.declarations.values()].map(item => ({
+      name: item.name,
+      constructors: item.constructors.map(candidate => ({
+        name: candidate.name,
+        fields: candidate.fields.map(field => ({ type: field.type.kind === "var" ? field.type.name : undefined })),
+      })),
+    }));
+    if (!declarations.some(item => item.name === declaration.name)) {
+      declarations.push({
+        name: declaration.name,
+        constructors: declaration.constructors.map(candidate => ({
+          name: candidate.name,
+          fields: candidate.fields.map(field => ({ type: field.type.kind === "var" ? field.type.name : undefined })),
+        })),
+      });
     }
-    if (seen.size !== expected.size) error("MRL-IND-COVERAGE", `non-exhaustive eliminator for ${declaration.name}`);
+    const coverageCases: CoverageCase[] = cases.map(item => ({ pattern: this.toCoveragePattern(item) }));
+    new PatternCoverageKernel(declarations).check(declaration.name, coverageCases);
+  }
+
+  private toCoveragePattern(item: InductiveCase): CoveragePattern {
+    return {
+      kind: "ctor",
+      name: item.pattern.constructor,
+      args: item.pattern.subpatterns ?? item.pattern.binders.map(() => ({ kind: "wild" as const })),
+    };
   }
 
   private inferMatch(declaration: InductiveDeclaration, cases: InductiveCase[], context: InductiveContext): DTerm {

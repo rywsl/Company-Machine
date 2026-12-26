@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { parseDependentTerm } from "./dependent";
-import { boolDeclaration, InductiveKernel, natDeclaration, type InductiveDeclaration, type InductiveTerm } from "./inductive";
+import { MrlKernelError } from "./kernel";
+import { boolDeclaration, InductiveKernel, natDeclaration, type InductiveCase, type InductiveDeclaration, type InductiveTerm } from "./inductive";
 
 const zero: InductiveTerm = { kind: "ctor", name: "zero", args: [] };
 const succ = (value: InductiveTerm): InductiveTerm => ({ kind: "ctor", name: "succ", args: [value] });
@@ -25,7 +26,7 @@ test("inductive eliminators require total coverage and normalize constructor bra
   expect(kernel.normalize(term)).toEqual({ kind: "ctor", name: "false", args: [] });
   expect(kernel.eliminate(value, cases)).toEqual({ kind: "ctor", name: "false", args: [] });
   expect(() => kernel.infer({ kind: "match", scrutinee: value, cases: [cases[0]] })).toThrow(/non-exhaustive/);
-  expect(() => kernel.infer({ kind: "match", scrutinee: value, cases: [...cases, cases[1]] })).toThrow(/duplicate/);
+  expect(() => kernel.infer({ kind: "match", scrutinee: value, cases: [...cases, cases[1]] })).toThrow(/duplicate|redundant/);
 });
 
 test("inductive branch binders carry constructor field types", () => {
@@ -40,7 +41,7 @@ test("inductive branch binders carry constructor field types", () => {
   expect(() => kernel.infer({ kind: "match", scrutinee: succ(zero), cases: [
     { pattern: { constructor: "zero", binders: [] }, body: zero },
     { pattern: { constructor: "succ", binders: [] }, body: zero },
-  ] })).toThrow(/binder count/);
+  ] })).toThrow(/binder count|arity|expects/);
 });
 
 test("induction exposes direct recursive hypotheses and normalizes them", () => {
@@ -77,4 +78,41 @@ test("induction rejects an unsupported all-recursive motive", () => {
       body: { kind: "var", name: "ih" },
     }],
   }, new Map([["x", { kind: "var", name: "Loop" }]]))).toThrow(/non-recursive branch/);
+});
+
+test("inductive declarations reject unknown and non-type field declarations", () => {
+  const codeOf = (run: () => unknown): string => {
+    try { run(); } catch (error) { return error instanceof MrlKernelError ? error.code : "unexpected"; }
+    return "none";
+  };
+  expect(codeOf(() => new InductiveKernel([{
+    name: "BadReference",
+    constructors: [{ name: "bad", fields: [{ type: { kind: "var", name: "Missing" } }] }],
+  }]))).toBe("MRL-IND-FIELD");
+  expect(codeOf(() => new InductiveKernel([{
+    name: "BadValue",
+    constructors: [{ name: "bad", fields: [{ type: parseDependentTerm("zero") }] }],
+  }]))).toBe("MRL-IND-FIELD");
+});
+
+test("match and induction use nested bounded pattern coverage", () => {
+  const optionBool: InductiveDeclaration = {
+    name: "OptionBool",
+    constructors: [
+      { name: "none", fields: [] },
+      { name: "some", fields: [{ name: "value", type: parseDependentTerm("Bool") }] },
+    ],
+  };
+  const kernel = new InductiveKernel([natDeclaration, boolDeclaration, optionBool]);
+  const complete: InductiveCase[] = [
+    { pattern: { constructor: "none", binders: [] }, body: { kind: "ctor", name: "true", args: [] } as InductiveTerm },
+    { pattern: { constructor: "some", binders: ["value"], subpatterns: [{ kind: "ctor", name: "true", args: [] }] }, body: { kind: "ctor", name: "true", args: [] } as InductiveTerm },
+    { pattern: { constructor: "some", binders: ["value"], subpatterns: [{ kind: "ctor", name: "false", args: [] }] }, body: { kind: "ctor", name: "false", args: [] } as InductiveTerm },
+  ];
+  expect(kernel.infer({ kind: "match", scrutinee: { kind: "ctor", name: "none", args: [] }, cases: complete })).toEqual({ kind: "var", name: "Bool" });
+  expect(() => kernel.infer({
+    kind: "induction",
+    value: { kind: "ctor", name: "some", args: [{ kind: "ctor", name: "true", args: [] }] },
+    cases: complete.slice(0, 2),
+  })).toThrow(/non-exhaustive/);
 });

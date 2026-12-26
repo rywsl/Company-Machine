@@ -78,6 +78,12 @@ one hypothesis for each direct recursive constructor field through
 result type, and constructor-valued induction recursively normalizes each
 direct recursive field before substituting its hypothesis.
 
+Field declarations are checked as universe-valued dependent terms. Unknown
+type references, malformed terms and values that are not types fail with
+`MRL-IND-FIELD`. `match` and `induction` adapt their constructor rows to the
+Stage 7 bounded pattern checker, including optional `subpatterns` for nested
+constructor coverage.
+
 This remains a bounded first-order slice. Dependent motives, mutual recursion,
 nested recursive occurrences, termination proofs, and Lean4's full recursor
 generation remain future work.
