@@ -40,6 +40,26 @@ export { CliUsageError } from "./station-cli";
 
 const redactText = (text: string) => text.replace(/(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi, (match) => `${match.split(/[:=]/, 1)[0]}=[REDACTED]`);
 
+function parseProjectSecretRequest(args: string[]): { projectId: string; name: string; purpose: string } {
+  const [, operation, projectId, ...flags] = args;
+  const usage = cliText("usage", "factory project secret request PROJECT --name KEY --purpose PURPOSE");
+  if (operation !== "request" || !projectId || projectId.startsWith("--")) throw new CliUsageError(usage);
+  const options = new Map<string, string>();
+  for (let index = 0; index < flags.length; index += 2) {
+    const [flag, argument] = [flags[index], flags[index + 1]];
+    if ((flag !== "--name" && flag !== "--purpose") || !argument || argument.startsWith("--") || options.has(flag)) {
+      throw new CliUsageError(usage);
+    }
+    options.set(flag, argument);
+  }
+  const name = options.get("--name");
+  const purpose = options.get("--purpose")?.trim();
+  if (!projectCredentialName(name) || !purpose || /[\u0000-\u001f\u007f]/.test(purpose)) {
+    throw new CliUsageError(cliText("credential"));
+  }
+  return { projectId, name, purpose };
+}
+
 function value(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
   return index >= 0 ? args[index + 1] : undefined;
@@ -420,6 +440,8 @@ async function runCommand(argv: string[]): Promise<number> {
   }
 
   if (process.env.MAO_STORAGE_MODE === "production") rejectSynchronousRemoteCliControl();
+  const projectSecretRequest = command === "project" && args[0] === "secret"
+    ? parseProjectSecretRequest(args) : undefined;
   const app = createApp({ dispatchWork: false });
   try {
     if (command === "runtime") {
@@ -457,22 +479,7 @@ async function runCommand(argv: string[]): Promise<number> {
     }
     if (command === "project") {
       if (args[0] === "secret") {
-        const [, operation, projectId, ...flags] = args;
-        const usage = cliText("usage", "factory project secret request PROJECT --name KEY --purpose PURPOSE");
-        if (operation !== "request" || !projectId || projectId.startsWith("--")) throw new CliUsageError(usage);
-        const options = new Map<string, string>();
-        for (let index = 0; index < flags.length; index += 2) {
-          const [flag, argument] = [flags[index], flags[index + 1]];
-          if ((flag !== "--name" && flag !== "--purpose") || !argument || argument.startsWith("--") || options.has(flag)) {
-            throw new CliUsageError(usage);
-          }
-          options.set(flag, argument);
-        }
-        const name = options.get("--name");
-        const purpose = options.get("--purpose")?.trim();
-        if (!projectCredentialName(name) || !purpose || /[\u0000-\u001f\u007f]/.test(purpose)) {
-          throw new CliUsageError(cliText("credential"));
-        }
+        const { projectId, name, purpose } = projectSecretRequest ?? parseProjectSecretRequest(args);
         const { request_id, state } = await requestJson(app, "/api/v1/secrets/requests", {
           method: "POST", headers: { "content-type": "application/json" },
           body: JSON.stringify({ project_id: projectId, name, purpose: redactText(purpose) }),
