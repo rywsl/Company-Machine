@@ -21,6 +21,21 @@ function boundedArray<T>(value: unknown, label: string): T[] {
   return value as T[];
 }
 
+function resources(value: unknown): Resource[] {
+  return boundedArray<Record<string, unknown>>(value, "资源目录").map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item) || typeof item.uri !== "string"
+      || item.uri.length < 1 || item.uri.length > 512 || /[\r\n]/.test(item.uri)) fail("CrossDesk 资源条目无效");
+    return item as Resource;
+  });
+}
+
+function prompts(value: unknown): Prompt[] {
+  return boundedArray<Record<string, unknown>>(value, "提示词目录").map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item) || !safeId(item.name)) fail("CrossDesk 提示词条目无效");
+    return item as Prompt;
+  });
+}
+
 function catalogBody(value: Record<string, unknown>, requestedId: string): CrossDeskApplicationCatalogEntry {
   if (value.applicationId !== requestedId || !safeId(value.applicationId) || !safeRevision(value.generation) || !safeRevision(value.revision))
     fail("CrossDesk 应用目录身份无效");
@@ -47,8 +62,8 @@ function catalogBody(value: Record<string, unknown>, requestedId: string): Cross
     generation: value.generation as string,
     revision: value.revision as string,
     tools,
-    resources: value.resources === undefined ? undefined : boundedArray<Resource>(value.resources, "资源目录"),
-    prompts: value.prompts === undefined ? undefined : boundedArray<Prompt>(value.prompts, "提示词目录"),
+    resources: value.resources === undefined ? undefined : resources(value.resources),
+    prompts: value.prompts === undefined ? undefined : prompts(value.prompts),
   };
 }
 
