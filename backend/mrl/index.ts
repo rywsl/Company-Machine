@@ -8,3 +8,5 @@ export * from "./template";
 export * from "./rules";
 export * from "./proof";
 export * from "./factory";
+export * from "./kernel";
+export * from "./core";
