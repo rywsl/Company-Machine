@@ -62,3 +62,10 @@ test("MRL closed-loop proof requires an explicit responsibility dispatch", () =>
   expect(result.ok).toBe(false);
   expect(result.obligations.some(item => item.code === "MRL-PROOF-OWNER-INVALID")).toBe(true);
 });
+
+test("MRL closed-loop proof rejects invalid or out-of-range identity columns", () => {
+  const valid = buildRuleProgram([{ name: "policy", source }]);
+  expect(proveClosedLoop(valid, { state: [["job-1", "open"]] }, { responsibilityKeyColumns: [], decisionKeyColumns: [99] }).ok).toBe(false);
+  const shortRows = proveClosedLoop(valid, { state: [["job-1", "open"]] }, { responsibilityKeyColumns: [99] });
+  expect(shortRows.obligations.some(item => item.code === "MRL-PROOF-KEY-INVALID")).toBe(true);
+});
