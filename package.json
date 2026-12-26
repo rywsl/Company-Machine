@@ -19,7 +19,7 @@
     "runtime:doctor": "bun run backend/src/cli.ts runtime doctor",
     "verify:official-harness": "bun run tools/verify-official-harness.ts",
     "test:harness-matrix": "bun test --no-env-file --preload ./tools/test-windows.ts ./backend/tests/harness-matrix.test.ts",
-    "backend:test": "bun test --preload ./tools/test-windows.ts ./backend/tests/",
+    "backend:test": "bun run tools/backend-test.ts",
     "prompt:index": "bun --no-env-file tools/prompt-index.ts",
     "prompt:audit": "bun --no-env-file tools/prompt-audit.ts",
     "prompt:inspect": "bun --no-env-file tools/prompt.ts inspect",

@@ -9,6 +9,7 @@ import { prepareAcceptanceGitFixture } from "./acceptance-git-fixture";
 import { exactBunTestPath } from "./acceptance-paths";
 import { acceptanceProblems, acceptanceRoots, activePolicyProblems, inspectSpecifications, parseAcceptanceReport } from "./spec-consistency";
 import { listFiles } from "../backend/mrl/factory/paths";
+import { misplacedExternalAcceptanceMarkers } from "./external-acceptance-paths";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const decoder = new TextDecoder();
@@ -184,7 +185,7 @@ function verifyParity(spec: Awaited<ReturnType<typeof inspectSpecifications>>, c
 async function checkPolicies(docsOnly: boolean) {
   await using api = new API();
   const spec = await inspectSpecifications(api, root);
-  reportProblems([...spec.problems, ...(docsOnly ? [] : await activePolicyProblems(api, root))]);
+  reportProblems([...spec.problems, ...misplacedExternalAcceptanceMarkers(root).map(file => `外部验收标记位于非验收目录 ${file}`), ...(docsOnly ? [] : await activePolicyProblems(api, root))]);
   return spec;
 }
 

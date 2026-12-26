@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { expect, test } from "bun:test";
 import { exactBunTestPath } from "../../tools/acceptance-paths";
 import { testProcessWindowPolicy } from "../../tools/test-windows";
+import { discoverExternalAcceptanceFiles, externalAcceptanceRelativeFiles, misplacedExternalAcceptanceMarkers } from "../../tools/external-acceptance-paths";
 
 test("Windows test processes hide console windows including CrossDesk fixtures", () => {
   const original = process.env.MAO_CROSSDESK_TEST_WINDOW;
@@ -154,6 +155,14 @@ test("CrossDesk fixture launches always hide the Windows console host", () => {
     'const fixture = process.env.MAO_CROSSDESK_TEST_WINDOW;',
     'Bun.spawn([fixture], { stderr: "inherit", windowsHide: true });',
   ].join("\n"))).toHaveLength(0);
+});
+
+test("external acceptance files are discovered from source markers and stay inside accepted roots", () => {
+  const root = resolve(import.meta.dir, "../..");
+  const files = discoverExternalAcceptanceFiles(root);
+  expect(files.length).toBeGreaterThan(0);
+  expect(externalAcceptanceRelativeFiles(root).every(file => file.startsWith("backend/tests/") || file.startsWith("backend/runtime/") || file.startsWith("backend/mrl/") || file.startsWith("tests/fakes/"))).toBe(true);
+  expect(misplacedExternalAcceptanceMarkers(root)).toEqual([]);
 });
 
 test("Bun acceptance uses exact repository-relative files and cannot select output copies", () => {

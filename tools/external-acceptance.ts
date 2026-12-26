@@ -1,28 +1,26 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { discoverExternalAcceptanceFiles, externalAcceptanceRelativeFiles, misplacedExternalAcceptanceMarkers } from "./external-acceptance-paths";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
 /**
- * These files contain checks against real host integrations. This command runs
- * the marked files as a separate suite with explicitly supplied integrations,
- * without downloading or installing anything.
+ * These files contain checks against real host integrations. The source marker
+ * is the registry. This command runs marked files as a separate suite with
+ * explicitly supplied integrations, without downloading or installing anything.
  */
-const externalFiles = [
-  "backend/tests/authored-machine.test.ts",
-  "backend/tests/browser-authorization.test.ts",
-  "backend/tests/browser-continuous-perception.test.ts",
-  "backend/tests/browser-login-observer.test.ts",
-  "backend/tests/browser-machine.test.ts",
-  "backend/tests/crossdesk-local.test.ts",
-  "backend/tests/host-browser.test.ts",
-  "backend/tests/inside-capabilities.test.ts",
-  "backend/tests/machine-postgres.test.ts",
-  "backend/tests/managed-browser.test.ts",
-  "backend/tests/postgres-native-credentials.test.ts",
-  "backend/tests/web-runtime-settings.test.ts",
-].map((file) => join(root, file));
+const misplaced = misplacedExternalAcceptanceMarkers(root);
+if (misplaced.length) {
+  console.error(`外部验收标记必须位于验收目录: ${misplaced.join(", ")}`);
+  process.exit(1);
+}
+const externalFiles = discoverExternalAcceptanceFiles(root);
+const relativeFiles = externalAcceptanceRelativeFiles(root);
+if (!externalFiles.length) {
+  console.error("未发现带 @external-acceptance-file 标记的外部验收文件");
+  process.exit(1);
+}
 
 const missing = externalFiles.filter((file) => !existsSync(file));
 if (missing.length) {
@@ -56,4 +54,4 @@ const result = Bun.spawnSync([
 });
 
 if (result.exitCode !== 0) process.exit(result.exitCode);
-console.error("✔ 外部软件验收已完成。未配置的主机集成按条件跳过，默认不会下载或安装软件");
+console.error(`✔ 外部软件验收已完成（${relativeFiles.length} 个文件）。未配置的主机集成按条件跳过，默认不会下载或安装软件`);

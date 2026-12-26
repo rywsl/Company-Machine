@@ -28,7 +28,7 @@
 
 ## 3. 接口
 
-在根目录使用 `bun run docs:check` 做快速静态检查。`bun run acceptance:bun` 执行活动规范、代码策略与 Bun 验收。`bun run tools/harness.ts parity --json` 额外输出覆盖情况并检查后端类型。推送前运行 `bun run verify:bun`。
+在根目录使用 `bun run docs:check` 做快速静态检查。`bun run acceptance:bun` 执行活动规范、代码策略与 Bun 验收。`bun run backend:test` 只运行后端自包含测试，自动排除 `@external-acceptance-file` 文件。`bun run tools/harness.ts parity --json` 额外输出覆盖情况并检查后端类型。推送前运行 `bun run verify:bun`。
 
 ## 4. 数据格式
 
@@ -359,7 +359,3 @@
 ## 9. 风险与注意事项
 
 旧的阶段表和测试数量仅用于历史追踪。真实数据库、容器、浏览器与官方 Harness 的验证需要对应环境、镜像或凭据，按[开发指南](../../docs/zh-CN/development.md)单独执行。
-
-
-
-
