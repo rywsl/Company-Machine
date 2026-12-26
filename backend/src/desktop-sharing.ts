@@ -324,6 +324,8 @@ export function remoteDesktopHttpCall(endpoint:string,token:string,fetcher:typeo
 
 /** HTTP/WebSocket independent remote desktop adapter used by clustered MAO nodes. */
 export class RemoteDesktop implements DesktopControl {
+  private static readonly maxDesktopDimension = 16_384;
+  private static readonly maxDesktopPixels = 128 * 1024 * 1024;
   private mode:"off"|"connecting"|"watch"|"paused"|"failed"="off";
   private generation="";
   private token?:string;
@@ -375,9 +377,14 @@ export class RemoteDesktop implements DesktopControl {
     try { result=await this.request({op:"capture",generation:this.generation}); }
     catch(error) { return this.unavailable(error); }
     const width=Number(result.width),height=Number(result.height),frame=Number(result.frame);
-    if (result.generation !== this.generation || (result.connectionEpoch!==undefined && Number(result.connectionEpoch)!==this.connectionEpoch) || !Number.isSafeInteger(width)||!Number.isSafeInteger(height)||!Number.isSafeInteger(frame)||width<1||height<1||frame<1||typeof result.pixels!=="string") throw new Error("远端桌面画面代次无效");
+    if (result.generation !== this.generation || (result.connectionEpoch!==undefined && Number(result.connectionEpoch)!==this.connectionEpoch)
+      || !Number.isSafeInteger(width)||!Number.isSafeInteger(height)||!Number.isSafeInteger(frame)
+      || width<1||height<1||frame<1||width>RemoteDesktop.maxDesktopDimension||height>RemoteDesktop.maxDesktopDimension
+      || width*height>RemoteDesktop.maxDesktopPixels||typeof result.pixels!=="string") {
+      return this.unavailable(new Error("远端桌面画面代次或尺寸无效"));
+    }
     const pixels=Buffer.from(result.pixels,"base64");
-    if (pixels.length!==width*height*4) throw new Error("远端桌面画面长度无效");
+    if (pixels.length!==width*height*4) return this.unavailable(new Error("远端桌面画面长度无效"));
     const value=this.frameCache={width,height,frame,pixels,generation:this.generation};
     return value;
   }
