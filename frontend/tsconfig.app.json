@@ -17,5 +17,5 @@
     "noEmit": true,
     "jsx": "react-jsx"
   },
-  "include": ["src"]
+  "include": ["src", "../backend/bun-shim.d.ts", "../backend/src/legacy/egress-node.d.ts"]
 }
