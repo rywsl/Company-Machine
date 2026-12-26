@@ -7,12 +7,23 @@ export type CrossDeskDeviceRegistration = {
   authToken: string;
   intervalMs?: number;
 };
+export type CrossDeskDeviceProjectionBootstrap = {
+  nodeId: string;
+  machineId: string;
+  surfaceId: string;
+  title: string;
+  endpoint: string;
+  token: string;
+  platform?: string;
+};
 export type CrossDeskDeviceBootstrap = {
   endpoint: string;
   token: string;
   platform: string;
   arch: string;
   intervalMs?: number;
+  /** Optional self projection. Omit this field to preserve registration-only bootstrap. */
+  projection?: CrossDeskDeviceProjectionBootstrap;
 };
 export type CrossDeskDeviceLeaseOptions = {
   deviceId: string;
@@ -79,8 +90,42 @@ export async function registerCrossDeskDevice(input: CrossDeskDeviceBootstrap, f
   return { deviceId: body.deviceId, authToken: body.authToken, endpoint: body.endpoint, ...(input.intervalMs !== undefined && { intervalMs: input.intervalMs }) };
 }
 
+async function registerCrossDeskProjection(registration: CrossDeskDeviceRegistration, projection: CrossDeskDeviceProjectionBootstrap,
+  platform: string, fetcher: typeof fetch): Promise<void> {
+  const url = new URL(registration.endpoint);
+  if (!url.pathname.endsWith("/crossdesk/devices/heartbeat")) {
+    throw new FactoryError("CROSSDESK_DEVICE_REGISTRATION_FAILED", "CrossDesk 注册响应中的心跳地址无效");
+  }
+  url.pathname = url.pathname.replace(/\/heartbeat$/, "/projection/self");
+  const response = await fetcher(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({
+      deviceId: registration.deviceId,
+      authToken: registration.authToken,
+      nodeId: projection.nodeId,
+      machineId: projection.machineId,
+      surfaceId: projection.surfaceId,
+      title: projection.title,
+      platform: projection.platform ?? platform,
+      endpoint: projection.endpoint,
+      token: projection.token,
+    }),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+  const body = await response.json().catch(() => undefined);
+  if (!response.ok || !body || typeof body !== "object" || Array.isArray(body)) {
+    throw new FactoryError("CROSSDESK_DEVICE_REGISTRATION_FAILED", "CrossDesk 桌面投影注册失败");
+  }
+}
+
 export class CrossDeskDeviceBootstrapLease {
   private current?:CrossDeskDeviceLease;
+  // Keep a successful registration when self-projection publication is
+  // temporarily unavailable. The invite is single-use, so discarding this
+  // registration would make a later retry impossible.
+  private registration?:CrossDeskDeviceRegistration;
   constructor(
     private readonly bootstrap: CrossDeskDeviceBootstrap,
     private readonly fetcher: typeof fetch = fetch,
@@ -88,7 +133,11 @@ export class CrossDeskDeviceBootstrapLease {
   ) {}
   async start() {
     if (!this.current) {
-      const registration = await registerCrossDeskDevice(this.bootstrap, this.fetcher);
+      const registration = this.registration ?? await registerCrossDeskDevice(this.bootstrap, this.fetcher);
+      this.registration = registration;
+      if (this.bootstrap.projection) {
+        await registerCrossDeskProjection(registration, this.bootstrap.projection, this.bootstrap.platform, this.fetcher);
+      }
       this.current = new CrossDeskDeviceLease({ deviceId: registration.deviceId, authToken: registration.authToken,
         intervalMs: registration.intervalMs,
         heartbeat: crossDeskDeviceHeartbeat(registration.endpoint, registration.deviceId, registration.authToken, this.fetcher),

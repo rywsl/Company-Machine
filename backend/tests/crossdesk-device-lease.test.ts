@@ -87,6 +87,53 @@ test("CrossDesk bootstrap registers on first enable and keeps the resulting devi
   expect(requests.filter(request => request.url.endsWith("/register"))).toHaveLength(2);
 });
 
+test("CrossDesk bootstrap optionally publishes a self projection after registration", async () => {
+  const requests: Request[] = [];
+  const fetcher = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    requests.push(request);
+    if (request.url.endsWith("/register")) return Response.json({ deviceId: "desktop:boot", authToken: "z".repeat(32), endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/heartbeat" }, { status: 201 });
+    if (request.url.endsWith("/projection/self")) return Response.json({ deviceId: "desktop:boot", status: "active" }, { status: 201 });
+    return Response.json({ status: "active" });
+  };
+  const lease = new CrossDeskDeviceBootstrapLease({
+    endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/register", token: "invite-token-123456", platform: "win32", arch: "x64",
+    projection: { nodeId: "node-a", machineId: "machine-a", surfaceId: "desktop-a", title: "Windows", endpoint: "https://node.example.invalid/relay", token: "relay-token" },
+  }, fetcher);
+  await lease.start();
+  lease.stop();
+  expect(requests.map(request => new URL(request.url).pathname)).toEqual([
+    "/api/v1/crossdesk/devices/register", "/api/v1/crossdesk/devices/projection/self", "/api/v1/crossdesk/devices/heartbeat",
+  ]);
+  const projection = requests[1]!;
+  expect(JSON.parse(await projection.text())).toMatchObject({ deviceId: "desktop:boot", platform: "win32", machineId: "machine-a" });
+});
+
+test("CrossDesk bootstrap retries self projection without consuming the invite twice", async () => {
+  const requests: Request[] = [];
+  let projectionAttempts = 0;
+  const fetcher = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    requests.push(request);
+    if (request.url.endsWith("/register")) return Response.json({ deviceId: "desktop:retry", authToken: "r".repeat(32), endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/heartbeat" }, { status: 201 });
+    if (request.url.endsWith("/projection/self")) {
+      projectionAttempts++;
+      if (projectionAttempts === 1) return Response.json({ error: "temporarily unavailable" }, { status: 503 });
+      return Response.json({ deviceId: "desktop:retry", status: "active" }, { status: 201 });
+    }
+    return Response.json({ status: "active" });
+  };
+  const lease = new CrossDeskDeviceBootstrapLease({
+    endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/register", token: "invite-token-123456", platform: "win32", arch: "x64",
+    projection: { nodeId: "node-a", machineId: "machine-a", surfaceId: "desktop-a", title: "Windows", endpoint: "https://node.example.invalid/relay", token: "relay-token" },
+  }, fetcher);
+  await expect(lease.start()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_REGISTRATION_FAILED" });
+  await lease.start();
+  lease.stop();
+  expect(requests.filter(request => request.url.endsWith("/register"))).toHaveLength(1);
+  expect(requests.filter(request => request.url.endsWith("/projection/self"))).toHaveLength(2);
+});
+
 test("CrossDesk bootstrap rejects malformed registration responses without starting a lease", async () => {
   const lease = new CrossDeskDeviceBootstrapLease({
     endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/register",
