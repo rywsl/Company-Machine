@@ -11,7 +11,7 @@ Build and start the service at the repository root using [the first-run guide](g
 
 ## Window sharing on Windows
 
-Enable **Local desktop control** in the browser settings. No desktop component is requested before you enable it. On the Windows host, confirm the prompt, switch to the intended window, press Ctrl+Shift+F10 and check the title. Open **Local · Windows** in the workbench. Choose **Take control** to send input. Return or end control when finished. Ctrl+Shift+F12 stops sharing on the host. Re-enabling requires another confirmation.
+Enable **Local desktop control** in the browser settings. The desktop Machine must already have its common lifecycle supervisor bound. Without that supervisor, enable fails closed before download or host startup. No desktop component is requested before you enable it. On the Windows host, confirm the prompt, switch to the intended window, press Ctrl+Shift+F10 and check the title. Open **Local · Windows** in the workbench. Choose **Take control** to send input. Return or end control when finished. Ctrl+Shift+F12 stops sharing on the host. Re-enabling requires another confirmation.
 
 Administrators set `MAO_CROSSDESK_MANIFEST` to the HTTPS manifest endpoint and `MAO_CROSSDESK_PUBLIC_KEY` to a trusted local Ed25519 public key PEM path. The response contains manifest, signature and url. Sign canonical JSON bytes of manifest and encode the signature in Base64. The manifest contains component host, platform win32, arch, version, source as a full commit ID, protocol mao.crossdesk.local/1, size in bytes and a sha256: prefixed digest. The download url can be a presigned S3 or COS URL. HTTP is limited to loopback tests. Keep private keys and test hosts out of production.
 

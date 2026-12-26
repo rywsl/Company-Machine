@@ -31,7 +31,7 @@ Operator 可以把提取、去重和保存断点的稳定步骤沉淀到自己�
 
 ## 本机桌面控制
 
-在「设置」的浏览器区域开启「本机桌面控制」。开启前 MAO 不会请求组件、启动 CrossDesk Host 或采集画面。下载和校验后，工作台显示当前平台的桌面标签。初始只能观看，点击「接管」后才允许输入，结束时选择交还或结束控制。Windows 继续使用本机确认的兼容窗口，并可按 Ctrl+Shift+F10 重新选择。Windows 按 Ctrl+Shift+F12 可在本机直接停止共享。macOS 需要 Screen Recording 和 Accessibility 权限，Linux 使用可用的 X11、Wayland Portal 或 AT-SPI 后端。关闭后重新开启需要再次确认。
+在「设置」的浏览器区域开启「本机桌面控制」。开启前 MAO 不会请求组件、启动 CrossDesk Host 或采集画面。桌面 Machine 必须先绑定统一生命周期监管器，缺少监管器时会在下载和启动前失败关闭。下载和校验后，工作台显示当前平台的桌面标签。初始只能观看，点击「接管」后才允许输入，结束时选择交还或结束控制。Windows 继续使用本机确认的兼容窗口，并可按 Ctrl+Shift+F10 重新选择。Windows 按 Ctrl+Shift+F12 可在本机直接停止共享。macOS 需要 Screen Recording 和 Accessibility 权限，Linux 使用可用的 X11、Wayland Portal 或 AT-SPI 后端。关闭后重新开启需要再次确认。
 
 管理员须配置 `MAO_CROSSDESK_MANIFEST` 和 `MAO_CROSSDESK_PUBLIC_KEY`。前者是 HTTPS 清单地址，后者是本机受信任的 Ed25519 公钥 PEM 文件路径。清单外层含 manifest、signature 和 url。签名覆盖规范 JSON 编码的 manifest，使用标准 Base64。manifest 包含 component 为 host、platform 为当前目标平台（win32、darwin 或 linux）、arch、version、source 对应的完整提交号、protocol 为 mao.crossdesk.local/1、size 字节数和以 sha256: 为前缀的 digest。url 可以是临时的 S3 或 COS 地址。仅回环测试允许 HTTP。请勿部署测试宿主或将私钥放到工作台。
 
