@@ -127,7 +127,7 @@ test("local SQLite provider preserves the legacy FACTORY_DB_PATH override", () =
     expect(existsSync(join(root, "factory.db"))).toBe(false);
   } finally {
     storage.state.close();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
   }
 });
 
@@ -897,6 +897,6 @@ test("production mode fails before creating a local business database", () => {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
   }
 });
