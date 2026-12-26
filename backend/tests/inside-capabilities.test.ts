@@ -252,6 +252,8 @@ test("resource-only and prompt-only MCP sources keep their independent surfaces"
     expect(() => catalog.readResource("memo://only", "cli")).toThrow("RESOURCE_NOT_FOUND");
     expect(await catalog.getPrompt("summarize", {}, "cli")).toMatchObject({ messages: [{ content: { text: "prompt-only" } }] });
     expect(() => catalog.getPrompt("summarize", {}, "native")).toThrow("PROMPT_NOT_FOUND");
+    await expect(new Catalog([{ ...source, surfaces: { resources: "native" as const } }],
+      async () => ({ actions: [] })).open()).rejects.toMatchObject({ code: "RESOURCE_SURFACE_UNAVAILABLE" });
   } finally {
     await catalog.close();
     server.stop(true);
