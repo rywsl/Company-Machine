@@ -87,3 +87,11 @@ ambiguous candidates report `MRL-ELAB-MISSING-INSTANCE` and
 The slice intentionally excludes full Lean elaboration. It has no higher-order
 unification, coercion search, local instance scopes, out-parameters, tactic
 framework, or proof-producing soundness theorem.
+
+## Stage 7 bounded pattern coverage
+
+`backend/mrl/pattern-coverage.ts` checks finite constructor coverage, nested
+constructor patterns, redundant branches, and constructor arity. Recursive
+patterns are bounded by a configured depth. The checker reports stable
+`MRL-COVERAGE-*` diagnostics and does not claim Lean4's complete pattern
+compiler, inaccessible-pattern analysis, or coverage completeness theorem.

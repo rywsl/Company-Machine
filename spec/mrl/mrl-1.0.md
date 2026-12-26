@@ -1291,6 +1291,14 @@ set until its soundness and elaboration stages are accepted.
 | MRL-ELAB-ARITY | implicit elaborator | The number of explicit arguments does not match the declaration |
 | MRL-ELAB-UNSOLVED | implicit elaborator | An implicit parameter or instance target remains unresolved |
 | MRL-UNIVERSE-SYNTAX | universe elaborator | A universe expression has invalid syntax |
+| MRL-COVERAGE-DECL | pattern coverage | A coverage declaration is invalid or unknown |
+| MRL-COVERAGE-DUP | pattern coverage | A coverage declaration or constructor is duplicated |
+| MRL-COVERAGE-CONSTRUCTOR | pattern coverage | A pattern names a constructor outside its declaration |
+| MRL-COVERAGE-ARITY | pattern coverage | A constructor pattern has the wrong number of fields |
+| MRL-COVERAGE-NESTED | pattern coverage | A nested constructor pattern has no inductive field declaration |
+| MRL-COVERAGE-REDUNDANT | pattern coverage | A branch is subsumed by an earlier pattern |
+| MRL-COVERAGE-NONEXHAUSTIVE | pattern coverage | At least one constructor or nested field has no matching branch |
+| MRL-COVERAGE-DEPTH | pattern coverage | Recursive pattern coverage exceeded its configured depth |
 
 阶段：**静态** = 编译期（解析、静态检查、规则程序的装配），**运行期** = 求值期。“警告”不使编译失败，其余都是错误。
 
