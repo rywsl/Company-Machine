@@ -114,8 +114,10 @@ export async function applicationProvider(source:Source,context:Context):Promise
   }
   async function connect() {
     check(await gate("operate")==="approved","APPLICATION_HELD");
-    const next=recipe!.crossdeskApplicationId && host.desktop.applicationCatalog
-      ? await host.desktop.applicationCatalog.provider(recipe!.crossdeskApplicationId)
+    const crossdeskApplicationId = recipe!.crossdeskApplicationId
+      ?? (!source.url && !source.argv && source.application ? recipe!.identity.name : undefined);
+    const next=crossdeskApplicationId && host.desktop.applicationCatalog
+      ? await host.desktop.applicationCatalog.provider(crossdeskApplicationId)
       : await mcp(local);
     try {
       const decision=await decide("online");
