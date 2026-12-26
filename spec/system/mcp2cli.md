@@ -29,6 +29,7 @@
 6. 显式传入的操作时间必须处于服务端时钟的允许偏差内，默认最大偏差为 5 分钟。超出窗口返回 `MCP2CLI_CLOCK_SKEW`，防止客户端时钟漂移伪造租约有效期或事件顺序。服务端自动时间仍由 ledger clock 提供。
 7. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序、对账人和证据摘要绑定、时钟偏差拒绝，以及独立外部应用进程的 CrossDesk 配置到应用 MCP 闭环和丢回复后的 evidence/reconcile。
 8. 独立外部应用重启后，generation 变化会阻止旧 requestId 的成功回放。新实例状态为空或不可用时，操作必须进入 unknown 并通过 evidence/reconcile 形成 failed 或 returned 的明确结论。
+9. MCP、OpenAPI 和 GraphQL 适配器都接收同一调用上下文。MCP 通过 `mao/revision` 与 `mao/sourceGeneration` 元数据传递，HTTP 适配器通过 `Mao-Revision` 与 `Mao-Source-Generation` 请求头传递。断连后的重握手仍须由上层重新建立 Catalog，旧连接不得继续使用旧上下文。
 9. `reconcile` 的证据必须携带与台账完全一致的 `sourceId`、`machineId`、`actionId`、`revision` 和 `inputDigest`，有 generation 的操作还必须携带相同 `sourceGeneration`。证据可以附带 `observedAt` 和 `payload`，但不能替代这些绑定字段。绑定失败返回 `MCP2CLI_EVIDENCE_MISMATCH`。
 10. 台账可分别注入 machine、operator 和 foreman 授权回调。`begin` 先检查 machine，`claim` 检查 operator 或 foreman，`reconcile` 默认检查 foreman。回调返回 `false` 时返回 `MCP2CLI_AUTHZ_DENIED`，不会创建或推进状态。
 

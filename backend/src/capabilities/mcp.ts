@@ -1,7 +1,7 @@
 import {mkdtempSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {type Obj,type Provider,type Source,Fault,address,check,http,lines,obj,own,parse,textBody,timed,type Resource,type Prompt} from "./common";
+import {type Obj,type Provider,type Source,Fault,address,check,http,lines,obj,own,parse,textBody,timed,type Resource,type Prompt,type InvocationContext} from "./common";
 
 export const LEGACY="2025-11-25", MODERN="2026-07-28";
 const clientInfo={name:"mao-mcp2cli",version:"0.1"};
@@ -116,9 +116,11 @@ export async function mcp(s:Source):Promise<Provider>{
         check(obj(tool.inputSchema)&&tool.inputSchema.type==="object","MCP_BAD_TOOLS");
         check(tool.annotations?.readOnlyHint!==false||s.allow[name].effect==="write","EFFECT_MISMATCH");
         actions.push({name,description:String(tool.description??""),input:tool.inputSchema,binding:{version:v,outputSchema:tool.outputSchema,...(s.application && {readOnly:tool.annotations?.readOnlyHint===true})},
-          async invoke(args,id){
+          async invoke(args,id,context?:InvocationContext){
             const reply=await timed(rpc("tools/call",{name,arguments:args,
-              ...(id && {_meta:{"mao/apply":true,"mao/requestId":id}})})).catch(error=>{stale=true;throw error});
+              _meta:{...(id ? {"mao/apply":true,"mao/requestId":id} : {}),
+                ...(context?.revision && {"mao/revision":context.revision}),
+                ...(context?.sourceGeneration && {"mao/sourceGeneration":context.sourceGeneration})}})).catch(error=>{stale=true;throw error});
             check(!reply.isError&&Array.isArray(reply.content),"MCP_TOOL_ERROR");
             return reply;
           }});

@@ -80,6 +80,7 @@
 - 验收：`backend/tests/inside-capabilities.test.ts#Inside capability sessions bind the shared Machine runtime lifecycle when configured`
 - 验收：`backend/tests/inside-capabilities.test.ts#resource-only and prompt-only MCP sources keep their independent surfaces`
 - 验收：`backend/tests/inside-capabilities.test.ts#Foreman MRL can independently route resource and prompt surfaces`
+- 验收：`backend/tests/inside-capabilities.test.ts#OpenAPI and GraphQL adapters forward revision and source generation metadata`
 - 验收：`backend/tests/async-portability.test.ts#async business portability remaps business references across a provider boundary`
 
 ### 7.1 活动 Bun 验收
@@ -161,7 +162,7 @@
 | `backend/tests/machine-proof.test.ts` | 对照默认脚本边界的生产求值、调度表和 Lean 证明。设置 `LEAN_EXE` 后另验内核证明及未知效果重试反例 |
 | `backend/tests/lean-runtime.test.ts` | Lean/Elan 工具链默认不下载，显式启用时使用固定版本、平台资产和 SHA-256 清单，未验证的本地副本保持 blocked |
 | `backend/tests/operator-program.test.ts` | 托管脚本接管、自动化声明、断点、限流、失联恢复、连续故障升级与领取权 |
-| `backend/tests/inside-capabilities.test.ts` | Inside 三协议发现、原生 MCP 单次调用、分配、动态撤权、审批和未决效果 |
+| `backend/tests/inside-capabilities.test.ts` | Inside 三协议发现、原生 MCP 单次调用、MCP/OpenAPI/GraphQL revision 与 source generation 传递、分配、动态撤权、审批和未决效果 |
 | `backend/tests/operator-program-delivery.test.ts` | 不依赖 MCU 的实际 CLI 派发、 双控制面下技能独立试用、漏交后修复、拒绝重复执行、Machine 交付、暂停恢复及幂等 |
 | `backend/tests/operator-skills.test.ts` | 工位自存技能、独立运行验证、并发试用与授权分享 |
 | `backend/tests/bun-runtime.test.ts` | 验证启动与前端构建不安装浏览器驱动、驱动按需安装与重试、外置固定版 CloakBrowser 可由 Bun 加载，核对 Web 构建内的许可证和第三方声明。核对根包、前端和全部受管 Harness 的清单、锁定依赖及候选发布文件，防止重新附带 Node 运行程序 |

@@ -17,8 +17,9 @@ export type Action = {
   name:string; description:string; input:Obj; binding?:unknown;
   effectId?:(params:Obj)=>string;
   reconcile?:(params:Obj)=>Promise<unknown>;
-  invoke:(params:Obj,requestId?:string)=>Promise<unknown>
+  invoke:(params:Obj,requestId?:string,context?:InvocationContext)=>Promise<unknown>
 };
+export type InvocationContext = { revision?: string; sourceGeneration?: string };
 export type Resource = {uri:string;name?:string;description?:string;mimeType?:string;[key:string]:unknown};
 export type Prompt = {name:string;description?:string;arguments?:unknown[];[key:string]:unknown};
 export type Provider = {

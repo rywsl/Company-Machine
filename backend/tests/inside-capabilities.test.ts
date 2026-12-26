@@ -201,7 +201,7 @@ test("MCP write request IDs cross the unified catalog into legacy and modern too
     try {
       await catalog.open();
       const entry = catalog.describe("editor.draft", "cli");
-      await catalog.invoke(entry.id, "cli", { id: "A1" }, entry.revision, "approved-write-1");
+      await catalog.invoke(entry.id, "cli", { id: "A1" }, entry.revision, "approved-write-1", { revision: entry.revision, sourceGeneration: "editor-v1" });
       expect(catalog.resources()).toMatchObject([{ uri: "memo://example", source: "editor" }]);
       expect(await catalog.readResource("memo://example")).toMatchObject({ contents: [{ text: "hello" }] });
       expect(catalog.prompts()).toMatchObject([{ name: "summarize", source: "editor" }]);
@@ -211,12 +211,35 @@ test("MCP write request IDs cross the unified catalog into legacy and modern too
       const call = calls.find(item => item.method === "tools/call");
       expect(call?.params?._meta?.["mao/requestId"]).toBe("approved-write-1");
       expect(call?.params?._meta?.["mao/apply"]).toBe(true);
+      expect(call?.params?._meta?.["mao/revision"]).toBe(entry.revision);
+      expect(call?.params?._meta?.["mao/sourceGeneration"]).toBe("editor-v1");
       if (version === "2026-07-28") expect(call?.params?._meta?.["io.modelcontextprotocol/protocolVersion"]).toBe(version);
     } finally {
       await catalog.close();
       server.stop(true);
     }
   }
+});
+
+test("OpenAPI and GraphQL adapters forward revision and source generation metadata", async () => {
+  const api = demo();
+  try {
+    const selected = api.sources.filter(source => source.id === "orders" || source.id === "reports").map(source => ({
+      ...source,
+      allow: Object.fromEntries(Object.entries(source.allow).filter(([name]) => name === "draft")),
+    }));
+    const catalog = await new Catalog(selected).open();
+    try {
+      const open = catalog.describe("orders.draft", "cli");
+      await catalog.invoke(open.id, "cli", { id: "A", body: { title: "sample" } }, open.revision, "openapi-1", { revision: open.revision, sourceGeneration: "orders-v1" });
+      const graph = catalog.describe("reports.draft", "cli");
+      await catalog.invoke(graph.id, "cli", { id: "R" }, graph.revision, "graphql-1", { revision: graph.revision, sourceGeneration: "reports-v1" });
+      const openCall = api.calls.find(call => call.path.endsWith("/draft") && call.method === "POST");
+      const graphCall = api.calls.find(call => call.path === "/graphql" && call.data?.operationName === "MaoOperation");
+      expect(openCall).toMatchObject({ key: "openapi-1", revision: open.revision, generation: "orders-v1" });
+      expect(graphCall).toMatchObject({ key: "graphql-1", revision: graph.revision, generation: "reports-v1" });
+    } finally { await catalog.close(); }
+  } finally { api.close(); }
 });
 
 test("resource-only and prompt-only MCP sources keep their independent surfaces", async () => {

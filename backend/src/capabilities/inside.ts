@@ -351,7 +351,7 @@ export class InsideSession {
     }
     let data: unknown;
     try {
-      data = lookup ? await lookup() : await this.catalog.invoke(item.id, surface, args.input, item.revision, permit);
+      data = lookup ? await lookup() : await this.catalog.invoke(item.id, surface, args.input, item.revision, permit, { revision: item.revision });
       await cancellation();
       if (permit) {
         const saved = await store.db.query("UPDATE capability_effects SET state='returned',result_digest=? WHERE call_id=? AND state IN ('pending','cancel_requested')")

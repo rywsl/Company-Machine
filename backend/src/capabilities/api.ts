@@ -1,4 +1,4 @@
-import {type Obj,type Provider,type Source,Fault,check,parse,schema,own,obj,http,address,textBody,MAX} from "./common";
+import {type Obj,type Provider,type Source,Fault,check,parse,schema,own,obj,http,address,textBody,MAX,type InvocationContext} from "./common";
 
 export async function openapi(s:Source):Promise<Provider>{
   let doc=s.spec;
@@ -53,7 +53,7 @@ export async function openapi(s:Source):Promise<Provider>{
       }
       actions.push({name,description:String(op.summary??op.description??""),input:schema(props,required),
         binding:{method,path,params:[...params],responses:op.responses},
-        async invoke(args,id){
+        async invoke(args,id,context?:InvocationContext){
           let route=path;
           const url=address(s.url!);
           for(const [key,p] of params){
@@ -65,7 +65,7 @@ export async function openapi(s:Source):Promise<Provider>{
             }else url.searchParams.set(key,val);
           }
           url.pathname=url.pathname.replace(/\/$/,"")+route;
-          const resp=await http(s,url,method.toUpperCase(),args.body,id?{"Idempotency-Key":id}:{});
+          const resp=await http(s,url,method.toUpperCase(),args.body,{...(id?{"Idempotency-Key":id}:{}),...(context?.revision?{"Mao-Revision":context.revision}:{}),...(context?.sourceGeneration?{"Mao-Source-Generation":context.sourceGeneration}:{})});
           return resp.status===204?null:parse(await textBody(resp));
         }});
     }
@@ -86,8 +86,8 @@ function variable(t:Obj):[string,Obj]{
   return [t.name,{type:scalar[t.name],nullable:true,...(t.name==="Int"?{minimum:-2147483648,maximum:2147483647}:{})}];
 }
 export async function graphql(s:Source):Promise<Provider>{
-  async function post(query:string,variables:Obj,operationName:string,id?:string){
-    const resp=await http(s,address(s.url!),"POST",{query,variables,operationName},id?{"Idempotency-Key":id}:{});
+  async function post(query:string,variables:Obj,operationName:string,id?:string,context?:InvocationContext){
+    const resp=await http(s,address(s.url!),"POST",{query,variables,operationName},{...(id?{"Idempotency-Key":id}:{}),...(context?.revision?{"Mao-Revision":context.revision}:{}),...(context?.sourceGeneration?{"Mao-Source-Generation":context.sourceGeneration}:{})});
     const raw=parse(await textBody(resp));
     if(raw.errors?.length)throw new Fault(raw.data?"GRAPHQL_PARTIAL":"GRAPHQL_ERROR");
     check(obj(raw.data),"GRAPHQL_RESPONSE");return raw.data;
@@ -117,8 +117,8 @@ export async function graphql(s:Source):Promise<Provider>{
       const parens=(parts:string[])=>parts.length?"("+parts.join(",")+")":"";
       const query=kind+" MaoOperation"+parens(decl)+" { "+name+parens(args)+(selected.length?" { "+selected.join(" ")+" }":"")+" }";
       actions.push({name,description:String(f.description??""),input:schema(props,required),binding:{query,output:f.type,args:f.args},
-        async invoke(input,id){
-          const result=await post(query,input,"MaoOperation",id);
+        async invoke(input,id,context?:InvocationContext){
+          const result=await post(query,input,"MaoOperation",id,context);
           check(own(result,name),"GRAPHQL_RESPONSE");return result[name];
         }});
     }

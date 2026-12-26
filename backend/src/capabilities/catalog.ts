@@ -1,4 +1,4 @@
-import {type Action,type Obj,type Provider,type Source,type Grant,type Resource,type Prompt,type SurfaceRoute,check,own,validate,validateSources,routeSurface,routeAllow} from "./common";
+import {type Action,type Obj,type Provider,type Source,type Grant,type Resource,type Prompt,type SurfaceRoute,type InvocationContext,check,own,validate,validateSources,routeSurface,routeAllow} from "./common";
 import {digestBytes} from "../legacy/foundation";
 import {mcp} from "./mcp";
 import {openapi,graphql} from "./api";
@@ -124,12 +124,12 @@ export class Catalog{
     check(provider.unsubscribeResource,"RESOURCE_UNSUBSCRIBE_UNAVAILABLE");
     return provider.unsubscribeResource(uri);
   }
-  async invoke(id:string,surface:Surface,args:Obj,revision:string,permit?:string) {
+  async invoke(id:string,surface:Surface,args:Obj,revision:string,permit?:string,context?:InvocationContext) {
     const e=this.lookup(id,surface);
     check(e.revision===revision,"STALE_REVISION");
     validate(args,e.action.input);
     check(e.grant.effect==="read"||!!permit,"WRITE_REQUIRES_APPROVAL");
-    return e.action.invoke(args,permit);
+    return e.action.invoke(args,permit,context);
   }
   effectId(id:string,surface:Surface,args:Obj,revision:string) {
     const entry=this.lookup(id,surface);

@@ -18,7 +18,7 @@ export function toolReply(q:Obj){
   if(q.method==="tools/call"){
     const {name,arguments:input}=q.params;
     if(input.id==="fail")return ok({isError:true,content:[{type:"text",text:"test error"}]});
-    const data={source:"inside-mcp",operation:name,id:input.id,revision:7};
+    const data={source:"inside-mcp",operation:name,id:input.id,revision:7,meta:q.params?._meta ?? null};
     return ok({content:[{type:"text",text:JSON.stringify(data)}],structuredContent:data});
   }
   return {id:q.id,jsonrpc:"2.0",error:{code:-32601,message:"Method not found"}};
@@ -48,7 +48,7 @@ export function demo(){
   const host=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     const url=new URL(req.url),path=url.pathname;
     const data=req.method==="POST"?parse(await req.text()):null;
-    const log={path,method:req.method,search:url.search,data,key:req.headers.get("Idempotency-Key")};
+    const log={path,method:req.method,search:url.search,data,key:req.headers.get("Idempotency-Key"),revision:req.headers.get("Mao-Revision"),generation:req.headers.get("Mao-Source-Generation")};
     calls.push(log);
     if(path==="/mcp"||path==="/events"){
       if(req.method==="DELETE")return new Response(null,{status:204});
