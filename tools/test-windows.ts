@@ -1,6 +1,29 @@
 type TestProcessOptions = { windowsHide?: boolean; [key: string]: unknown };
 type TestCommand = string[] | { cmd: string[]; windowsHide?: boolean; [key: string]: unknown };
 
+const testWindowGuardPath = import.meta.path;
+
+function isBunExecutable(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const normalized = value.replaceAll("\\", "/").toLowerCase();
+  return normalized === process.execPath.replaceAll("\\", "/").toLowerCase()
+    || normalized.endsWith("/bun") || normalized.endsWith("/bun.exe");
+}
+
+/**
+ * Test helpers frequently start another Bun process. That child does not
+ * inherit this module's monkey patch unless we explicitly preload it. Keep
+ * the guard in the child so nested worker launches cannot flash a console
+ * window and then disappear before the parent test observes them.
+ */
+function withChildWindowGuard(command: TestCommand): TestCommand {
+  const argv = Array.isArray(command) ? command : command.cmd;
+  if (!isBunExecutable(argv[0])) return command;
+  if (argv.some((value) => value === testWindowGuardPath)) return command;
+  const guarded = [argv[0]!, "--preload", testWindowGuardPath, ...argv.slice(1)];
+  return Array.isArray(command) ? guarded : { ...command, cmd: guarded };
+}
+
 function hideUnlessVisibleFixture(command: TestCommand, platform = process.platform): boolean {
   // Native fixtures may create their own top-level GUI window, but their
   // console host is still test infrastructure and must remain hidden.
@@ -72,20 +95,23 @@ function unhiddenCrossDeskFixtureCalls(source: string): string[] {
 
 const spawn = Bun.spawn.bind(Bun) as (...args: unknown[]) => ReturnType<typeof Bun.spawn>;
 Bun.spawn = ((command: TestCommand, options?: TestProcessOptions) => {
-  if (!hideUnlessVisibleFixture(command)) return spawn(command, options);
+  const guardedCommand = withChildWindowGuard(command);
+  if (!hideUnlessVisibleFixture(command)) return spawn(guardedCommand, options);
   rejectVisibleConsole(Array.isArray(command) ? options : command, "win32");
-  if (Array.isArray(command)) return spawn(command, withHiddenConsole(options));
-  return spawn({ ...command, windowsHide: true });
+  if (Array.isArray(guardedCommand)) return spawn(guardedCommand, withHiddenConsole(options));
+  return spawn({ ...guardedCommand, windowsHide: true });
 }) as typeof Bun.spawn;
 
 const spawnSync = Bun.spawnSync.bind(Bun) as (...args: unknown[]) => ReturnType<typeof Bun.spawnSync>;
 Bun.spawnSync = ((command: TestCommand, options?: TestProcessOptions) => {
-  if (!hideUnlessVisibleFixture(command)) return spawnSync(command, options);
+  const guardedCommand = withChildWindowGuard(command);
+  if (!hideUnlessVisibleFixture(command)) return spawnSync(guardedCommand, options);
   rejectVisibleConsole(Array.isArray(command) ? options : command, "win32");
-  if (Array.isArray(command)) return spawnSync(command, withHiddenConsole(options));
-  return spawnSync({ ...command, windowsHide: true });
+  if (Array.isArray(guardedCommand)) return spawnSync(guardedCommand, withHiddenConsole(options));
+  return spawnSync({ ...guardedCommand, windowsHide: true });
 }) as typeof Bun.spawnSync;
 
 export const testProcessWindowPolicy = {
   hideUnlessVisibleFixture, withHiddenConsole, rejectVisibleConsole, unhiddenChildProcessCalls, unhiddenCrossDeskFixtureCalls,
+  withChildWindowGuard,
 };

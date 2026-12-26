@@ -21,6 +21,21 @@ test("Windows test processes hide console windows including CrossDesk fixtures",
   }
 });
 
+test("nested Bun test helpers inherit the hidden-console guard", () => {
+  const command = testProcessWindowPolicy.withChildWindowGuard([
+    process.execPath,
+    "--no-env-file",
+    "tools/execution-node.ts",
+    "check",
+    "https://manager.invalid",
+  ]) as string[];
+  expect(command[0]).toBe(process.execPath);
+  expect(command.slice(1, 3)).toEqual(["--preload", expect.any(String)]);
+  expect(command.at(-1)).toBe("https://manager.invalid");
+  expect(testProcessWindowPolicy.withChildWindowGuard(command)).toEqual(command);
+  expect(testProcessWindowPolicy.withChildWindowGuard(["git", "status"])).toEqual(["git", "status"]);
+});
+
 test("test sources cannot spawn Node child processes without an explicit hidden-console option", () => {
   const root = resolve(import.meta.dir, "../..");
   const files: string[] = [];
