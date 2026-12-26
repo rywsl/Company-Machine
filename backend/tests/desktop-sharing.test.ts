@@ -117,6 +117,37 @@ test("desktop relay rejects an old clustered connection epoch after gateway repl
   await expect(hub.relay({desktopId:"node-a",op:"capture",generation:"win",connectionEpoch:2})).resolves.toMatchObject({generation:"win"});
 });
 
+test("relay credential rotation retires clustered write leases and advances the connection epoch", async()=>{
+  const clock = new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const registry = new CrossDeskDeviceRegistry(":memory:", clock);
+  try {
+    const registration = registry.register(
+      registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-27T00:00:00Z"}).token,
+      {platform:"linux",arch:"x64"},
+    );
+    const device = registration.device;
+    const first = registry.upsertDesktopProjection(device.deviceId, {
+      nodeId:"node-a", machineId:"machine-a", surfaceId:"desktop-a", title:"Linux",
+      platform:"linux", endpoint:"https://node.example.invalid/relay", token:"relay-one",
+    });
+    const lease = registry.acquireDesktopLease(device.deviceId, {
+      machineId:"machine-a", surfaceId:"desktop-a", holderId:"human-a", kind:"human",
+    });
+    const second = registry.upsertDesktopProjection(device.deviceId, {
+      nodeId:"node-a", machineId:"machine-a", surfaceId:"desktop-a", title:"Linux",
+      platform:"linux", endpoint:"https://node.example.invalid/relay", token:"relay-two",
+    });
+    expect(first.connectionEpoch).toBe(1);
+    expect(second.connectionEpoch).toBe(2);
+    expect(() => registry.renewDesktopLease(device.deviceId, {
+      machineId:"machine-a", surfaceId:"desktop-a", holderId:"human-a", epoch:lease.lease.epoch,
+      token:lease.token,
+    })).toThrow("失效");
+  } finally {
+    registry.close();
+  }
+});
+
 test("clustered desktop relay acquires and releases the durable human lease", async()=>{
   const clock = new FakeClock(new Date("2026-12-26T00:00:00Z"));
   const registry = new CrossDeskDeviceRegistry(":memory:", clock);
