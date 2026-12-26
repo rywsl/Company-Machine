@@ -22,9 +22,10 @@
 
 1. 同一 requestId 只能绑定同一输入、surface 和 revision。冲突拒绝。
 2. 并发 claim 只有一个执行者可以进入 leased 状态，竞争失败返回可分类的租约错误。
-3. invoke 失败会进入 unknown 并保留恢复边界。结果产生但回执提交失败时返回 `MCP2CLI_COMMIT_FAILED`，不得伪装成传输失败。
-4. 过期租约进入 unknown。重复执行未知效果前必须先 reconcile。
-5. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序、对账人和证据摘要绑定，以及独立外部应用进程的 CrossDesk 配置到应用 MCP 闭环和丢回复后的 evidence/reconcile。
+3. claim 在发现当前租约已过期时，会在同一事务中将旧租约标记为 expired、将仍处于 leased 的操作转为 unknown 并记录 expired 事件，然后按新的 epoch 建立租约。这样即使周期性 expire 尚未运行，也不会留下隐藏的旧租约阻塞。状态事件顺序为 created、claimed、expired、claimed。
+4. invoke 失败会进入 unknown 并保留恢复边界。结果产生但回执提交失败时返回 `MCP2CLI_COMMIT_FAILED`，不得伪装成传输失败。
+5. 过期租约进入 unknown。重复执行未知效果前必须先 reconcile。late-claim 只关闭租约边界并重新领取，不会自动重放外部效果，旧执行者的回执仍会因 epoch/lease fencing 被拒绝。
+6. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序、对账人和证据摘要绑定，以及独立外部应用进程的 CrossDesk 配置到应用 MCP 闭环和丢回复后的 evidence/reconcile。
 
 ## 6. 错误
 

@@ -143,3 +143,17 @@ test("mcp2cli recovery sweeps provisional leases atomically", async () => {
     expect(await ledger.recover("2026-12-26T12:00:06.000Z")).toEqual([]);
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("a late claimant closes an expired active lease before reclaiming the request", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    await ledger.begin({ requestId: "req-late-claim", sourceId: "inside", actionId: "inside.write", surface: "native", revision: "rev-1", input: { id: "A" } });
+    const first = await ledger.claim("req-late-claim", "worker-a", 1, "2026-12-26T12:00:00.000Z");
+    const second = await ledger.claim("req-late-claim", "worker-b", 30, "2026-12-26T12:00:02.000Z");
+    expect(second.owner).toBe("worker-b");
+    expect(second.epoch).toBe(first.epoch + 1);
+    expect((await ledger.get("req-late-claim"))?.state).toBe("leased");
+    expect((await ledger.events("req-late-claim")).map(event => event.kind)).toEqual(["created", "claimed", "expired", "claimed"]);
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});

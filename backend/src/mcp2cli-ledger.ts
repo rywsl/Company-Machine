@@ -200,14 +200,24 @@ export class Mcp2CliLedger {
   private async claimTx(requestId: string, owner: string, leaseSeconds = 30, now?: string, db: Database = this.db): Promise<Lease> {
     identifier(requestId, "requestId"); identifier(owner, "owner");
     if (!Number.isFinite(leaseSeconds) || leaseSeconds <= 0 || leaseSeconds > 86400) throw new FactoryError("MCP2CLI_LEASE_INVALID", "租约时长无效");
-    const at = this.now(now), current = await this.operation(requestId, db);
+    const at = this.now(now), initial = await this.operation(requestId, db);
+    let current = initial;
     if (!current) throw new FactoryError("MCP2CLI_OPERATION_NOT_FOUND", "操作台账不存在", { requestId });
     const existing = current.lease_id ? await this.lease(current.lease_id, db) : null;
     if (existing?.status === "active" && Date.parse(existing.expires_at) > Date.parse(at)) {
       if (existing.owner === owner) return { leaseId: existing.lease_id, requestId, owner, epoch: existing.epoch, expiresAt: existing.expires_at, heartbeatAt: existing.heartbeat_at };
       throw new FactoryError("MCP2CLI_LEASE_HELD", "操作已被其他执行者领取", { requestId });
     }
-    if (existing?.status === "active") await run(db, "UPDATE mcp2cli_leases SET status='expired' WHERE lease_id=? AND status='active'", existing.lease_id);
+    if (existing?.status === "active") {
+      await run(db, "UPDATE mcp2cli_leases SET status='expired',heartbeat_at=? WHERE lease_id=? AND status='active'", at, existing.lease_id);
+      // A claimant may arrive before the periodic expiry sweeper. Close the
+      // stale lease here so the request can move into the explicit unknown
+      // state and be reclaimed under a fresh epoch without a hidden deadlock.
+      await run(db, "UPDATE mcp2cli_operations SET state='unknown',lease_id=NULL,error_code='LEASE_EXPIRED',updated_at=? WHERE request_id=? AND state='leased' AND lease_epoch=?", at, requestId, existing.epoch);
+      await this.event(requestId, "expired", { leaseId: existing.lease_id, epoch: existing.epoch }, at, db);
+      current = await this.operation(requestId, db);
+      if (!current) throw new FactoryError("MCP2CLI_OPERATION_NOT_FOUND", "操作台账不存在", { requestId });
+    }
     const epoch = current.lease_epoch + 1, leaseId = randomUuid(), expiresAt = new Date(Date.parse(at) + leaseSeconds * 1000).toISOString();
     try {
       await run(db, "INSERT INTO mcp2cli_leases(lease_id,request_id,owner,epoch,status,expires_at,heartbeat_at,created_at) VALUES (?,?,?,?,?,?,?,?)", leaseId, requestId, owner, epoch, "provisional", expiresAt, at, at);
