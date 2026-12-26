@@ -98,16 +98,27 @@ export class InductiveKernel {
   }
 
   add(declaration: InductiveDeclaration): void {
+    this.addMutual([declaration]);
+  }
+
+  addMutual(declarations: InductiveDeclaration[]): void {
+    if (!declarations.length) error("MRL-IND-DECL", "inductive declaration group is empty");
+    const groupNames = new Set<string>();
+    const knownNames = new Set([...this.declarations.keys(), ...declarations.map(item => item.name)]);
+    const constructorNames = new Set(this.constructors.keys());
+    for (const declaration of declarations) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(declaration.name) || !declaration.constructors.length) {
       error("MRL-IND-DECL", `invalid inductive declaration ${declaration.name}`);
     }
-    if (this.declarations.has(declaration.name)) error("MRL-IND-DUP", `duplicate inductive ${declaration.name}`);
+    if (this.declarations.has(declaration.name) || groupNames.has(declaration.name)) error("MRL-IND-DUP", `duplicate inductive ${declaration.name}`);
+    groupNames.add(declaration.name);
     const names = new Set<string>();
     for (const item of declaration.constructors) {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(item.name) || names.has(item.name) || this.constructors.has(item.name)) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(item.name) || names.has(item.name) || constructorNames.has(item.name)) {
         error("MRL-IND-DUP", `duplicate constructor ${item.name}`);
       }
       names.add(item.name);
+      constructorNames.add(item.name);
       const fieldNames = new Set<string>();
       for (const field of item.fields) {
         if (field.name !== undefined) {
@@ -116,22 +127,24 @@ export class InductiveKernel {
           }
           fieldNames.add(field.name);
         }
-        this.validateField(field, declaration.name);
+        this.validateField(field, declaration.name, knownNames);
       }
     }
-    this.declarations.set(declaration.name, declaration);
-    for (const item of declaration.constructors) this.constructors.set(item.name, { declaration, constructor: item });
+    }
+    for (const declaration of declarations) {
+      this.declarations.set(declaration.name, declaration);
+      for (const item of declaration.constructors) this.constructors.set(item.name, { declaration, constructor: item });
+    }
   }
 
-  private validateField(field: InductiveField, owner: string): void {
+  private validateField(field: InductiveField, owner: string, knownNames = new Set([...this.declarations.keys(), owner])): void {
     if (!field || typeof field !== "object" || !field.type || typeof field.type !== "object") {
       error("MRL-IND-FIELD", `field of ${owner} has no valid type declaration`);
     }
     const globals = new Map(dependentPrelude);
-    for (const name of this.declarations.keys()) globals.set(name, sort(0));
-    globals.set(owner, sort(0));
+    for (const name of knownNames) globals.set(name, sort(0));
     try {
-      this.validateFieldShape(field.type, new Set(), owner);
+      this.validateFieldShape(field.type, new Set(), owner, knownNames);
       const inferred = normalizeDependent(inferDependentType(field.type, new Map(), globals));
       if (inferred.kind !== "sort") error("MRL-IND-FIELD", `field of ${owner} is not a type expression`);
     } catch (cause) {
@@ -141,9 +154,9 @@ export class InductiveKernel {
     }
   }
 
-  private validateFieldShape(term: DTerm, bound: Set<string>, owner: string): void {
+  private validateFieldShape(term: DTerm, bound: Set<string>, owner: string, knownNames: Set<string>): void {
     if (term.kind === "var") {
-      if (!bound.has(term.name) && !this.declarations.has(term.name) && term.name !== owner && !dependentPrelude.has(term.name)) {
+      if (!bound.has(term.name) && !knownNames.has(term.name) && !dependentPrelude.has(term.name)) {
         error("MRL-IND-FIELD", `field of ${owner} references unknown type ${term.name}`);
       }
       return;
@@ -153,19 +166,19 @@ export class InductiveKernel {
       return;
     }
     if (term.kind === "pi" || term.kind === "lam") {
-      this.validateFieldShape(term.paramType, bound, owner);
+      this.validateFieldShape(term.paramType, bound, owner, knownNames);
       const nested = new Set(bound);
       nested.add(term.param);
-      this.validateFieldShape(term.body, nested, owner);
+      this.validateFieldShape(term.body, nested, owner, knownNames);
       return;
     }
     if (term.kind === "app") {
-      this.validateFieldShape(term.fn, bound, owner);
-      this.validateFieldShape(term.arg, bound, owner);
+      this.validateFieldShape(term.fn, bound, owner, knownNames);
+      this.validateFieldShape(term.arg, bound, owner, knownNames);
       return;
     }
-    this.validateFieldShape(term.term, bound, owner);
-    this.validateFieldShape(term.type, bound, owner);
+    this.validateFieldShape(term.term, bound, owner, knownNames);
+    this.validateFieldShape(term.type, bound, owner, knownNames);
   }
 
   declaration(name: string): InductiveDeclaration | undefined { return this.declarations.get(name); }

@@ -119,6 +119,20 @@ test("inductive declarations reject unknown and non-type field declarations", ()
   }]))).toBe("MRL-IND-FIELD");
 });
 
+test("mutual inductive declarations resolve cross-group fields atomically", () => {
+  const kernel = new InductiveKernel();
+  kernel.addMutual([
+    { name: "Even", constructors: [{ name: "evenZero", fields: [] }, { name: "evenNext", fields: [{ name: "odd", type: { kind: "var", name: "Odd" } }] }] },
+    { name: "Odd", constructors: [{ name: "oddNext", fields: [{ name: "even", type: { kind: "var", name: "Even" } }] }] },
+  ]);
+  expect(kernel.infer({ kind: "ctor", name: "evenZero", args: [] })).toEqual({ kind: "var", name: "Even" });
+  expect(kernel.infer({ kind: "ctor", name: "oddNext", args: [{ kind: "ctor", name: "evenZero", args: [] }] })).toEqual({ kind: "var", name: "Odd" });
+  expect(() => new InductiveKernel().addMutual([
+    { name: "MutualA", constructors: [{ name: "a", fields: [] }] },
+    { name: "MutualA", constructors: [{ name: "b", fields: [] }] },
+  ])).toThrow(/duplicate inductive/);
+});
+
 test("match and induction use nested bounded pattern coverage", () => {
   const optionBool: InductiveDeclaration = {
     name: "OptionBool",

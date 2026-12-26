@@ -148,3 +148,10 @@ the constructor pattern. Direct recursive fields receive an induction
 hypothesis at the same instantiated motive. This remains a small dependent
 elimination slice. It does not infer motives, support indexed families,
 generate general recursors, or provide Lean4 dependent eliminator semantics.
+
+`InductiveKernel.addMutual` registers a mutually recursive group atomically.
+Constructor field types may refer to any declaration in the same group, and
+cross-group constructor applications are type checked after registration. This
+stage only closes declaration and constructor typing. It does not generate
+mutual recursors, infer recursive induction hypotheses for other group members,
+or provide Lean4's positivity and termination checker.
