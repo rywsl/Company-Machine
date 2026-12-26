@@ -218,6 +218,46 @@ test("MCP write request IDs cross the unified catalog into legacy and modern too
   }
 });
 
+test("resource-only and prompt-only MCP sources keep their independent surfaces", async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const body = await request.json().catch(() => ({})) as any;
+    const reply = (result: any) => Response.json({ id: body.id, jsonrpc: "2.0", result }, {
+      headers: { "mcp-session-id": "resources-only" },
+    });
+    if (body.method === "initialize") return reply({ protocolVersion: "2025-11-25", capabilities: {
+      tools: {}, resources: { subscribe: true }, prompts: {},
+    } });
+    if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+    if (body.method === "tools/list") return reply({ tools: [] });
+    if (body.method === "resources/list") return reply({ resources: [{ uri: "memo://only", name: "only" }] });
+    if (body.method === "resources/read") return reply({ contents: [{ uri: body.params.uri, text: "resource-only" }] });
+    if (body.method === "resources/subscribe" || body.method === "resources/unsubscribe") return reply({});
+    if (body.method === "prompts/list") return reply({ prompts: [{ name: "summarize", description: "summarize" }] });
+    if (body.method === "prompts/get") return reply({ messages: [{ role: "user", content: { type: "text", text: "prompt-only" } }] });
+    return new Response(null, { status: 404 });
+  }});
+  const source = { id: "knowledge", machine: "design.app", protocol: "mcp" as const,
+    url: `http://127.0.0.1:${server.port}/mcp`, allow: {},
+    surfaces: { resources: "native" as const, prompts: "cli" as const } };
+  const catalog = new Catalog([source]);
+  try {
+    await catalog.open();
+    expect(catalog.list("native")).toEqual([]);
+    expect(catalog.list("cli")).toEqual([]);
+    expect(catalog.resources("native")).toMatchObject([{ uri: "memo://only", source: "knowledge" }]);
+    expect(catalog.resources("cli")).toEqual([]);
+    expect(catalog.prompts("cli")).toMatchObject([{ name: "summarize", source: "knowledge" }]);
+    expect(catalog.prompts("native")).toEqual([]);
+    expect(await catalog.readResource("memo://only", "native")).toMatchObject({ contents: [{ text: "resource-only" }] });
+    expect(() => catalog.readResource("memo://only", "cli")).toThrow("RESOURCE_NOT_FOUND");
+    expect(await catalog.getPrompt("summarize", {}, "cli")).toMatchObject({ messages: [{ content: { text: "prompt-only" } }] });
+    expect(() => catalog.getPrompt("summarize", {}, "native")).toThrow("PROMPT_NOT_FOUND");
+  } finally {
+    await catalog.close();
+    server.stop(true);
+  }
+});
+
 test("Inside MCP processes cancellation notifications while a tool call is pending", { timeout: 15_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-inside-cancel-"));
   const contract = join(root, "contract");
@@ -290,6 +330,19 @@ test("Foreman MRL projects only the assigned unit and rejects ambiguous, unbound
   expect(()=>foremanProjection({mrl:source+'\nsurface("a","design","read","cli").'},"a")).toThrow("AMBIGUOUS_PROJECTION");
   expect(()=>foremanProjection({mrl:source.repeat(300)},"a")).toThrow();
   expect(()=>foremanProjection({mrl:source+'invalid('},"a")).toThrow();
+});
+
+test("Foreman MRL can independently route resource and prompt surfaces", () => {
+  const source = `module routing.
+    @input rel unit(id: string).
+    rel route(work: string, source: string, tool: string, surface: string).
+    rel proposal(provider: string, tool: string, surface: string).
+    route("a", "knowledge", "resource:memo", "native").
+    route("a", "knowledge", "prompt:summarize", "cli").
+    proposal(S, T, R) :- unit(U), route(U, S, T, R).`;
+  expect(foremanProjection({mrl: source}, "a")).toEqual({
+    resources: { knowledge: "native" }, prompts: { knowledge: "cli" },
+  });
 });
 
 import { applicationContract, type ApplicationRecipe } from "../src/capabilities/application";

@@ -4,6 +4,9 @@ export type Obj = Record<string,any>;
 export type Grant = {effect:"read"|"write"; surface:"native"|"cli"; fields?:string[]};
 export type Source = {
   id:string; machine:string; protocol:"mcp"|"openapi"|"graphql";
+  /** Resource and prompt surfaces are independently granted from tools. This
+   * permits a trusted MCP source with no actions at all. */
+  surfaces?:{resources?:"native"|"cli";prompts?:"native"|"cli"};
   application?:{mode:"custom";template:"crossdesk_app_mcp";recipeRef:string;revision:string};
   url?:string; spec?:string|Obj; argv?:string[]; authorization?:()=>Promise<string>;
   version?:"2025-11-25"|"2026-07-28"; allow:Record<string,Grant>;
@@ -61,6 +64,11 @@ export function validateSources(list:Source[]){
     ids.add(s.id);
     check(!["mao","mcu","crossdesk","operator","browser","machine","desktop","a2a","tool"].includes(s.id),"SYSTEM_NAMESPACE");
     check(["mcp","openapi","graphql"].includes(s.protocol)&&obj(s.allow),"BAD_SOURCE");
+    if (s.surfaces !== undefined) {
+      check(s.protocol === "mcp" && obj(s.surfaces),"BAD_SOURCE");
+      check(s.surfaces.resources === undefined || ["native","cli"].includes(s.surfaces.resources),"BAD_SURFACE");
+      check(s.surfaces.prompts === undefined || ["native","cli"].includes(s.surfaces.prompts),"BAD_SURFACE");
+    }
     for(const [name,g] of Object.entries(s.allow)){
       check(safeName(name)&&obj(g)&&["read","write"].includes(g.effect)&&["native","cli"].includes(g.surface),"BAD_GRANT");
     }
@@ -71,6 +79,7 @@ export function validateSources(list:Source[]){
     else address(s.url!);
     if(s.authorization) check(typeof s.authorization==="function","BAD_AUTH_REF");
     if(s.version) check(["2025-11-25","2026-07-28"].includes(s.version),"BAD_MCP_VERSION");
+    check(Object.keys(s.allow).length>0 || s.surfaces?.resources !== undefined || s.surfaces?.prompts !== undefined,"EMPTY_SOURCE");
   }
 }
 export async function timed<T>(p:Promise<T>,ms=8000):Promise<T>{

@@ -92,7 +92,7 @@
 
 [应用决策证明](../mrl/machine/Application.lean) 对 80 组合法帧证明配置条件、生产条件、未决效果禁重发和期限范围。决策时间为上限参数，外部程序实时时限、宿主证明来源、用户选择及实际业务回执仍须独立验证。带 lookup 配方的写入按业务、目标、动作和效果键原子保留，审批号单独防重。仅匹配原尝试、工具修订、输入摘要、目标身份及已生效回执的只读核对可结束 pending。无证据或明确未生效时保留待核对，当前不自动重试写入。
 
-Inside 能力独立于 MCU。宿主的 `capabilities/inside.json` 绑定业务、Operator、主 Machine 和源码修订，声明批准的工具及效果。Operator 元数据 `capabilityPlan` 可按名称分配 native 或 cli，或提供只产生 `proposal(provider,tool,route)` 的 MRL 规则。未列出的工具不可用。外部接口不能声明系统命名空间。服务启动参数和地址留在宿主。缺少已要求的原生入口时拒绝派发，受限远端 Harness 暂不装配。
+Inside 能力独立于 MCU。宿主的 `capabilities/inside.json` 绑定业务、Operator、主 Machine 和源码修订，声明批准的工具及效果。MCP source 可以用 `surfaces.resources` 或 `surfaces.prompts` 独立授权，即使 `allow` 为空。Operator 元数据 `capabilityPlan` 可按名称分配 native 或 cli，或提供只产生 `proposal(provider,tool,route)` 的 MRL 规则。MRL 中 `resource:<name>` 和 `prompt:<name>` proposal 分别投影到 source 的资源和提示词 surface。未列出的工具、资源 source 或提示词 source 不可用。外部接口不能声明系统命名空间。服务启动参数和地址留在宿主。缺少已要求的原生入口时拒绝派发，受限远端 Harness 暂不装配。
 
 本机 ACP 会话使用当前工位邮箱上的 stdio MCP 桥，直接注册工具名。CLI 和独立脚本使用平台目录内的 `mcp2cli.mjs`。只配置 Inside 时不启动桌面服务。已装配感知运行时的 ACP 会话原生提供观察、执行、等待和中断，其余操作按需通过命令访问。MCP resources 与 prompts 通过同一 Inside 授权目录读取，支持 resources/list、resources/read、resources/subscribe、resources/unsubscribe、prompts/list 和 prompts/get。收到 tools、resources 或 prompts 的目录变更通知后，旧目录会失效并要求重新发现。原有感知授权和唤醒校验继续有效。
 

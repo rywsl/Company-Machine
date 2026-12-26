@@ -20,7 +20,9 @@ export class Catalog{
     try{
       for(const s of this.sources){
         const grants=Object.entries(s.allow).filter(([,g])=>!only||g.surface===only);
-        if(!grants.length)continue;
+        const surfaceResources = s.surfaces?.resources === only || s.surfaces?.resources !== undefined && only === undefined;
+        const surfacePrompts = s.surfaces?.prompts === only || s.surfaces?.prompts !== undefined && only === undefined;
+        if(!grants.length && !surfaceResources && !surfacePrompts)continue;
         const projection={...s,allow:Object.fromEntries(grants)};
         const provider=await this.load(projection);
         this.active.push({source:s,provider});
@@ -28,7 +30,7 @@ export class Catalog{
           if(!own(projection.allow,a.name))continue;
           const grant=projection.allow[a.name],id=s.id+"."+a.name;
           check(!this.entries.has(id),"DUPLICATE_ACTION",id);
-          const revision=digest([id,s.machine,s.protocol,s.url,s.argv,grant,a.input,a.binding]);
+          const revision=digest([id,s.machine,s.protocol,s.url,s.argv,s.surfaces,grant,a.input,a.binding]);
           this.entries.set(id,{id,source:s,grant,action:a,revision});
         }
         for(const [name] of grants)check(this.entries.has(s.id+"."+name),"GRANT_NOT_FOUND",s.id+"."+name);
@@ -59,39 +61,45 @@ export class Catalog{
         _meta:{"mao/revision":info.revision}};
     });
   }
-  resources():Resource[] {
-    return this.active.flatMap(({source,provider}) => (provider.resources??[]).map(resource => ({...resource,source:source.id})));
+  resources(surface?:Surface):Resource[] {
+    return this.active.flatMap(({source,provider}) => (source.surfaces?.resources === surface || surface === undefined && source.surfaces?.resources !== undefined)
+      ? (provider.resources??[]).map(resource => ({...resource,source:source.id})) : []);
   }
-  prompts():Prompt[] {
-    return this.active.flatMap(({source,provider}) => (provider.prompts??[]).map(prompt => ({...prompt,source:source.id})));
+  prompts(surface?:Surface):Prompt[] {
+    return this.active.flatMap(({source,provider}) => (source.surfaces?.prompts === surface || surface === undefined && source.surfaces?.prompts !== undefined)
+      ? (provider.prompts??[]).map(prompt => ({...prompt,source:source.id})) : []);
   }
-  private resourceProvider(uri:string) {
-    const matches=this.active.filter(({provider}) => provider.resources?.some(resource => resource.uri===uri));
+  private resourceProvider(uri:string,surface?:Surface) {
+    const matches=this.active.filter(({source,provider}) =>
+      (surface === undefined || source.surfaces?.resources === surface) &&
+      provider.resources?.some(resource => resource.uri===uri));
     check(matches.length===1,"RESOURCE_NOT_FOUND");
     return matches[0].provider;
   }
-  private promptProvider(name:string) {
-    const matches=this.active.filter(({provider}) => provider.prompts?.some(prompt => prompt.name===name));
+  private promptProvider(name:string,surface?:Surface) {
+    const matches=this.active.filter(({source,provider}) =>
+      (surface === undefined || source.surfaces?.prompts === surface) &&
+      provider.prompts?.some(prompt => prompt.name===name));
     check(matches.length===1,"PROMPT_NOT_FOUND");
     return matches[0].provider;
   }
-  readResource(uri:string) {
-    const provider=this.resourceProvider(uri);
+  readResource(uri:string,surface?:Surface) {
+    const provider=this.resourceProvider(uri,surface);
     check(provider.readResource,"RESOURCE_READ_UNAVAILABLE");
     return provider.readResource(uri);
   }
-  getPrompt(name:string,args:Obj={}) {
-    const provider=this.promptProvider(name);
+  getPrompt(name:string,args:Obj={},surface?:Surface) {
+    const provider=this.promptProvider(name,surface);
     check(provider.getPrompt,"PROMPT_GET_UNAVAILABLE");
     return provider.getPrompt(name,args);
   }
-  subscribeResource(uri:string) {
-    const provider=this.resourceProvider(uri);
+  subscribeResource(uri:string,surface?:Surface) {
+    const provider=this.resourceProvider(uri,surface);
     check(provider.subscribeResource,"RESOURCE_SUBSCRIBE_UNAVAILABLE");
     return provider.subscribeResource(uri);
   }
-  unsubscribeResource(uri:string) {
-    const provider=this.resourceProvider(uri);
+  unsubscribeResource(uri:string,surface?:Surface) {
+    const provider=this.resourceProvider(uri,surface);
     check(provider.unsubscribeResource,"RESOURCE_UNSUBSCRIBE_UNAVAILABLE");
     return provider.unsubscribeResource(uri);
   }

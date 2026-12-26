@@ -51,13 +51,27 @@ export function foremanProjection(raw: Obj, unit: string): Obj {
     check(!program.warnings.length, "CAPABILITY_PLAN_INVALID");
     const rows = program.evaluate({unit:[[unit]]}, 4096).rowsOf("proposal");
     check(rows.length > 0 && rows.length <= 256, "CAPABILITY_PLAN_INVALID");
+    const resources: Obj = Object.create(null);
+    const prompts: Obj = Object.create(null);
     for (const row of rows) {
       const [source, tool, surface] = row;
       check(row.length === 3 && typeof source === "string" && /^[a-z][a-z0-9_-]{0,20}$/.test(source)
         && typeof tool === "string" && (surface === "native" || surface === "cli"), "CAPABILITY_PLAN_INVALID");
-      check(!own(result, source+"."+tool), "AMBIGUOUS_PROJECTION");
-      result[source+"."+tool] = surface;
+      const resource = tool.match(/^resource:(.+)$/);
+      const prompt = tool.match(/^prompt:(.+)$/);
+      if (resource) {
+        check(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(resource[1]) && !own(resources, source), "AMBIGUOUS_PROJECTION");
+        resources[source] = surface;
+      } else if (prompt) {
+        check(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(prompt[1]) && !own(prompts, source), "AMBIGUOUS_PROJECTION");
+        prompts[source] = surface;
+      } else {
+        check(!own(result, source+"."+tool), "AMBIGUOUS_PROJECTION");
+        result[source+"."+tool] = surface;
+      }
     }
+    if (Object.keys(resources).length) result.resources = resources;
+    if (Object.keys(prompts).length) result.prompts = prompts;
   } catch (error) {
     if (error instanceof Fault) throw error;
     throw denied("CAPABILITY_PLAN_INVALID");
@@ -66,8 +80,21 @@ export function foremanProjection(raw: Obj, unit: string): Obj {
 }
 
 function projection(binding: Binding, plan: Obj, native: boolean) {
-  const selected = new Set(Object.keys(plan));
-  check(selected.size > 0 && selected.size <= 256, "CAPABILITY_PLAN_INVALID");
+  const resourcesPlan = obj(plan.resources) ? plan.resources as Obj : {};
+  const promptsPlan = obj(plan.prompts) ? plan.prompts as Obj : {};
+  for (const [kind, value] of [["resources", resourcesPlan], ["prompts", promptsPlan]] as const) {
+    check(!own(plan, kind) || obj(value), "CAPABILITY_PLAN_INVALID");
+    for (const surface of Object.values(value)) {
+      check(surface === "cli" || surface === "native", "CAPABILITY_PLAN_INVALID");
+      check(surface !== "native" || native, "NATIVE_MCP_REQUIRED");
+    }
+  }
+  const selected = new Set(Object.keys(plan).filter(key => key !== "resources" && key !== "prompts"));
+  const selectedSurfaces = new Set([
+    ...Object.keys(resourcesPlan).map(source => "resource:" + source),
+    ...Object.keys(promptsPlan).map(source => "prompt:" + source),
+  ]);
+  check(selected.size + selectedSurfaces.size > 0 && selected.size + selectedSurfaces.size <= 256, "CAPABILITY_PLAN_INVALID");
   const sources: Source[] = [];
   for (const item of binding.sources) {
     check(item.machine === binding.machineId && obj(item.allow) && !own(item, "bearerEnv") && !own(item, "authorization"), "BAD_SOURCE");
@@ -81,9 +108,17 @@ function projection(binding: Binding, plan: Obj, native: boolean) {
       check(surface !== "native" || native, "NATIVE_MCP_REQUIRED");
       allow[name] = { ...grant, surface };
     }
-    if (Object.keys(allow).length) sources.push({ ...item, allow });
+    const resources = resourcesPlan[item.id];
+    const prompts = promptsPlan[item.id];
+    if (resources) selectedSurfaces.delete("resource:" + item.id);
+    if (prompts) selectedSurfaces.delete("prompt:" + item.id);
+    const surfaces = (resources || prompts) ? {
+      ...(resources && { resources }), ...(prompts && { prompts }),
+    } as Source["surfaces"] : undefined;
+    if (Object.keys(allow).length || surfaces) sources.push({ ...item, allow, ...(surfaces && { surfaces }) });
   }
   check(selected.size === 0, "ACTION_NOT_AVAILABLE");
+  check(selectedSurfaces.size === 0, "ACTION_NOT_AVAILABLE");
   return sources;
 }
 
@@ -207,13 +242,13 @@ export class InsideSession {
     await verify(this.options, this.revision);
     const surface = args.surface;
     check(surface === "cli" || surface === "native" && !script && this.options.native && args.channel === this.channel, "ACTION_NOT_AVAILABLE");
-    if (op === "capability.resource.list") return this.catalog.resources();
-    if (op === "capability.prompt.list") return this.catalog.prompts();
+    if (op === "capability.resource.list") return this.catalog.resources(surface as "native"|"cli");
+    if (op === "capability.prompt.list") return this.catalog.prompts(surface as "native"|"cli");
     check(typeof args.uri === "string" || typeof args.name === "string", "CAPABILITY_RESOURCE_INVALID");
-    if (op === "capability.resource.read") return this.catalog.readResource(args.uri as string);
-    if (op === "capability.resource.subscribe") return this.catalog.subscribeResource(args.uri as string);
-    if (op === "capability.resource.unsubscribe") return this.catalog.unsubscribeResource(args.uri as string);
-    if (op === "capability.prompt.get") return this.catalog.getPrompt(args.name as string, obj(args.arguments) ? args.arguments : {});
+    if (op === "capability.resource.read") return this.catalog.readResource(args.uri as string, surface as "native"|"cli");
+    if (op === "capability.resource.subscribe") return this.catalog.subscribeResource(args.uri as string, surface as "native"|"cli");
+    if (op === "capability.resource.unsubscribe") return this.catalog.unsubscribeResource(args.uri as string, surface as "native"|"cli");
+    if (op === "capability.prompt.get") return this.catalog.getPrompt(args.name as string, obj(args.arguments) ? args.arguments : {}, surface as "native"|"cli");
     throw new FactoryError("CAPABILITY_RESOURCE_INVALID", "未知的资源或提示词操作");
   }
 

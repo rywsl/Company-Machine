@@ -56,7 +56,7 @@ Windows 版本只支持能在后台绘制并接受窗口消息的兼容应用。
 }]}
 ```
 
-Foreman 在该 Operator 的 `metadata.capabilityPlan` 中配置 `{"editor.inspect":"native","editor.history":"cli"}`。也可提供 `{"mrl":"…"}`，以工位 ID 作为 unit 输入，输出 proposal 三元组。一个操作只能选一个入口。原生入口要求支持 MCP 的本地 ACP 会话，普通 CLI 或独立脚本请选择 cli。切换配置后重新启动尝试，旧会话无法沿用变更后的目录。
+Foreman 在该 Operator 的 `metadata.capabilityPlan` 中配置 `{"editor.inspect":"native","editor.history":"cli"}`。资源和提示词可以独立于工具授权，例如 `{"resources":{"knowledge":"native"},"prompts":{"knowledge":"cli"}}`，因此允许一个没有工具 grant 的 MCP source 只提供 resources 或 prompts。也可提供 `{"mrl":"…"}`，以工位 ID 作为 unit 输入，输出 proposal 三元组。MRL proposal 的名称使用 `resource:<name>` 或 `prompt:<name>` 可分别指定资源和提示词入口。一个操作、资源 source 或提示词 source 只能选一个入口。原生入口要求支持 MCP 的本地 ACP 会话，普通 CLI 或独立脚本请选择 cli。切换配置后重新启动尝试，旧会话无法沿用变更后的目录。
 
 在平台契约目录内运行 `bun --no-env-file mcp2cli.mjs list`、`describe editor.history` 或 `editor.history --id doc1`。资源和提示词可分别使用 `resource list`、`resource read memo://example`、`resource subscribe memo://example`、`prompt list` 和 `prompt get summarize --input '{"text":"hello"}'`。也可以传 `--input` 加 JSON 对象或 `--stdin`。只使用随工位下发的邮箱。MCP stdio 使用绝对路径的 argv 替代 url。OpenAPI 使用 protocol 为 openapi、url 和内嵌 spec，支持 JSON 请求体和简单路径、查询参数。GraphQL 使用 graphql 和 url，支持内省、标量参数及白名单 fields。
 
