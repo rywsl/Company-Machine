@@ -6,7 +6,7 @@
  * independent from the Stage 3 dependent kernel and does not claim Lean4
  * universe polymorphism or constraint solving completeness.
  */
-import { MrlKernelError } from "./kernel";
+import { MrlKernelError } from "./errors";
 
 export type Universe =
   | { kind: "zero" }

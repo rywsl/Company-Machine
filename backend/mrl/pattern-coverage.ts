@@ -7,7 +7,7 @@
  * proof of coverage completeness.
  */
 
-import { MrlKernelError } from "./kernel";
+import { MrlKernelError } from "./errors";
 
 export type CoveragePattern =
   | { kind: "wild" }

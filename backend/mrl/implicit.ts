@@ -8,7 +8,7 @@
  * does not claim complete Lean4 semantics.
  */
 
-import { MrlKernelError } from "./kernel";
+import { MrlKernelError } from "./errors";
 import {
   dependentEqual,
   dependentPrelude,

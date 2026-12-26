@@ -8,7 +8,7 @@
  * dependent pattern elaboration.
  */
 
-import { MrlKernelError } from "./kernel";
+import { MrlKernelError } from "./errors";
 import { dependentEqual, dependentPrelude, inferDependentType, normalizeDependent, type DTerm } from "./dependent";
 import { PatternCoverageKernel, type CoverageCase, type CoverageDeclaration, type CoveragePattern } from "./pattern-coverage";
 

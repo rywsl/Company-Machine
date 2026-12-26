@@ -6,7 +6,7 @@
  * general tactic engine and does not claim Lean4 compatibility.
  */
 
-import { MrlKernelError } from "./kernel";
+import { MrlKernelError } from "./errors";
 import {
   dependentEqual,
   dependentPrelude,

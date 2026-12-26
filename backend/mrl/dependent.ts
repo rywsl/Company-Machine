@@ -7,7 +7,7 @@
  * It is a proof-kernel slice, not a claim of Lean4 compatibility.
  */
 
-import { MrlKernelError } from "./kernel";
+import { MrlKernelError } from "./errors";
 
 export type DTerm =
   | { kind: "var"; name: string }

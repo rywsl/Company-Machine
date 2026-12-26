@@ -13,10 +13,8 @@ import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { elaborateTheorem, type ElaboratedProof, type ProofTheorem } from "./proof-terms";
 import type { DependentContext, DependentGlobals } from "./dependent";
-
-export class MrlKernelError extends Error {
-  constructor(public readonly code: string, message: string) { super(message); this.name = "MrlKernelError"; }
-}
+import { MrlKernelError } from "./errors";
+export { MrlKernelError } from "./errors";
 
 type Type = { kind: "name"; name: string } | { kind: "app"; name: string; args: Type[] } | { kind: "fn"; params: Type[]; result: Type };
 type Pattern = { kind: "ctor"; name: string; args: string[] } | { kind: "wild"; name?: string };
