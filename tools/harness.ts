@@ -5,11 +5,10 @@ import { fileURLToPath } from "node:url";
 
 import { API } from "../frontend/typescript-api";
 import { runMrlConformance } from "./mrl-conformance";
-import { prepareAcceptanceGitFixture } from "./acceptance-git-fixture";
 import { exactBunTestPath } from "./acceptance-paths";
 import { acceptanceProblems, acceptanceRoots, activePolicyProblems, inspectSpecifications, parseAcceptanceReport } from "./spec-consistency";
 import { listFiles } from "../backend/mrl/factory/paths";
-import { misplacedExternalAcceptanceMarkers } from "./external-acceptance-paths";
+import { misplacedExternalAcceptanceMarkers, unmarkedExternalCommandTests } from "./external-acceptance-paths";
 import { withoutExternalTestEnvironment } from "./test-environment";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -112,9 +111,9 @@ async function acceptance(spec: Awaited<ReturnType<typeof inspectSpecifications>
   const directory = mkdtempSync(join(tmpdir(), "mao-acceptance-"));
   try {
     const isolatedEnv = withoutExternalTestEnvironment(process.env);
-    const env = prepareAcceptanceGitFixture(directory, isolatedEnv);
+    const env = isolatedEnv;
     // The default unit and acceptance suite is self-contained. Browser,
-    // CrossDesk, database-server and other host integrations are registered
+    // CrossDesk, Git, database-server and other host integrations are registered
     // separately and never enter these shards.
     const files = acceptanceFiles(root);
     const shards = splitAcceptanceFiles(files, workerCount());
@@ -163,7 +162,12 @@ function verifyParity(spec: Awaited<ReturnType<typeof inspectSpecifications>>, c
 async function checkPolicies(docsOnly: boolean) {
   await using api = new API();
   const spec = await inspectSpecifications(api, root);
-  reportProblems([...spec.problems, ...misplacedExternalAcceptanceMarkers(root).map(file => `外部验收标记位于非验收目录 ${file}`), ...(docsOnly ? [] : await activePolicyProblems(api, root))]);
+  reportProblems([
+    ...spec.problems,
+    ...misplacedExternalAcceptanceMarkers(root).map(file => `外部验收标记位于非验收目录 ${file}`),
+    ...unmarkedExternalCommandTests(root).map(file => `默认验收包含未标记的外部命令 ${file}`),
+    ...(docsOnly ? [] : await activePolicyProblems(api, root)),
+  ]);
   return spec;
 }
 

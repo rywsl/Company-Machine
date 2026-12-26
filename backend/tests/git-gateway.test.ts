@@ -1,3 +1,4 @@
+// @external-acceptance-file
 import { test,expect } from "bun:test";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";

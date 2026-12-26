@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { expect, test } from "bun:test";
 import { exactBunTestPath } from "../../tools/acceptance-paths";
 import { testProcessWindowPolicy } from "../../tools/test-windows";
-import { discoverExternalAcceptanceFiles, externalAcceptanceRelativeFiles, misplacedExternalAcceptanceMarkers } from "../../tools/external-acceptance-paths";
+import { discoverExternalAcceptanceFiles, externalAcceptanceRelativeFiles, misplacedExternalAcceptanceMarkers, unmarkedExternalCommandTests } from "../../tools/external-acceptance-paths";
 import { withoutExternalTestEnvironment } from "../../tools/test-environment";
 
 test("Windows test processes hide console windows including CrossDesk fixtures", () => {
@@ -164,6 +164,11 @@ test("external acceptance files are discovered from source markers and stay insi
   expect(files.length).toBeGreaterThan(0);
   expect(externalAcceptanceRelativeFiles(root).every(file => file.startsWith("backend/tests/") || file.startsWith("backend/runtime/") || file.startsWith("backend/mrl/") || file.startsWith("tests/fakes/"))).toBe(true);
   expect(misplacedExternalAcceptanceMarkers(root)).toEqual([]);
+});
+
+test("direct Git process tests are explicitly separated from the default suite", () => {
+  const root = resolve(import.meta.dir, "../..");
+  expect(unmarkedExternalCommandTests(root)).toEqual([]);
 });
 
 test("default test runners strip external host and service configuration", () => {

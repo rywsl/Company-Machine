@@ -7,6 +7,21 @@ export const externalAcceptanceRoots = ["backend/tests", "backend/runtime", "bac
 const marker = /^\/\/\s*@external-acceptance-file\b/m;
 
 /**
+ * Commands that require a host installation and therefore cannot run in the
+ * self-contained unit/Bun acceptance suite. Keep this list intentionally
+ * narrow. It is a source-policy guard for direct Git process launches, not a
+ * replacement for the external acceptance runner.
+ */
+const externalCommandPatterns = [
+  /Bun\.which\(\s*["']git["']\s*\)/,
+  /resolveGitExecutable\(\)/,
+  /(?:Bun\.)?spawn(?:Sync)?\(\s*\[\s*["']git["']/,
+  /\b\w+\.spawn(?:Sync)?\(\s*\[\s*["']git["']/,
+  /runCommand\(\s*\[\s*["']git["']/,
+  /\brun\(\s*\[\s*["']git["']/,
+];
+
+/**
  * Discover external acceptance files from their source marker. Keeping this
  * derived from the repository prevents the standalone external runner from
  * silently drifting when a new host integration test is added.
@@ -37,4 +52,19 @@ export function misplacedExternalAcceptanceMarkers(root: string): string[] {
     .filter((file) => marker.test(readFileSync(file, "utf8")));
   const allowed = new Set(discoverExternalAcceptanceFiles(root));
   return all.filter((file) => !allowed.has(file)).map((file) => relative(root, file).replaceAll("\\", "/")).sort();
+}
+
+/**
+ * Find direct Git process calls that were not explicitly moved to the
+ * external acceptance suite. Indirect capability tests may mention Git as a
+ * domain value and are not matched by this policy.
+ */
+export function unmarkedExternalCommandTests(root: string): string[] {
+  return externalAcceptanceRoots
+    .flatMap((directory) => listFiles(join(root, directory)))
+    .filter((file) => file.endsWith(".test.ts"))
+    .filter((file) => !marker.test(readFileSync(file, "utf8")))
+    .filter((file) => externalCommandPatterns.some((pattern) => pattern.test(readFileSync(file, "utf8"))))
+    .map((file) => relative(root, file).replaceAll("\\", "/"))
+    .sort();
 }

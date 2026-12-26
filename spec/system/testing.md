@@ -3,7 +3,7 @@
 ## 1. 目的与范围
 
 本篇定义哪些测试随仓库运行、哪些验证需要真实外部依赖。每个组件第 7 章列出代表性行为，本章维护活动验收文件全集。
-默认单元测试和 Bun 验收不得依赖已安装的浏览器、CrossDesk、Lean、Docker/Podman、WSL、数据库服务或在线模型。带有 `@external-acceptance-file` 标记的测试文件不会进入默认验收分片，只由独立的 `bun run acceptance:external` 运行。未配置的外部条件按条件跳过。
+默认单元测试和 Bun 验收不得依赖已安装的浏览器、CrossDesk、Lean、Git、Docker/Podman、WSL、数据库服务或在线模型。带有 `@external-acceptance-file` 标记的测试文件不会进入默认验收分片，只由独立的 `bun run acceptance:external` 运行。未配置的外部条件按条件跳过。
 
 ## 2. 依赖
 
@@ -23,6 +23,7 @@
 - 实现：`tools/prompt-index.ts#syncPromptFiles`
 - 实现：`tools/mrl-conformance.ts#runMrlConformance`
 - 实现：`tools/test-windows.ts#testProcessWindowPolicy`
+- 实现：`tools/external-acceptance-paths.ts#unmarkedExternalCommandTests`
 - 实现：`tools/acceptance-paths.ts#exactBunTestPath`
 - 入口：`tools/external-acceptance.ts`
 
@@ -41,7 +42,7 @@
 文档、模块策略、提示词与界面文案检查使用前端工作区的 TypeScript 7 原生编译器。前端引用后端共享模块时同时加载 `backend/bun-shim.d.ts`，保持 Bun 的 `.mrl` 文本模块和运行时全局类型一致。检查通过异步接口读取语法树和符号，等待全部诊断完成后释放编译器。安装依赖时须保留当前平台的 TypeScript 二进制包。
 
 1. 检查组件、手册、MRL 诊断与标准库、Factory Profile 输入关系、测试清单。根目录只保留英文首页 `README.md`，各翻译版位于 `docs/README_<语言代码>.md`。所有首页都检查本地链接和 Bun 版本。按目录收集验收文件，使用仓库根相对的显式文件路径交给 Bun，避免按名称筛选命中 `output` 内的旧副本。不从文档中拼接待执行命令。
-2. 默认分片只运行自包含验收，合并 JUnit，检查绑定用例真实通过，不定位、下载或启动浏览器，也不连接 CrossDesk、Lean、容器、WSL、数据库服务或在线模型。带有 `@external-acceptance-file` 标记的文件由 `bun run acceptance:external` 单独运行，命令只复用已提供的外部环境，不负责下载或安装。Windows 测试子进程默认隐藏独立控制台窗口，CrossDesk 原生窗口夹具仍保持可见。`test-windows` 的静态门禁会拒绝测试源码中未明确设置 `windowsHide: true` 的 Node `child_process` 调用，也会拒绝 `MAO_CROSSDESK_TEST_WINDOW` 或 `MAO_CROSSDESK_TEST_HOST` 仿真进程的可见 Bun 子进程调用，包括先保存到局部变量再启动的间接调用。测试派生的 Bun 子进程会自动预加载同一门禁，因此嵌套 worker 不能绕过隐藏规则，防止新增测试绕过策略并避免 Windows 终端窗口反复弹出。验收分片中每个用例默认限时 15 秒，以容纳并行归档与恢复的磁盘开销。用例显式指定的时限优先。`tests/fakes` 提供转录、校验器与上游替身。Machine 产物验收覆盖直接写入被拒、授权、来源证明、重试及私有修订。
+2. 默认分片只运行自包含验收，合并 JUnit，检查绑定用例真实通过，不定位、下载或启动浏览器，也不连接 CrossDesk、Lean、Git、容器、WSL、数据库服务或在线模型。直接启动 Git 等外部命令的测试必须带 `@external-acceptance-file` 标记，由静态门禁拒绝未标记的测试。带有该标记的文件由 `bun run acceptance:external` 单独运行，命令只复用已提供的外部环境，不负责下载或安装。Windows 测试子进程默认隐藏独立控制台窗口，CrossDesk 原生窗口夹具仍保持可见。`test-windows` 的静态门禁会拒绝测试源码中未明确设置 `windowsHide: true` 的 Node `child_process` 调用，也会拒绝 `MAO_CROSSDESK_TEST_WINDOW` 或 `MAO_CROSSDESK_TEST_HOST` 仿真进程的可见 Bun 子进程调用，包括先保存到局部变量再启动的间接调用。测试派生的 Bun 子进程会自动预加载同一门禁，因此嵌套 worker 不能绕过隐藏规则，防止新增测试绕过策略并避免 Windows 终端窗口反复弹出。验收分片中每个用例默认限时 15 秒，以容纳并行归档与恢复的磁盘开销。用例显式指定的时限优先。`tests/fakes` 提供转录、校验器与上游替身。Machine 产物验收覆盖直接写入被拒、授权、来源证明、重试及私有修订。
 3. 完整校验还执行 `bun test ./tools/`、MRL 一致性数据与内核规则触发检查、后端类型检查、Web 回归、前端类型和发布构建。工具目录含文档与代码策略回归、SQLite 兼容性和缺失 PostgreSQL 配置时的拒绝测试。新增标准函数、诊断或规则必须同步更新语言资料与覆盖证据。
 4. 异步业务迁移检查引用重映射、文件授权、失败回滚、凭据重新配置与历史运行隔离。真实 SQL 环境另见[兼容性验收](sql-compatibility.md)。
 5. `bun run test:harness-matrix` 执行离线 ACP 矩阵。标准验收按 `ACP/运行时/角色/组/场景` 核对 JUnit，每个组合须恰好成功一次。清单和运行时注册表不匹配、缺项、重复或跳过均阻止通过。
