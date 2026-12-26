@@ -211,7 +211,7 @@ export class InductiveKernel {
     if (scrutinee.kind !== "ctor") return term.kind === "match" ? { ...term, scrutinee } : { ...term, value: scrutinee };
     const branch = term.cases.find(item => item.pattern.constructor === scrutinee.name
       && this.matchesSubpatterns(scrutinee, item.pattern.subpatterns));
-    if (!branch) return error("MRL-IND-COVERAGE", `missing eliminator branch for ${scrutinee.name}`);
+      if (!branch) return error("MRL-IND-COVERAGE", `missing eliminator branch for ${scrutinee.name}`);
     const bindings = new Map<string, InductiveTerm>();
     branch.pattern.binders.forEach((name, index) => bindings.set(name, scrutinee.args[index]));
     if (term.kind === "induction") {
@@ -222,7 +222,12 @@ export class InductiveKernel {
       recursiveIndexes.forEach((fieldIndex, hypothesisIndex) => {
         const hypothesisName = inductionBinders[hypothesisIndex];
         if (hypothesisName) {
-          bindings.set(hypothesisName, this.normalize({ kind: "induction", value: scrutinee.args[fieldIndex], cases: term.cases }, fuel - 1));
+          bindings.set(hypothesisName, this.normalize({
+            kind: "induction",
+            value: scrutinee.args[fieldIndex],
+            cases: term.cases,
+            ...(term.motive ? { motive: term.motive } : {}),
+          }, fuel - 1));
         }
       });
     }
@@ -334,7 +339,8 @@ export class InductiveKernel {
   private inferDependentInduction(declaration: InductiveDeclaration, value: InductiveTerm, cases: InductiveCase[], context: InductiveContext, motive: DTerm): DTerm {
     const globals = this.inductiveGlobals();
     const motiveType = normalizeDependent(inferDependentType(motive, context, globals));
-    if (motiveType.kind !== "pi" || !dependentEqual(motiveType.paramType, variable(declaration.name))) {
+    if (motiveType.kind !== "pi" || !dependentEqual(motiveType.paramType, variable(declaration.name))
+      || normalizeDependent(motiveType.body).kind !== "sort") {
       error("MRL-IND-MOTIVE", `induction motive must be a function from ${declaration.name}`);
     }
     for (const item of cases) {
