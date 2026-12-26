@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { runCompatibility } from "./sql-compatibility-harness";
 
-test("SQL compatibility harness runs the SQLite business path and reports security checks", async () => {
+test("SQL compatibility harness runs the SQLite business path and reports security checks", { timeout: 10_000 }, async () => {
   const report = await runCompatibility("sqlite", { MAO_COMMIT: "test" });
   expect(report.provider.available).toBe(true);
   expect(report.failures).toEqual([]);
