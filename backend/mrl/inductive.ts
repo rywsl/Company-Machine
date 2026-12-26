@@ -21,7 +21,13 @@ export type InductiveTerm =
   | { kind: "match"; scrutinee: InductiveTerm; cases: InductiveCase[] }
   | { kind: "induction"; value: InductiveTerm; cases: InductiveCase[] };
 
-export type InductivePattern = { constructor: string; binders: string[] };
+/**
+ * `inductionBinders` names one induction hypothesis for each direct recursive
+ * constructor field, in field order.  It is accepted only by `induction`
+ * terms.  This is deliberately a small non-dependent motive slice rather than
+ * Lean's general recursor elaboration.
+ */
+export type InductivePattern = { constructor: string; binders: string[]; inductionBinders?: string[] };
 export type InductiveCase = { pattern: InductivePattern; body: InductiveTerm };
 export type InductiveContext = ReadonlyMap<string, DTerm>;
 
@@ -68,6 +74,7 @@ function substituteTerm(term: InductiveTerm, bindings: Map<string, InductiveTerm
   const cases = term.cases.map(item => {
     const scoped = new Map(bindings);
     for (const binder of item.pattern.binders) scoped.delete(binder);
+    for (const binder of item.pattern.inductionBinders ?? []) scoped.delete(binder);
     return { ...item, body: substituteTerm(item.body, scoped) };
   });
   const scrutinee = term.kind === "match" ? term.scrutinee : term.value;
@@ -130,17 +137,9 @@ export class InductiveKernel {
     const declaration = this.declarations.get(scrutineeType.name);
     if (!declaration) return error("MRL-IND-SCRUTINEE", `unknown inductive type ${scrutineeType.name}`);
     this.checkCoverage(declaration, term.cases);
-    let branchType: DTerm | undefined;
-    for (const item of term.cases) {
-      const constructor = declaration.constructors.find(candidate => candidate.name === item.pattern.constructor)!;
-      if (item.pattern.binders.length !== constructor.fields.length) error("MRL-IND-PATTERN", `constructor ${constructor.name} binder count does not match its fields`);
-      const branchContext = new Map(context);
-      constructor.fields.forEach((field, index) => branchContext.set(item.pattern.binders[index], field.type));
-      const current = this.infer(item.body, branchContext);
-      if (!branchType) branchType = current;
-      else if (!dependentEqual(branchType, current)) error("MRL-IND-BRANCH", "inductive branches have different types");
-    }
-    return branchType!;
+    return term.kind === "induction"
+      ? this.inferInduction(declaration, term.cases, context)
+      : this.inferMatch(declaration, term.cases, context);
   }
 
   check(term: InductiveTerm, expected: DTerm, context: InductiveContext = new Map()): void {
@@ -158,6 +157,18 @@ export class InductiveKernel {
     if (!branch) return error("MRL-IND-COVERAGE", `missing eliminator branch for ${scrutinee.name}`);
     const bindings = new Map<string, InductiveTerm>();
     branch.pattern.binders.forEach((name, index) => bindings.set(name, scrutinee.args[index]));
+    if (term.kind === "induction") {
+      const info = this.constructors.get(scrutinee.name);
+      if (!info) return error("MRL-IND-CONSTRUCTOR", `unknown constructor ${scrutinee.name}`);
+      const recursiveIndexes = this.recursiveFieldIndexes(info.declaration, info.constructor);
+      const inductionBinders = branch.pattern.inductionBinders ?? [];
+      recursiveIndexes.forEach((fieldIndex, hypothesisIndex) => {
+        const hypothesisName = inductionBinders[hypothesisIndex];
+        if (hypothesisName) {
+          bindings.set(hypothesisName, this.normalize({ kind: "induction", value: scrutinee.args[fieldIndex], cases: term.cases }, fuel - 1));
+        }
+      });
+    }
     return this.normalize(substituteTerm(branch.body, bindings), fuel - 1);
   }
 
@@ -176,6 +187,75 @@ export class InductiveKernel {
       seen.add(item.pattern.constructor);
     }
     if (seen.size !== expected.size) error("MRL-IND-COVERAGE", `non-exhaustive eliminator for ${declaration.name}`);
+  }
+
+  private inferMatch(declaration: InductiveDeclaration, cases: InductiveCase[], context: InductiveContext): DTerm {
+    let branchType: DTerm | undefined;
+    for (const item of cases) {
+      const constructor = declaration.constructors.find(candidate => candidate.name === item.pattern.constructor)!;
+      this.checkPatternBindings(declaration, constructor, item.pattern, false);
+      const branchContext = new Map(context);
+      constructor.fields.forEach((field, index) => branchContext.set(item.pattern.binders[index], field.type));
+      const current = this.infer(item.body, branchContext);
+      if (!branchType) branchType = current;
+      else if (!dependentEqual(branchType, current)) error("MRL-IND-BRANCH", "inductive branches have different types");
+    }
+    return branchType!;
+  }
+
+  private inferInduction(declaration: InductiveDeclaration, cases: InductiveCase[], context: InductiveContext): DTerm {
+    // Establish a non-dependent motive from a non-recursive constructor first.
+    // This keeps the vertical slice deterministic without introducing motive
+    // syntax or higher-order unification.
+    let branchType: DTerm | undefined;
+    for (const item of cases) {
+      const constructor = declaration.constructors.find(candidate => candidate.name === item.pattern.constructor)!;
+      this.checkPatternBindings(declaration, constructor, item.pattern, true);
+      if (this.recursiveFieldIndexes(declaration, constructor).length) continue;
+      const branchContext = new Map(context);
+      constructor.fields.forEach((field, index) => branchContext.set(item.pattern.binders[index], field.type));
+      const current = this.infer(item.body, branchContext);
+      if (!branchType) branchType = current;
+      else if (!dependentEqual(branchType, current)) error("MRL-IND-BRANCH", "inductive branches have different types");
+    }
+    if (!branchType) error("MRL-IND-MOTIVE", "induction requires a non-recursive branch to establish its motive");
+
+    for (const item of cases) {
+      const constructor = declaration.constructors.find(candidate => candidate.name === item.pattern.constructor)!;
+      const branchContext = new Map(context);
+      constructor.fields.forEach((field, index) => branchContext.set(item.pattern.binders[index], field.type));
+      const recursiveIndexes = this.recursiveFieldIndexes(declaration, constructor);
+      const inductionBinders = item.pattern.inductionBinders ?? [];
+      recursiveIndexes.forEach((_, index) => {
+        const hypothesisName = inductionBinders[index];
+        if (hypothesisName) branchContext.set(hypothesisName, branchType!);
+      });
+      const current = this.infer(item.body, branchContext);
+      if (!dependentEqual(branchType, current)) error("MRL-IND-BRANCH", "inductive branches have different types");
+    }
+    return branchType;
+  }
+
+  private checkPatternBindings(declaration: InductiveDeclaration, constructor: InductiveConstructor, pattern: InductivePattern, induction: boolean): void {
+    if (pattern.binders.length !== constructor.fields.length) error("MRL-IND-PATTERN", `constructor ${constructor.name} binder count does not match its fields`);
+    const recursiveCount = this.recursiveFieldIndexes(declaration, constructor).length;
+    const inductionBinders = pattern.inductionBinders ?? [];
+    if (!induction && inductionBinders.length) error("MRL-IND-IH", "induction hypotheses are only valid in induction branches");
+    if (induction && inductionBinders.length !== 0 && inductionBinders.length !== recursiveCount) {
+      error("MRL-IND-IH", `constructor ${constructor.name} expects ${recursiveCount} induction hypothesis binder(s)`);
+    }
+    const names = new Set(pattern.binders);
+    for (const name of inductionBinders) {
+      if (!name || names.has(name)) error("MRL-IND-IH", `induction hypothesis binder ${name} conflicts with a constructor binder`);
+      names.add(name);
+    }
+  }
+
+  private recursiveFieldIndexes(declaration: InductiveDeclaration, constructor: InductiveConstructor): number[] {
+    return constructor.fields.flatMap((field, index) => {
+      const normalized = normalizeDependent(field.type);
+      return normalized.kind === "var" && normalized.name === declaration.name ? [index] : [];
+    });
   }
 }
 

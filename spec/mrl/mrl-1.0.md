@@ -1272,6 +1272,8 @@ set until its soundness and elaboration stages are accepted.
 | MRL-IND-PATTERN | inductive kernel check | An eliminator pattern is invalid |
 | MRL-IND-COVERAGE | inductive kernel check | An eliminator has duplicate or missing constructor branches |
 | MRL-IND-BRANCH | inductive kernel check | Inductive branches have incompatible types |
+| MRL-IND-IH | inductive kernel check | An induction hypothesis binder is invalid or used outside induction |
+| MRL-IND-MOTIVE | inductive kernel check | An induction has no non-recursive branch from which to establish its result type |
 | MRL-IND-FUEL | inductive kernel normalization | Inductive normalization exceeded its bounded fuel |
 | MRL-PROOF-ELABORATION | proof elaborator | A proof term needs an expected proposition or cannot be elaborated |
 | MRL-PROOF-UNBOUND | proof elaborator | A proof variable is not present in the proof context |

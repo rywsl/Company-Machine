@@ -60,9 +60,15 @@ of Lean4 compatibility.
 checking, exact constructor coverage and a restricted eliminator/proof-term
 surface. The built-in `Nat` and `Bool` declarations cover recursive and
 nullary constructors. `InductiveKernel.eliminate` checks all branches before
-normalizing a constructor case. General dependent pattern elaboration,
-recursive induction hypotheses and Lean4's full recursor generation remain
-future work.
+normalizing a constructor case. An induction branch may additionally name
+one hypothesis for each direct recursive constructor field through
+`inductionBinders`. The non-recursive branch establishes the non-dependent
+result type, and constructor-valued induction recursively normalizes each
+direct recursive field before substituting its hypothesis.
+
+This remains a bounded first-order slice. Dependent motives, mutual recursion,
+nested recursive occurrences, termination proofs, and Lean4's full recursor
+generation remain future work.
 
 ## Stage 6 universe arithmetic slice
 
@@ -95,3 +101,12 @@ constructor patterns, redundant branches, and constructor arity. Recursive
 patterns are bounded by a configured depth. The checker reports stable
 `MRL-COVERAGE-*` diagnostics and does not claim Lean4's complete pattern
 compiler, inaccessible-pattern analysis, or coverage completeness theorem.
+
+## Stage 8 direct recursive induction hypotheses
+
+The Stage 8 extension above exposes direct recursive field results as named
+induction hypotheses during `induction` branch checking. The non-recursive
+branch supplies a single non-dependent result type, which is then checked for
+each recursive branch. This is an executable responsibility boundary for
+simple structural induction and does not claim complete Lean4 recursor or
+termination support.

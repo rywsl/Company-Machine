@@ -42,3 +42,39 @@ test("inductive branch binders carry constructor field types", () => {
     { pattern: { constructor: "succ", binders: [] }, body: zero },
   ] })).toThrow(/binder count/);
 });
+
+test("induction exposes direct recursive hypotheses and normalizes them", () => {
+  const kernel = new InductiveKernel();
+  const cases = [
+    { pattern: { constructor: "zero", binders: [] }, body: zero as InductiveTerm },
+    {
+      pattern: { constructor: "succ", binders: ["n"], inductionBinders: ["ih"] },
+      body: { kind: "var", name: "ih" } as InductiveTerm,
+    },
+  ];
+  const term: InductiveTerm = { kind: "induction", value: succ(succ(zero)), cases };
+  expect(kernel.infer(term)).toEqual({ kind: "var", name: "Nat" });
+  expect(kernel.normalize(term)).toEqual(zero);
+  expect(kernel.eliminate(succ(zero), cases)).toEqual(zero);
+  expect(() => kernel.infer({
+    kind: "match",
+    scrutinee: succ(zero),
+    cases,
+  })).toThrow(/only valid in induction/);
+});
+
+test("induction rejects an unsupported all-recursive motive", () => {
+  const loopDeclaration = {
+    name: "Loop",
+    constructors: [{ name: "step", fields: [{ name: "next", type: { kind: "var", name: "Loop" } }] }],
+  };
+  const kernel = new InductiveKernel([loopDeclaration]);
+  expect(() => kernel.infer({
+    kind: "induction",
+    value: { kind: "ctor", name: "step", args: [{ kind: "ctor", name: "step", args: [{ kind: "var", name: "x" }] }] },
+    cases: [{
+      pattern: { constructor: "step", binders: ["n"], inductionBinders: ["ih"] },
+      body: { kind: "var", name: "ih" },
+    }],
+  }, new Map([["x", { kind: "var", name: "Loop" }]]))).toThrow(/non-recursive branch/);
+});
