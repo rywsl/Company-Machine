@@ -383,7 +383,7 @@ export class InductiveKernel {
     if (term.kind === "ctor") {
       return term.args.reduce<DTerm>((fn, arg) => ({ kind: "app", fn, arg: this.toDependentTerm(arg) }), variable(term.name));
     }
-    error("MRL-IND-MOTIVE", "dependent motive patterns must be constructor values");
+    return error("MRL-IND-MOTIVE", "dependent motive patterns must be constructor values");
   }
 
   private checkPatternBindings(declaration: InductiveDeclaration, constructor: InductiveConstructor, pattern: InductivePattern, induction: boolean): void {
