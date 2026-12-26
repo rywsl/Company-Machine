@@ -1261,6 +1261,12 @@ set until its soundness and elaboration stages are accepted.
 | MRL-DEP-TYPE | dependent kernel check | A dependent term has an invalid or mismatched type |
 | MRL-DEP-UNBOUND | dependent kernel check | A dependent term contains an unbound name |
 | MRL-DEP-APPLY | dependent kernel check | An application target is not a Pi type |
+| MRL-PROOF-ELABORATION | proof elaborator | A proof term needs an expected proposition or cannot be elaborated |
+| MRL-PROOF-UNBOUND | proof elaborator | A proof variable is not present in the proof context |
+| MRL-PROOF-TYPE | proof elaborator | A proof term type does not match its proposition |
+| MRL-PROOF-RFL | proof elaborator | `rfl` does not establish a definitionally equal equality |
+| MRL-PROOF-APPLY | proof elaborator | A proof application target is not a Pi type |
+| MRL-PROOF-EQREC | proof elaborator | An `Eq.rec` term has an invalid equality or motive |
 
 阶段：**静态** = 编译期（解析、静态检查、规则程序的装配），**运行期** = 求值期。“警告”不使编译失败，其余都是错误。
 

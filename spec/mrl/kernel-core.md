@@ -43,3 +43,13 @@ annotated `fun` terms, applications, type inference, beta normalization and
 capture-avoiding substitution. The exported `DependentKernel` is intentionally
 small and deterministic. It does not claim complete Lean4 elaboration,
 universes, inductive elimination, tactics or proof automation.
+
+## Stage 4 proof-term elaborator vertical slice
+
+`backend/mrl/proof-terms.ts` checks an explicit proof-term AST against the
+Stage 3 kernel. It supports proof variables, lambda and application terms,
+definitionally checked `rfl`, and a restricted `Eq.rec` transport term. The
+`ProofElaborator` and `elaborateTheorem` APIs return a checked theorem record
+or a stable `MRL-PROOF-*` diagnostic. This is an executable proof-term slice,
+not a complete elaborator, tactic framework, inductive theorem prover or claim
+of Lean4 compatibility.

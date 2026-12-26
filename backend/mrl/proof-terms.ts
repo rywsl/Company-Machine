@@ -1,0 +1,158 @@
+/**
+ * MRL proof-term/elaborator Stage 4 vertical slice.
+ *
+ * Proof terms are checked against the Stage 3 dependent kernel. This module
+ * deliberately keeps the proof language explicit and small. It is not a
+ * general tactic engine and does not claim Lean4 compatibility.
+ */
+
+import { MrlKernelError } from "./kernel";
+import {
+  dependentEqual,
+  dependentPrelude,
+  inferDependentType,
+  normalizeDependent,
+  substituteDependent,
+  type DTerm,
+  type DependentContext,
+  type DependentGlobals,
+  checkDependentTerm,
+  parseDependentTerm,
+} from "./dependent";
+
+export type ProofTerm =
+  | { kind: "var"; name: string }
+  | { kind: "lam"; param: string; paramType: DTerm; body: ProofTerm }
+  | { kind: "app"; fn: ProofTerm; arg: ProofTerm }
+  | { kind: "rfl" }
+  | { kind: "eqRec"; motive: DTerm; equality: ProofTerm; value: ProofTerm };
+
+export type ProofTheorem = { name: string; proposition: DTerm; proof: ProofTerm };
+export type ElaboratedProof = { name: string; proposition: DTerm; proof: ProofTerm; proofType: DTerm };
+
+const proofError = (code: string, message: string): never => {
+  throw new MrlKernelError(code, message);
+};
+
+const variable = (name: string): DTerm => ({ kind: "var", name });
+const sort = (level: 0 | 1): DTerm => ({ kind: "sort", level });
+
+/** Explicit equality type used by `rfl` and `Eq.rec` proof terms. */
+export const equalityType: DTerm = {
+  kind: "pi", param: "A", paramType: sort(0),
+  body: {
+    kind: "pi", param: "left", paramType: variable("A"),
+    body: {
+      kind: "pi", param: "right", paramType: variable("A"), body: sort(0),
+    },
+  },
+};
+
+export const proofPrelude: DependentGlobals = new Map([
+  ...dependentPrelude,
+  ["Eq", equalityType],
+]);
+
+function flattenApplication(term: DTerm): { head: DTerm; args: DTerm[] } {
+  const args: DTerm[] = [];
+  let current = term;
+  while (current.kind === "app") {
+    args.unshift(current.arg);
+    current = current.fn;
+  }
+  return { head: current, args };
+}
+
+function equalityParts(term: DTerm, globals: DependentGlobals): { type: DTerm; left: DTerm; right: DTerm } | undefined {
+  const normalized = normalizeDependent(term);
+  const { head, args } = flattenApplication(normalized);
+  if (head.kind !== "var" || head.name !== "Eq" || args.length !== 3) return undefined;
+  return { type: args[0], left: args[1], right: args[2] };
+}
+
+function apply(motive: DTerm, value: DTerm): DTerm {
+  return { kind: "app", fn: motive, arg: value };
+}
+
+function inferProofType(
+  proof: ProofTerm,
+  context: DependentContext,
+  globals: DependentGlobals,
+  expectedHint?: DTerm,
+): DTerm {
+  if (proof.kind === "var") {
+    const type = context.get(proof.name) ?? globals.get(proof.name);
+    if (!type) return proofError("MRL-PROOF-UNBOUND", `unbound proof variable ${proof.name}`);
+    return type;
+  }
+  if (proof.kind === "rfl") {
+    if (!expectedHint) return proofError("MRL-PROOF-ELABORATION", "rfl requires an expected equality proposition");
+    const equality = equalityParts(expectedHint, globals);
+    if (!equality) return proofError("MRL-PROOF-ELABORATION", "rfl requires an expected equality proposition");
+    if (!dependentEqual(equality.left, equality.right)) {
+      return proofError("MRL-PROOF-RFL", "rfl requires definitionally equal sides of Eq");
+    }
+    return expectedHint;
+  }
+  if (proof.kind === "lam") {
+    checkDependentTerm(proof.paramType, sort(0), context, globals);
+    const expectedBody = inferProofType(
+      proof.body,
+      new Map([...context, [proof.param, proof.paramType]]),
+      globals,
+    );
+    return { kind: "pi", param: proof.param, paramType: proof.paramType, body: expectedBody };
+  }
+  if (proof.kind === "app") {
+    const fnType = normalizeDependent(inferProofType(proof.fn, context, globals));
+    if (fnType.kind !== "pi") return proofError("MRL-PROOF-APPLY", "proof application target is not a Pi type");
+    checkProofTerm(proof.arg, fnType.paramType, context, globals);
+    return substituteDependent(fnType.body, fnType.param, inferProofType(proof.arg, context, globals, fnType.paramType));
+  }
+  const equalityTypeTerm = inferProofType(proof.equality, context, globals);
+  const equality = equalityParts(equalityTypeTerm, globals);
+  if (!equality) return proofError("MRL-PROOF-EQREC", "Eq.rec requires an equality proof");
+  const motiveType = normalizeDependent(inferDependentType(proof.motive, context, globals));
+  if (motiveType.kind !== "pi") return proofError("MRL-PROOF-EQREC", "Eq.rec motive must be a function over the equality type");
+  if (!dependentEqual(motiveType.paramType, equality.type)) {
+    return proofError("MRL-PROOF-EQREC", "Eq.rec motive domain does not match the equality type");
+  }
+  checkProofTerm(proof.value, apply(proof.motive, equality.left), context, globals);
+  return apply(proof.motive, equality.right);
+}
+
+export function checkProofTerm(
+  proof: ProofTerm,
+  expected: DTerm,
+  context: DependentContext = new Map(),
+  globals: DependentGlobals = proofPrelude,
+): void {
+  if (proof.kind === "rfl") {
+    const actual = inferProofType(proof, context, globals, expected);
+    if (!dependentEqual(actual, expected)) return proofError("MRL-PROOF-TYPE", "proof term type does not match the proposition");
+    return;
+  }
+  checkDependentTerm(expected, sort(0), context, globals);
+  const actual = inferProofType(proof, context, globals, expected);
+  if (!dependentEqual(actual, expected)) return proofError("MRL-PROOF-TYPE", "proof term type does not match the proposition");
+}
+
+export function elaborateTheorem(
+  theorem: ProofTheorem,
+  context: DependentContext = new Map(),
+  globals: DependentGlobals = proofPrelude,
+): ElaboratedProof {
+  checkProofTerm(theorem.proof, theorem.proposition, context, globals);
+  return { ...theorem, proofType: theorem.proposition };
+}
+
+export class ProofElaborator {
+  constructor(readonly globals: DependentGlobals = proofPrelude) {}
+  parse(source: string): DTerm { return parseDependentTerm(source); }
+  check(proof: ProofTerm, proposition: DTerm, context: DependentContext = new Map()): void {
+    checkProofTerm(proof, proposition, context, this.globals);
+  }
+  theorem(theorem: ProofTheorem, context: DependentContext = new Map()): ElaboratedProof {
+    return elaborateTheorem(theorem, context, this.globals);
+  }
+}
