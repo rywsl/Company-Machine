@@ -1,0 +1,28 @@
+import { expect, test } from "bun:test";
+import { crossDeskProjectionSource } from "../src/crossdesk-device-source";
+
+test("authenticated CrossDesk projection source reads relay credentials from the internal endpoint", async () => {
+  const requests: Request[] = [];
+  const source = crossDeskProjectionSource({
+    endpoint: "https://mao-peer.example.invalid/api/v1/crossdesk/devices/relay-projections",
+    token: "admin-token-123456",
+    clusterId: "cluster-a",
+  }, async (input, init) => {
+    requests.push(new Request(input, init));
+    return Response.json({ projections: [{
+      id: "desktop:one", deviceId: "desktop:one", clusterId: "cluster-a", nodeId: "node-a", machineId: "machine-a",
+      surfaceId: "surface-a", title: "Windows", platform: "win32", endpoint: "https://node.example.invalid/relay",
+      token: "relay-token", status: "active", lastSeen: "2026-12-26T00:00:00.000Z", updatedAt: "2026-12-26T00:00:00.000Z",
+      connectionEpoch: 2,
+    }] });
+  });
+  await expect(source()).resolves.toMatchObject([{ id: "desktop:one", token: "relay-token", connectionEpoch: 2 }]);
+  expect(requests[0]!.url).toBe("https://mao-peer.example.invalid/api/v1/crossdesk/devices/relay-projections?clusterId=cluster-a");
+  expect(requests[0]!.headers.get("authorization")).toBe("Bearer admin-token-123456");
+});
+
+test("CrossDesk projection source rejects malformed relay entries and unsafe peers", async () => {
+  expect(() => crossDeskProjectionSource({ endpoint: "http://remote.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-123456", clusterId: "cluster-a" })).toThrow();
+  const source = crossDeskProjectionSource({ endpoint: "https://mao-peer.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-123456", clusterId: "cluster-a" }, async () => Response.json({ projections: [{ id: "bad" }] }));
+  await expect(source()).rejects.toMatchObject({ code: "CROSSDESK_PROJECTION_INVALID" });
+});

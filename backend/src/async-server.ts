@@ -4,6 +4,7 @@ import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 import { crossDeskDeviceApiPath, handleCrossDeskDeviceApi } from "./crossdesk-device-http";
 import { hostRelease } from "./crossdesk-release";
 import { CrossDeskDeviceLease, crossDeskDeviceHeartbeat, type CrossDeskDeviceRegistration } from "./crossdesk-device-lease";
+import { crossDeskProjectionSource, type CrossDeskProjectionPeer } from "./crossdesk-device-source";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
 import { readOperatorPrograms } from "./operator-program";
@@ -336,6 +337,8 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveR
   desktopPeers?: RemoteDesktopRegistration[];
   /** Optional cluster scope for bootstrapping protected CrossDesk desktop projections. */
   desktopProjectionClusterId?: string;
+  /** Optional authenticated MAO peer that serves relay credentials internally. */
+  desktopProjectionPeer?: CrossDeskProjectionPeer;
   /** Optional live source for clustered desktop projections. The source must already be authenticated and scoped. */
   desktopProjectionSource?: () => RemoteDesktopRegistration[] | Promise<RemoteDesktopRegistration[]>;
   /** Refresh interval for the live desktop projection source. */
@@ -452,9 +455,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const desktopHub = new DesktopSharingHub();
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
-  const desktopProjectionSource = options.desktopProjectionSource ?? (options.desktopProjectionClusterId
-    ? () => crossdeskDevices.listDesktopRelayRegistrations(options.desktopProjectionClusterId!)
-    : undefined);
+  const desktopProjectionSource = options.desktopProjectionSource ?? (options.desktopProjectionPeer
+    ? crossDeskProjectionSource(options.desktopProjectionPeer)
+    : options.desktopProjectionClusterId
+      ? () => crossdeskDevices.listDesktopRelayRegistrations(options.desktopProjectionClusterId!)
+      : undefined);
   let desktopProjectionTimer: ReturnType<typeof setInterval> | undefined;
   if (desktopProjectionSource) {
     const syncDesktopProjections = async () => {

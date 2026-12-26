@@ -1,14 +1,14 @@
 import { FactoryError } from "./legacy/errors";
 import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 
-export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|heartbeat|revoke|projection|projection\/self(?:\/revoke)?|projections))?$/;
+export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|heartbeat|revoke|projection|projection\/self(?:\/revoke)?|projections|relay-projections))?$/;
 const json=(body:unknown,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
 
 export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDeskDeviceRegistry,admin:boolean) {
   const url=new URL(request.url);
   const match=crossDeskDeviceApiPath.exec(url.pathname);
   if (!match) return json({code:"NOT_FOUND"},404);
-  const listing=match[1]==="projections" && request.method==="GET";
+  const listing=(match[1]==="projections" || match[1]==="relay-projections") && request.method==="GET";
   if (request.method!=="POST" && !listing) return json({code:"METHOD_NOT_ALLOWED"},405);
   const body=listing ? {} : await request.json().catch(()=>undefined);
   if (!body || typeof body!=="object" || Array.isArray(body)) return json({code:"CROSSDESK_REQUEST_INVALID"},400);
@@ -64,6 +64,10 @@ export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDes
     if (match[1]==="projections") {
       const clusterId=listing ? url.searchParams.get("clusterId") ?? undefined : value.clusterId===undefined?undefined:String(value.clusterId);
       return json({projections:registry.listDesktopProjections(clusterId)});
+    }
+    if (match[1]==="relay-projections") {
+      const clusterId=url.searchParams.get("clusterId") ?? undefined;
+      return json({projections:registry.listDesktopRelayRegistrations(clusterId)});
     }
     return json({code:"CROSSDESK_REQUEST_INVALID"},400);
   } catch(error) {
