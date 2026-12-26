@@ -334,6 +334,10 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveR
   desktopPeers?: RemoteDesktopRegistration[];
   /** Optional cluster scope for bootstrapping protected CrossDesk desktop projections. */
   desktopProjectionClusterId?: string;
+  /** Optional live source for clustered desktop projections. The source must already be authenticated and scoped. */
+  desktopProjectionSource?: () => RemoteDesktopRegistration[] | Promise<RemoteDesktopRegistration[]>;
+  /** Refresh interval for the live desktop projection source. */
+  desktopProjectionRefreshMs?: number;
   crossdeskDevices?: CrossDeskDeviceRegistry;
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
   stopArchiveRun?: (runId: string) => Promise<void>;
@@ -435,8 +439,19 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const desktopHub = new DesktopSharingHub();
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
-  if (options.desktopProjectionClusterId) {
-    desktopHub.syncRemotes(crossdeskDevices.listDesktopRelayRegistrations(options.desktopProjectionClusterId));
+  const desktopProjectionSource = options.desktopProjectionSource ?? (options.desktopProjectionClusterId
+    ? () => crossdeskDevices.listDesktopRelayRegistrations(options.desktopProjectionClusterId!)
+    : undefined);
+  let desktopProjectionTimer: ReturnType<typeof setInterval> | undefined;
+  if (desktopProjectionSource) {
+    const syncDesktopProjections = async () => {
+      try { desktopHub.syncRemotes(await desktopProjectionSource()); }
+      catch { /* A stale or unavailable projection source must not take down healthy desktops. */ }
+    };
+    void syncDesktopProjections();
+    desktopProjectionTimer = setInterval(() => { void syncDesktopProjections(); },
+      Math.max(1000, Math.min(60000, Math.trunc(options.desktopProjectionRefreshMs ?? 5000))));
+    (desktopProjectionTimer as ReturnType<typeof setInterval> & { unref?: () => void }).unref?.();
   }
   const applications=options.desktopApplications ? {desktop:desktop.applicationBinding(),resolve:options.desktopApplications} : undefined;
   const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
@@ -4127,6 +4142,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let closing: Promise<void> | undefined;
   return { management, machineWeb, browserWorkbench, desktop:desktopHub, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, recoverArchiveStops, recoverPackageAcceptances, shutdown: () => closing ??= (async () => {
     stopped = true;
+    if (desktopProjectionTimer) clearInterval(desktopProjectionTimer);
     perceptionRuntime?.close();
     eventStreams.abort();
     for (const controller of verificationJobs.values()) controller.abort();

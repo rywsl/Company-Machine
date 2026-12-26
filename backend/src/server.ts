@@ -480,6 +480,10 @@ interface BackendAppOptions {
   desktopPeers?: RemoteDesktopRegistration[];
   /** Optional cluster scope for bootstrapping protected CrossDesk desktop projections. */
   desktopProjectionClusterId?: string;
+  /** Optional live source for clustered desktop projections. The source must already be authenticated and scoped. */
+  desktopProjectionSource?: () => RemoteDesktopRegistration[] | Promise<RemoteDesktopRegistration[]>;
+  /** Refresh interval for the live desktop projection source. */
+  desktopProjectionRefreshMs?: number;
   crossdeskDevices?: CrossDeskDeviceRegistry;
   dbPath?: string;
   legacyPath?: string;
@@ -548,8 +552,19 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const desktopHub = new DesktopSharingHub();
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
-  if (options.desktopProjectionClusterId) {
-    desktopHub.syncRemotes(crossdeskDevices.listDesktopRelayRegistrations(options.desktopProjectionClusterId));
+  const desktopProjectionSource = options.desktopProjectionSource ?? (options.desktopProjectionClusterId
+    ? () => crossdeskDevices.listDesktopRelayRegistrations(options.desktopProjectionClusterId!)
+    : undefined);
+  let desktopProjectionTimer: ReturnType<typeof setInterval> | undefined;
+  if (desktopProjectionSource) {
+    const syncDesktopProjections = async () => {
+      try { desktopHub.syncRemotes(await desktopProjectionSource()); }
+      catch { /* A stale or unavailable projection source must not take down healthy desktops. */ }
+    };
+    void syncDesktopProjections();
+    desktopProjectionTimer = setInterval(() => { void syncDesktopProjections(); },
+      Math.max(1000, Math.min(60000, Math.trunc(options.desktopProjectionRefreshMs ?? 5000))));
+    (desktopProjectionTimer as ReturnType<typeof setInterval> & { unref?: () => void }).unref?.();
   }
   const applications=options.desktopApplications ? {desktop:desktop.applicationBinding(),resolve:options.desktopApplications} : undefined;
   const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
@@ -4173,6 +4188,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (stopStarted) return;
     stopStarted = true;
     stopped = true;
+    if (desktopProjectionTimer) clearInterval(desktopProjectionTimer);
     perceptionRuntime?.close();
     unsubscribeAuthorization();
     unsubscribeForemanQueue();

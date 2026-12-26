@@ -69,6 +69,9 @@ test("desktop projections are protected metadata and keep relay credentials inte
     expect(registry.listDesktopRelayRegistrations("cluster-a")[0]?.token).toBe("relay-secret");
     const listed=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/projections",{method:"POST",body:JSON.stringify({clusterId:"cluster-a"}),headers:{"content-type":"application/json"}}),registry,true);
     expect((await listed.json()).projections[0]).not.toHaveProperty("token");
+    const listedGet=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/projections?clusterId=cluster-a"),registry,true);
+    expect(listedGet.status).toBe(200);
+    expect((await listedGet.json()).projections[0].deviceId).toBe(device.deviceId);
     registry.revoke(device.deviceId);
     expect(registry.listDesktopRelayRegistrations("cluster-a")).toEqual([]);
   } finally { registry.close(); }
