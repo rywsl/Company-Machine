@@ -80,3 +80,11 @@ test("remote HTTP desktop calls reject unsafe endpoints and bind the bearer toke
   expect(seen[0]!.headers.get("authorization")).toBe("Bearer secret");
   await expect(Promise.resolve().then(()=>remoteDesktopHttpCall("http://node.example.invalid/relay","secret"))).rejects.toThrow();
 });
+
+test("hub can register a remote desktop without connecting before it is enabled",()=>{
+  const hub=new DesktopSharingHub();
+  const remote=hub.addRemote({id:"node-a",nodeId:"A",machineId:"machine.mac",endpoint:"https://node.example.invalid/api/v1/browser/desktop/relay",
+    token:"short-lived",platform:"darwin",title:"macOS"});
+  expect(remote.status()).toBe("off");
+  expect(hub.list().map(item=>[item.id,item.nodeId,item.machineId])).toEqual([["node-a","A","machine.mac"]]);
+});

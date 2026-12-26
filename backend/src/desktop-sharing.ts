@@ -9,6 +9,12 @@ export type DesktopRegistration = {
   platform?:string;
   desktop:DesktopControl;
 };
+export type RemoteDesktopRegistration = Omit<DesktopRegistration,"desktop"> & {
+  endpoint:string;
+  token:string;
+  accountId?:string;
+  title?:string;
+};
 
 /**
  * Routes a workbench desktop target to one local or remote CrossDesk control.
@@ -30,6 +36,18 @@ export class DesktopSharingHub implements DesktopControl {
     this.unsubs.set(registration.id,notify);
     this.selected ??= registration.id;
     this.changed();
+  }
+
+  /** Register a remote CrossDesk through the authenticated relay contract. */
+  addRemote(registration:RemoteDesktopRegistration) {
+    const desktop=new RemoteDesktop(remoteDesktopHttpCall(registration.endpoint,registration.token),{
+      accountId:registration.accountId??"::mao-desktop",
+      surfaceId:registration.surfaceId??registration.id,
+      title:registration.title??registration.platform??"Desktop",
+      platform:registration.platform??"unknown",
+    });
+    this.add({...registration,desktop});
+    return desktop;
   }
 
   remove(id:string) {
