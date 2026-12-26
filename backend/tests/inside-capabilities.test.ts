@@ -419,6 +419,7 @@ async function appFixture(synchronous:boolean, windows:boolean|"checkbox"=false,
       return {ok:true,epoch};
     }};
   });
+  desktop.setRuntimeLifecycleHook(async () => {});
   const recipe:ApplicationRecipe={revision:"sha256:"+"c".repeat(64),contract:expected,
     identity:{name:"identity",input:{id:"current"},expected:{document:"doc-A"}},
     ...(write && {lookup:{name:"lookup",key:"id"}}),

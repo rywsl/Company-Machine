@@ -18,6 +18,19 @@ test("desktop platform labels match the native CrossDesk target",()=>{
   expect(desktopPlatformTitle("linux")).toBe("Linux");
 });
 
+test("desktop cannot enable without a Machine lifecycle supervisor", async () => {
+  let enabled = false;
+  const desktop = new LocalDesktop({ enable: async () => { enabled = true; return "signed"; }, disable() {} }, () => ({
+    send: async () => ({ ok: true, epoch: 1 }),
+    exited: new Promise(() => {}),
+    close: async () => {},
+  }));
+  await expect(desktop.enable()).rejects.toMatchObject({ code: "CROSSDESK_UNAVAILABLE" });
+  expect(enabled).toBe(false);
+  expect(desktop.status()).toBe("failed");
+  await desktop.disable();
+});
+
 test("desktop installation is opt-in, coalesced, pinned to the platform and cancelled by revocation", async () => {
   const root = mkdtempSync(join(tmpdir(),"mao-host-release-"));
   const cache = join(root,"cache");
@@ -124,6 +137,7 @@ test("a desktop-only workbench streams a real frame format, gates input on sourc
     launches++;
     return {send,exited:new Promise(()=>{}),close:async()=>{closed++;}};
   },clock);
+  desktop.setRuntimeLifecycleHook(async () => {});
   const chrome = { status:()=>({enabled:false,state:"disabled"}) } as ManagedBrowser;
   const viewer = new WorkbenchViewer(chrome,{} as BrowserAuthorizations,async()=>{throw Error("Chrome must stay disabled");},
     ()=>{},clock,()=>false,undefined,desktop);
@@ -178,6 +192,7 @@ if (process.platform === "win32" && process.env.MAO_CROSSDESK_TEST_HOST && proce
       const pipe=startCrossDesk(path);
       return {...pipe,send:(op,args)=>pipe.send(op,op==="bind"?{...args,window:{hwnd:Number(hwnd),pid:Number(pid),created}}:args)};
     });
+    desktop.setRuntimeLifecycleHook(async () => {});
     try {
       expect(Number(pid)).toBe(fixture.pid);
       await desktop.enable();
@@ -222,6 +237,7 @@ test("configuration input needs a unique unchanged unchecked native control even
   const desktop=new LocalDesktop({enable:async()=>"approved",disable(){}},()=>({
     send,close:async()=>{},exited:new Promise(()=>{}),
   }));
+  desktop.setRuntimeLifecycleHook(async () => {});
   const binding=desktop.applicationBinding();
   try {
     await desktop.enable();
@@ -261,6 +277,7 @@ test("desktop takeover invalidates the old MCU source and requires a new observa
   const desktop=new LocalDesktop({enable:async()=>"signed",disable(){}},()=>({
     send,exited:new Promise(()=>{}),close:async()=>{},
   }),clock);
+  desktop.setRuntimeLifecycleHook(async () => {});
   let binding!: DesktopBinding;
   const runtime=desktop.bindRuntime(source=>{binding=source;return new PerceptionRuntime();});
   const active=async()=>true;
@@ -335,6 +352,7 @@ if (process.platform==="win32" && process.env.MAO_CROSSDESK_TEST_HOST && process
         return pipe.send(op,op==="bind"?{...args,window:{hwnd:Number(hwnd),pid:Number(pid),created}}:args);
       }};
     });
+    desktop.setRuntimeLifecycleHook(async () => {});
     const db=new ManagedDatabase(":memory:");
     const journal=mkdtempSync(join(tmpdir(),"mao-crossdesk-native-"));
     let approved=false;

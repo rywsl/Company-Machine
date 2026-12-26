@@ -171,10 +171,8 @@ export class LocalDesktop {
   constructor(private release: Pick<CrossDeskRelease,"enable"|"disable">,
     private launch = startCrossDesk, private clock: Clock = new SystemClock()) {}
 
-  /** Attach the Machine supervisor after the host has been constructed. The
-   * hook is optional so legacy desktops without a declared runtime lifecycle
-   * retain their existing behavior. */
-  setRuntimeLifecycleHook(hook?: RuntimeLifecycleHook) {
+  /** Attach the mandatory Machine supervisor before enabling this desktop. */
+  setRuntimeLifecycleHook(hook: RuntimeLifecycleHook) {
     this.runtimeLifecycleHook = hook;
   }
 
@@ -328,9 +326,11 @@ export class LocalDesktop {
   }
 
   private async start(generation:string) {
-    this.runtimeLifecycleStarted = Boolean(this.runtimeLifecycleHook);
+    const lifecycleHook = this.runtimeLifecycleHook;
+    if (!lifecycleHook) throw new FactoryError("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机桌面必须绑定 Machine 生命周期监管器");
+    this.runtimeLifecycleStarted = true;
     try {
-      if (this.runtimeLifecycleHook) await this.runtimeLifecycleHook("start");
+      await lifecycleHook("start");
       const path = await this.release.enable();
       if (this.generation !== generation) throw unavailable();
       const pipe = this.pipe = this.launch(path);
@@ -343,11 +343,11 @@ export class LocalDesktop {
       await this.frame();
       if (this.pipe !== pipe) throw unavailable();
       await this.deviceLease?.start();
-      if (this.runtimeLifecycleStarted && this.runtimeLifecycleHook) await this.runtimeLifecycleHook("ready");
+      if (this.runtimeLifecycleStarted) await lifecycleHook("ready");
       this.changed();
     } catch (error) {
-      if (this.runtimeLifecycleStarted && this.runtimeLifecycleHook) {
-        await this.runtimeLifecycleHook("degrade", { reason: error instanceof Error ? error.message : "CrossDesk startup failed" }).catch(() => undefined);
+      if (this.runtimeLifecycleStarted) {
+        await lifecycleHook("degrade", { reason: error instanceof Error ? error.message : "CrossDesk startup failed" }).catch(() => undefined);
       }
       this.runtimeLifecycleStarted = false;
       throw error;
