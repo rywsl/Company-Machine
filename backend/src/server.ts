@@ -607,7 +607,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   desktop.setRuntimeLifecycleHook(async (type, details) => {
     const machineId = process.env.MAO_DESKTOP_MACHINE_ID;
     // A LocalDesktop must never run outside the durable Machine supervisor.
-    // Returning here would make the hook look installed while silently
+    // A no-op path here would make the hook look installed while silently
     // dropping every lifecycle transition, leaving CrossDesk unmanaged.
     if (!machineId) throw new FactoryError("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机桌面缺少 MAO_DESKTOP_MACHINE_ID，无法绑定 Machine 生命周期监管器");
     const lifecycle = await machineWeb.development.get(machineId);
