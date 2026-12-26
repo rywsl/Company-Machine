@@ -3,6 +3,7 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { listFiles } from "../backend/mrl/factory/paths";
 import { discoverExternalAcceptanceFiles, misplacedExternalAcceptanceMarkers } from "./external-acceptance-paths";
+import { withoutExternalTestEnvironment } from "./test-environment";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const external = new Set(discoverExternalAcceptanceFiles(root));
@@ -21,15 +22,7 @@ if (!files.length) {
   process.exit(1);
 }
 
-const env = { ...process.env };
-for (const key of [
-  "LEAN_EXE", "MAO_ACCEPTANCE_CHROME", "MAO_TEST_CHROME", "MAO_TEST_CHROME_EXECUTABLE",
-  "MAO_CROSSDESK_TEST_HOST", "MAO_CROSSDESK_TEST_WINDOW", "MAO_CROSSDESK_TEST_CHECKBOX",
-  "MAO_CROSSDESK_PREFLIGHT_HOST", "MAO_CROSSDESK_CANDIDATE_MANIFEST", "MAO_MCU_TEST_MODULE",
-  "MAO_MCU_TEST_LIBRARY", "MAO_MCU_TEST_ORT", "MAO_TEST_MACHINE_POSTGRES_DSN",
-  "MAO_TEST_MACHINE_POSTGRES_PODMAN", "MAO_TEST_POSTGRES_NATIVE_DSN", "MAO_TEST_POSTGRES_NATIVE_CONTAINER",
-  "MAO_TEST_AUTHORED_MACHINE_PODMAN", "MAO_PODMAN_EXECUTABLE", "MAO_TEST_DOCKERHUB_MIRROR",
-]) delete env[key];
+const env = withoutExternalTestEnvironment(process.env);
 
 const result = Bun.spawnSync([
   process.execPath,

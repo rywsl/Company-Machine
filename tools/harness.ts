@@ -10,6 +10,7 @@ import { exactBunTestPath } from "./acceptance-paths";
 import { acceptanceProblems, acceptanceRoots, activePolicyProblems, inspectSpecifications, parseAcceptanceReport } from "./spec-consistency";
 import { listFiles } from "../backend/mrl/factory/paths";
 import { misplacedExternalAcceptanceMarkers } from "./external-acceptance-paths";
+import { withoutExternalTestEnvironment } from "./test-environment";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const decoder = new TextDecoder();
@@ -40,28 +41,6 @@ function acceptanceFiles(root: string): string[] {
     .map((file) => exactBunTestPath(root, file, acceptanceRoots))
     .sort();
 }
-
-const externalEnvironmentKeys = [
-  "LEAN_EXE",
-  "MAO_ACCEPTANCE_CHROME",
-  "MAO_TEST_CHROME",
-  "MAO_TEST_CHROME_EXECUTABLE",
-  "MAO_CROSSDESK_TEST_HOST",
-  "MAO_CROSSDESK_TEST_WINDOW",
-  "MAO_CROSSDESK_TEST_CHECKBOX",
-  "MAO_CROSSDESK_PREFLIGHT_HOST",
-  "MAO_CROSSDESK_CANDIDATE_MANIFEST",
-  "MAO_MCU_TEST_MODULE",
-  "MAO_MCU_TEST_LIBRARY",
-  "MAO_MCU_TEST_ORT",
-  "MAO_TEST_MACHINE_POSTGRES_DSN",
-  "MAO_TEST_MACHINE_POSTGRES_PODMAN",
-  "MAO_TEST_POSTGRES_NATIVE_DSN",
-  "MAO_TEST_POSTGRES_NATIVE_CONTAINER",
-  "MAO_TEST_AUTHORED_MACHINE_PODMAN",
-  "MAO_PODMAN_EXECUTABLE",
-  "MAO_TEST_DOCKERHUB_MIRROR",
-];
 
 function workerCount(): number {
   const configured = Number.parseInt(process.env.MAO_VERIFY_WORKERS ?? "4", 10);
@@ -132,8 +111,7 @@ async function runAcceptanceShard(files: string[], report: string, json: boolean
 async function acceptance(spec: Awaited<ReturnType<typeof inspectSpecifications>>, json: boolean) {
   const directory = mkdtempSync(join(tmpdir(), "mao-acceptance-"));
   try {
-    const isolatedEnv = { ...process.env };
-    for (const key of externalEnvironmentKeys) delete isolatedEnv[key];
+    const isolatedEnv = withoutExternalTestEnvironment(process.env);
     const env = prepareAcceptanceGitFixture(directory, isolatedEnv);
     // The default unit and acceptance suite is self-contained. Browser,
     // CrossDesk, database-server and other host integrations are registered

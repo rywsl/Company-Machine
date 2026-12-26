@@ -4,6 +4,7 @@ import { expect, test } from "bun:test";
 import { exactBunTestPath } from "../../tools/acceptance-paths";
 import { testProcessWindowPolicy } from "../../tools/test-windows";
 import { discoverExternalAcceptanceFiles, externalAcceptanceRelativeFiles, misplacedExternalAcceptanceMarkers } from "../../tools/external-acceptance-paths";
+import { withoutExternalTestEnvironment } from "../../tools/test-environment";
 
 test("Windows test processes hide console windows including CrossDesk fixtures", () => {
   const original = process.env.MAO_CROSSDESK_TEST_WINDOW;
@@ -163,6 +164,17 @@ test("external acceptance files are discovered from source markers and stay insi
   expect(files.length).toBeGreaterThan(0);
   expect(externalAcceptanceRelativeFiles(root).every(file => file.startsWith("backend/tests/") || file.startsWith("backend/runtime/") || file.startsWith("backend/mrl/") || file.startsWith("tests/fakes/"))).toBe(true);
   expect(misplacedExternalAcceptanceMarkers(root)).toEqual([]);
+});
+
+test("default test runners strip external host and service configuration", () => {
+  const env = withoutExternalTestEnvironment({
+    MAO_TEST_UI_CHROME: "chrome",
+    MAO_TEST_WEB_RUNTIME: "1",
+    MAO_POSTGRES_DSN: "postgres://outside",
+    MAO_CONTAINER_RUNTIME: "podman",
+    MAO_UNRELATED_ENV: "keep",
+  });
+  expect(env).toEqual({ MAO_UNRELATED_ENV: "keep" });
 });
 
 test("Bun acceptance uses exact repository-relative files and cannot select output copies", () => {
