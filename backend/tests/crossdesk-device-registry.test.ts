@@ -190,6 +190,25 @@ test("cluster desktop write leases are single-holder, fenced by epoch, and revok
   } finally { registry.close(); }
 });
 
+test("relay credential rotation advances connection epoch and clears the old write lease",()=>{
+  const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const registry=new CrossDeskDeviceRegistry(":memory:",clock);
+  try {
+    const registration=registry.register(registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-26T01:00:00Z"}).token,{platform:"linux",arch:"x64"});
+    const device=registration.device;
+    const projection={nodeId:"node-a",machineId:"machine-a",surfaceId:"desktop-a",title:"Desktop",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay-a"};
+    expect(registry.upsertDesktopProjection(device.deviceId,projection).connectionEpoch).toBe(1);
+    const lease=registry.acquireDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"operator-a",kind:"human"});
+
+    const rotated=registry.upsertDesktopProjection(device.deviceId,{...projection,token:"relay-b"});
+    expect(rotated.connectionEpoch).toBe(2);
+    expect(()=>registry.renewDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"operator-a",epoch:lease.lease.epoch,token:lease.token}))
+      .toThrow("失效");
+    const replacement=registry.acquireDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"operator-b",kind:"human"});
+    expect(replacement.lease.epoch).toBe(1);
+  } finally { registry.close(); }
+});
+
 test("cluster desktop leases expire without allowing a stale token to reacquire",()=>{
   const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
   const registry=new CrossDeskDeviceRegistry(":memory:",clock);
