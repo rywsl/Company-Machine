@@ -189,6 +189,30 @@ export class DesktopSharingHub implements DesktopControl {
   list() { return [...this.entries.values()]; }
   tabs():DesktopTab[] { return this.list().flatMap(({desktop}) => desktop.tab() ? [desktop.tab()!] : []); }
 
+  /**
+   * Resolve the application MCP catalog attached to one Machine desktop.
+   *
+   * The lookup deliberately uses the Machine identity carried by the
+   * registration instead of a caller supplied relay endpoint. This gives
+   * clustered MAO nodes the same bounded application surface as the local
+   * desktop while keeping transport credentials and relay details inside the
+   * hub.
+   */
+  applicationCatalogForMachine(machineId:string):CrossDeskApplicationCatalog {
+    if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(machineId)) throw new Error("桌面 Machine 标识无效");
+    const registration = this.list().find(item => item.machineId === machineId || item.id === machineId);
+    const catalog = registration?.desktop.applicationCatalog;
+    if (!registration || !catalog || !registration.desktop.tab()) throw new Error("桌面应用 MCP 不可用");
+    return catalog;
+  }
+
+  /** Return a bounded Provider for a reviewed application on a local or
+   * clustered desktop. Callers still receive the catalog's revision and
+   * generation fences through the returned action contexts. */
+  applicationProviderForMachine(machineId:string, applicationId:string) {
+    return this.applicationCatalogForMachine(machineId).provider(applicationId);
+  }
+
   async relay(request:Record<string,unknown>):Promise<Record<string,unknown>> {
     const id=request.desktopId;
     if (typeof id!=="string") throw new Error("桌面目标缺失");

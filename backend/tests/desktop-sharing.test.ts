@@ -108,6 +108,26 @@ test("cluster desktop relay exposes only the registered CrossDesk application ca
     .rejects.toThrow("代次");
 });
 
+test("Machine-scoped application catalog resolves local and clustered desktops without exposing relay details", async () => {
+  const hub = new DesktopSharingHub();
+  const target = fake("remote");
+  target.applicationCatalog = new CrossDeskApplicationCatalog(async (op, args) => {
+    if (op === "application.catalog") return {
+      applicationId: args.applicationId, generation: "app-v2", revision: "r2",
+      tools: [{ name: "editor.inspect", inputSchema: {}, effect: "read" }],
+    };
+    return { result: { structuredContent: { ok: true } } };
+  });
+  hub.add({ id: "remote", nodeId: "N", machineId: "machine.remote", desktop: target });
+  const catalog = hub.applicationCatalogForMachine("machine.remote");
+  await expect(catalog.discover("editor")).resolves.toMatchObject({ generation: "app-v2", revision: "r2" });
+  await expect(hub.applicationProviderForMachine("machine.remote", "editor")).resolves.toMatchObject({
+    actions: [{ name: "editor.inspect" }],
+  });
+  expect(() => hub.applicationCatalogForMachine("machine.unknown")).toThrow("桌面应用 MCP 不可用");
+  expect(() => hub.applicationCatalogForMachine("https://relay.invalid")).toThrow("桌面 Machine 标识无效");
+});
+
 test("desktop relay rejects an old clustered connection epoch after gateway replacement", async()=>{
   const hub=new DesktopSharingHub();
   hub.add({id:"node-a",nodeId:"A",machineId:"machine.win",surfaceId:"desktop.win",connectionEpoch:2,desktop:fake("win")});
