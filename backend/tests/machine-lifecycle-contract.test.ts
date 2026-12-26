@@ -93,7 +93,11 @@ test("runtime lifecycle blocks unsafe recovery and preserves Foreman accountabil
   record = transitionMachineRuntimeLifecycle(record, { type: "block", actor: operator, expectedGeneration: 0, incidentId: "incident-1", reason: "crossdesk_lost", at: times.progressBy });
   record = transitionMachineRuntimeLifecycle(record, { type: "handoff", actor: operator, expectedGeneration: 0, target: foreman, reason: "operator_unresolved", at: times.progressBy });
   expect(record.accountableOwner).toEqual(foreman);
+  expect(record.generation).toBe(1);
   expect(() => transitionMachineRuntimeLifecycle(record, { type: "start", actor: operator, expectedGeneration: 0, at: times.progressBy })).toThrow();
+  expect(() => transitionMachineRuntimeLifecycle(record, { type: "start", actor: foreman, expectedGeneration: 0, at: times.progressBy })).toThrow();
+  const resumed = transitionMachineRuntimeLifecycle(record, { type: "start", actor: foreman, expectedGeneration: 1, at: times.progressBy });
+  expect(resumed.generation).toBe(2);
 });
 
 test("runtime ready keeps an existing configuration digest stable", () => {

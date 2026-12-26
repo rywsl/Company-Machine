@@ -250,7 +250,10 @@ export function transitionMachineRuntimeLifecycle(record: MachineRuntimeLifecycl
   const evidence = [...record.evidence, { type: event.type, at, actor: { ...event.actor }, ...(event.type === "block" && { incidentId: event.incidentId }), ...("reason" in event && event.reason && { reason: event.reason }) }];
   if (event.type === "handoff") {
     if (!owner(event.target) || event.target.role !== "foreman") invalid("runtime_handoff_target");
-    return { ...record, accountableOwner: { ...event.target }, nextWakeAt: at, evidence };
+    // A handoff creates a new authority epoch. Keeping the same generation
+    // would allow an already-issued supervisor event to race with the new
+    // Foreman owner after accountability changed.
+    return { ...record, accountableOwner: { ...event.target }, generation: record.generation + 1, nextWakeAt: at, evidence };
   }
   const generation = event.type === "start" && ["stopped", "degraded", "blocked"].includes(record.status) ? record.generation + 1 : record.generation;
   if (event.type === "ready" && event.expectedGeneration !== generation) invalid("runtime_generation");
