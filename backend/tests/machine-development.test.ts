@@ -564,6 +564,7 @@ test("Machine configuration tasks persist through the lifecycle API and bind the
     await service.execute("machine.lifecycle.transition", { ...args, type: "publish", releaseId: "release-lifecycle-1", at: at(20) }, foreman);
     const published = await service.execute("machine.dev.publish", { ...args, commit: committed.commit }, foreman) as MachineDevelopmentRecord;
     expect(published.state.active?.id).toBe("release-lifecycle-1");
+    expect(published.state.active?.configurationTaskRef).toMatch(/^sha256:[0-9a-f]{64}$/);
     const inspected = await service.execute("machine.lifecycle.inspect", args, foreman) as { task: { status: string; ref: string; releaseId?: string }; history: unknown[] };
     expect(inspected.task).toMatchObject({ status: "published", releaseId: "release-lifecycle-1" });
     expect(inspected.task.ref).toMatch(/^sha256:[0-9a-f]{64}$/);

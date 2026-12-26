@@ -81,6 +81,8 @@ export type MachinePublishCandidate = {
   scope: MachineScope;
   runtime: MachineRuntimeManifest;
   lifecycle?: import("./machine-web-policy").WebLifecycle;
+  /** Stable configuration-task identity used by runtime, desktop and receipts. */
+  configurationTaskRef?: string;
   expectedImageDigest?: string;
 };
 

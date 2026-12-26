@@ -113,6 +113,7 @@ export class MachineWebPlatform {
     const generation=webIntent?.generation??active.id;
     const instanceId=running?.instance.instanceId;
     return {machineId:id,releaseId:active.id,generation,desired,observed,
+      ...(active.configurationTaskRef && {configurationTaskRef:active.configurationTaskRef}),
       ...(instanceId && {instanceId,instanceRef:machineInstanceRef(id,active.id,instanceId,generation),provider:running.instance.provider}),
       policy:active.lifecycle?.revision,requestId:webIntent?.requestId,runtimeError:this.problems.get(id)};
   }

@@ -617,6 +617,7 @@ export class MachineDevelopment {
     const pinned=previous!==undefined || args.lifecycle===undefined && inherited?.lifecycle?.mode==="custom";
     const {lifecycle}=webLifecycle(runtime,pinned?inherited?.lifecycle:args.lifecycle,pinned);
     const candidate = { machineId, businessSystemId, projectId, commit, sourceRef, scope: approval.scope, runtime, lifecycle,
+      ...(state.configurationTask && { configurationTaskRef: configurationTaskRef(state.configurationTask) }),
       expectedImageDigest: previous?.imageDigest ?? (restored && restored.commit === commit ? restored.imageDigest : undefined) };
     if (op === "machine.dev.publish" && state.configurationTask?.revision !== undefined
       && state.configurationTask.revision !== commit) {
@@ -644,6 +645,7 @@ export class MachineDevelopment {
     }
     const imageDigest = prepared.imageDigest;
     const release = { machineId, businessSystemId, projectId, commit, sourceRef, scope: approval.scope, runtime, lifecycle, imageDigest,
+      ...(candidate.configurationTaskRef && { configurationTaskRef: candidate.configurationTaskRef }),
       id: releaseId, approvalId: approval.id, publishedBy: actor.id, publishedAt: this.store.timestamp() };
     try {
       if (!/^sha256:[0-9a-f]{64}$/.test(imageDigest) || candidate.expectedImageDigest && candidate.expectedImageDigest !== imageDigest) {
