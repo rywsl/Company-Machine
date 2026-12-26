@@ -33,6 +33,28 @@ test("proof elaborator supports a restricted Eq.rec term", () => {
   new ProofElaborator().check(proof, proposition, context);
 });
 
+test("Eq.rec requires a Sort-valued motive", () => {
+  const context = new Map([["h", term("Eq Nat zero zero")]]);
+  const proof: ProofTerm = {
+    kind: "eqRec",
+    motive: term("fun (n:Nat) => zero"),
+    equality: { kind: "var", name: "h" },
+    value: { kind: "var", name: "zero" },
+  };
+  expect(() => new ProofElaborator().check(proof, term("Nat"), context)).toThrow(/Sort-valued family/);
+});
+
+test("Eq.rec rejects equality proofs whose endpoints do not inhabit the carrier", () => {
+  const context = new Map([["h", term("Eq Nat zero true")]]);
+  const proof: ProofTerm = {
+    kind: "eqRec",
+    motive: term("fun (n:Nat) => Nat"),
+    equality: { kind: "var", name: "h" },
+    value: { kind: "var", name: "zero" },
+  };
+  expect(() => new ProofElaborator().check(proof, term("Nat"), context)).toThrow(/endpoints do not inhabit/);
+});
+
 test("proof elaborator reports proof-specific failures", () => {
   const elaborator = new ProofElaborator();
   expect(() => elaborator.check({ kind: "rfl" }, term("Eq Nat zero true"))).toThrow(/rfl/);

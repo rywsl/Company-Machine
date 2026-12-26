@@ -74,6 +74,31 @@ function apply(motive: DTerm, value: DTerm): DTerm {
   return { kind: "app", fn: motive, arg: value };
 }
 
+function ensureSortValued(
+  term: DTerm,
+  context: DependentContext,
+  globals: DependentGlobals,
+  message: string,
+): void {
+  const type = normalizeDependent(inferDependentType(term, context, globals));
+  if (type.kind !== "sort") return proofError("MRL-PROOF-EQREC", message);
+}
+
+function ensureMotiveSortValued(
+  motive: DTerm,
+  context: DependentContext,
+  globals: DependentGlobals,
+): void {
+  const normalized = normalizeDependent(motive);
+  if (normalized.kind !== "lam") return proofError("MRL-PROOF-EQREC", "Eq.rec motive must be a lambda family");
+  const bodyType = normalizeDependent(inferDependentType(
+    normalized.body,
+    new Map([...context, [normalized.param, normalized.paramType]]),
+    globals,
+  ));
+  if (bodyType.kind !== "sort") return proofError("MRL-PROOF-EQREC", "Eq.rec motive must return a Sort-valued family");
+}
+
 function inferProofType(
   proof: ProofTerm,
   context: DependentContext,
@@ -112,11 +137,22 @@ function inferProofType(
   const equalityTypeTerm = inferProofType(proof.equality, context, globals);
   const equality = equalityParts(equalityTypeTerm, globals);
   if (!equality) return proofError("MRL-PROOF-EQREC", "Eq.rec requires an equality proof");
+  ensureSortValued(equality.type, context, globals, "Eq.rec equality carrier must be a type");
+  try {
+    checkDependentTerm(equality.left, equality.type, context, globals);
+    checkDependentTerm(equality.right, equality.type, context, globals);
+  } catch (error) {
+    if (error instanceof MrlKernelError) {
+      return proofError("MRL-PROOF-EQREC", "Eq.rec equality endpoints do not inhabit the carrier");
+    }
+    throw error;
+  }
   const motiveType = normalizeDependent(inferDependentType(proof.motive, context, globals));
   if (motiveType.kind !== "pi") return proofError("MRL-PROOF-EQREC", "Eq.rec motive must be a function over the equality type");
   if (!dependentEqual(motiveType.paramType, equality.type)) {
     return proofError("MRL-PROOF-EQREC", "Eq.rec motive domain does not match the equality type");
   }
+  ensureMotiveSortValued(proof.motive, context, globals);
   checkProofTerm(proof.value, apply(proof.motive, equality.left), context, globals);
   return apply(proof.motive, equality.right);
 }

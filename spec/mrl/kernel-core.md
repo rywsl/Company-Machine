@@ -58,7 +58,9 @@ universes, inductive elimination, tactics or proof automation.
 
 `backend/mrl/proof-terms.ts` checks an explicit proof-term AST against the
 Stage 3 kernel. It supports proof variables, lambda and application terms,
-definitionally checked `rfl`, and a restricted `Eq.rec` transport term. The
+definitionally checked `rfl`, and a restricted `Eq.rec` transport term. `Eq.rec`
+checks that the equality endpoints inhabit the carrier and that its motive is a
+Sort-valued family over that carrier. The
 `ProofElaborator` and `elaborateTheorem` APIs return a checked theorem record
 or a stable `MRL-PROOF-*` diagnostic. This is an executable proof-term slice,
 not a complete elaborator, tactic framework, inductive theorem prover or claim
