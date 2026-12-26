@@ -1,7 +1,7 @@
 import { FactoryError } from "./legacy/errors";
 import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 
-export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|revoke|projection|projections))?$/;
+export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|heartbeat|revoke|projection|projections))?$/;
 const json=(body:unknown,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
 
 export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDeskDeviceRegistry,admin:boolean) {
@@ -15,7 +15,12 @@ export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDes
   try {
     if (match[1]==="register") {
       const value=body as Record<string,unknown>;
-      return json(registry.register(String(value.token??""),{platform:String(value.platform??""),arch:String(value.arch??"")}),201);
+      const registration=registry.register(String(value.token??""),{platform:String(value.platform??""),arch:String(value.arch??"")});
+      return json({...registration.device,authToken:registration.authToken},201);
+    }
+    if (match[1]==="heartbeat") {
+      const value=body as Record<string,unknown>;
+      return json(registry.heartbeat(String(value.deviceId??""),String(value.authToken??"")));
     }
     if (!admin) return json({code:"FORBIDDEN_ROLE"},403);
     const value=body as Record<string,unknown>;
