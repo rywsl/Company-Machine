@@ -10,6 +10,25 @@ export type CheckboxEnable={type:"enable_checkbox";box:[number,number,number,num
 type Reply = { status?:string; elements?:unknown; ok:boolean; epoch:number; writer?:string; frame?:number; format?:string; width?:number; height?:number; pixels?:string };
 export type DesktopFrame = { elements?:ControlGeometry[]; width:number; height:number; frame:number; pixels:Uint8Array; generation:string };
 export type DesktopCommand = (op:string, args:Record<string,unknown>) => Promise<Reply>;
+export type DesktopTab = {accountId:string; id:string; title:string; url:string; desktop:true};
+/** Workbench-facing contract shared by local and clustered CrossDesk desktops. */
+export type DesktopControl = {
+  onChange(callback:()=>void):void;
+  status():string;
+  tab():DesktopTab|undefined;
+  tabs?():DesktopTab[];
+  select?(account:string,tab:string):DesktopControl;
+  matches(account:string,tab:string):boolean;
+  controlStatus(account?:string,tab?:string):string;
+  frame():Promise<DesktopFrame>;
+  checkHumanControl(account:string,tab:string,token:string):void;
+  claim(account:string,tab:string,current:()=>Promise<boolean>):Promise<{token:string}>;
+  renew(account:string,tab:string,token:string):void;
+  finishControl(account:string,tab:string,token:string,mode:"pause"|"clear"|"handback",current?:()=>Promise<boolean>):Promise<void>;
+  input(account:string,tab:string,token:string,value:BrowserInput,current:()=>Promise<boolean>):Promise<unknown>;
+  enable():Promise<void>;
+  disable(failed?:boolean):Promise<void>;
+};
 type Agent = { id: string; generation: string; epoch: number; live: () => Promise<boolean>; revoke: () => void };
 export type DesktopObservation={input:{width:number;height:number;rgb:Uint8Array};sourceSequence:number;sourceGeneration:string;
   independent:true;elements:ControlGeometry[]};
@@ -127,7 +146,7 @@ export class LocalDesktop {
   private pulse?:ReturnType<typeof setInterval>;
   private capture?:Promise<DesktopFrame>;
   private until = 0;
-  private changed = () => {};
+  private readonly changeListeners = new Set<()=>void>();
   constructor(private release: Pick<CrossDeskRelease,"enable"|"disable">,
     private launch = startCrossDesk, private clock: Clock = new SystemClock()) {}
 
@@ -249,9 +268,10 @@ export class LocalDesktop {
     };
   }
 
-  onChange(callback:()=>void) { this.changed = callback; }
+  onChange(callback:()=>void) { this.changeListeners.add(callback); }
+  private changed() { for (const listener of this.changeListeners) { try { listener(); } catch { /* observers cannot break desktop control */ } } }
   status() { return this.mode; }
-  tab() {
+  tab():DesktopTab|undefined {
     return this.generation && (this.mode === "watch" || this.mode === "paused")
       ? {accountId,id:this.generation,title:"Windows",url:"",desktop:true} : undefined;
   }

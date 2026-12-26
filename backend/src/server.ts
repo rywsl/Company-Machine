@@ -1,4 +1,5 @@
 import { LocalDesktop } from "./crossdesk-local";
+import { DesktopSharingHub } from "./desktop-sharing";
 import { hostRelease } from "./crossdesk-release";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
@@ -426,6 +427,7 @@ export interface BackendApp {
   readonly management: ManagementPlane;
   readonly machineWeb: MachineWebPlatform;
   readonly browserWorkbench: BrowserWorkbench;
+  readonly desktop: DesktopSharingHub;
   store: SqliteStore;
   events: EventBus;
   vault: VaultAccess;
@@ -534,11 +536,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     ownsDatabase:true,database:async()=>managementDatabase(unfencedStore),notify:id=>dispatchForemanIfConfigured(id)
   });
   const desktop = new LocalDesktop(hostRelease(storageRoot,process.env));
+  const desktopHub = new DesktopSharingHub();
+  desktopHub.add({id:"local",desktop});
   const applications=options.desktopApplications ? {desktop:desktop.applicationBinding(),resolve:options.desktopApplications} : undefined;
   const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
   const managedBrowser = new ManagedBrowser({ root: join(storageRoot, "browser"), ...options.browser });
   const researchBrowser = new ResearchBrowserRuntime({ root: join(storageRoot, "research-browser"), executable: options.browser?.executable, browser: managedBrowser });
-  const browserWorkbench = new BrowserWorkbench(managedBrowser, store, storage.secret, id => dispatchOperatorRun(id), { desktop, publicOrigin: process.env.MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback });
+  const browserWorkbench = new BrowserWorkbench(managedBrowser, store, storage.secret, id => dispatchOperatorRun(id), { desktop:desktopHub, publicOrigin: process.env.MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback });
   const events = new EventBus(store);
   const unsubscribeAuthorization = events.subscribe(event => browserWorkbench.onBusinessEvent(event));
   const deliveries = new DeliveryWebhookManager(store, events, storage?.secret ?? new LocalSecretProvider(vault), globalThis.fetch, store.clock, async () => (await management.start()).ledger);
@@ -4186,7 +4190,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     storage.state.close();
     store.close();
   };
-  return { management, machineWeb, browserWorkbench, store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
+  return { management, machineWeb, browserWorkbench, desktop:desktopHub, store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
 }
 
 function isArchiveRoute(path: string): boolean {

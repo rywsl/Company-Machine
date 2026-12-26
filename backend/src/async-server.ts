@@ -1,4 +1,5 @@
 import { LocalDesktop } from "./crossdesk-local";
+import { DesktopSharingHub } from "./desktop-sharing";
 import { hostRelease } from "./crossdesk-release";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
@@ -295,6 +296,7 @@ export interface AsyncBusinessApp {
   readonly management: ManagementPlane;
   readonly machineWeb: Promise<MachineWebPlatform>;
   readonly browserWorkbench: Promise<BrowserWorkbench>;
+  readonly desktop: DesktopSharingHub;
   readonly storage: AsyncStorageProviders;
   readonly store: Promise<AsyncBusinessStore>;
   readonly legacy: Promise<AsyncLegacyRuntime>;
@@ -421,6 +423,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const desktop = new LocalDesktop(hostRelease(asyncRoot,env));
+  const desktopHub = new DesktopSharingHub();
+  desktopHub.add({id:"local",desktop});
   const applications=options.desktopApplications ? {desktop:desktop.applicationBinding(),resolve:options.desktopApplications} : undefined;
   const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
   const managedBrowser = options.browserOwner?.managedBrowser ?? new ManagedBrowser({ root: join(asyncRoot, "browser"), ...options.browser });
@@ -465,7 +469,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   // application before any legacy repository can be exposed.
   const browserWorkbench = options.browserOwner ? Promise.resolve(options.browserOwner.workbench) : storePromise.then(store => new BrowserWorkbench(managedBrowser, store, storage.secret,
     id => { void dispatchersPromise.then(d => d.operator?.(id, store)).catch(() => undefined); },
-    { desktop, publicOrigin: (options.env ?? process.env).MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback }));
+    { desktop:desktopHub, publicOrigin: (options.env ?? process.env).MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback }));
   void browserWorkbench.catch(() => undefined);
   const registryWaiters = new Map<string, Set<() => void>>();
   const resumeAppliedRegistryWaiter = async (store: AsyncBusinessStore, id: string) => {
@@ -4104,7 +4108,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
 
   let closing: Promise<void> | undefined;
-  return { management, machineWeb, browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, recoverArchiveStops, recoverPackageAcceptances, shutdown: () => closing ??= (async () => {
+  return { management, machineWeb, browserWorkbench, desktop:desktopHub, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, recoverArchiveStops, recoverPackageAcceptances, shutdown: () => closing ??= (async () => {
     stopped = true;
     perceptionRuntime?.close();
     eventStreams.abort();

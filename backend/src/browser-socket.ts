@@ -1,4 +1,4 @@
-import { desktopBitmap, type LocalDesktop } from "./crossdesk-local";
+import { desktopBitmap, type DesktopControl } from "./crossdesk-local";
 import { BrowserControl, controlPath } from "./browser-control";
 import { randomUuid, type Clock } from "./legacy/foundation";
 import type { ManagedBrowser } from "./managed-browser";
@@ -48,7 +48,7 @@ export class WorkbenchSockets {
   private stopped=false;
   private readonly viewers = new Set<BrowserViewer>();
   private readonly unsubscribe: () => void;
-  constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private clock: Clock, private showWorkbench: () => boolean, private publicOrigin?:string, private desktop?: LocalDesktop) {
+  constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private clock: Clock, private showWorkbench: () => boolean, private publicOrigin?:string, private desktop?: DesktopControl) {
     this.unsubscribe = chrome.subscribe(kind => {
       if (kind === "document") for (const viewer of this.viewers) viewer.refreshAuthorization?.();
       else this.changed();
@@ -182,7 +182,7 @@ export class WorkbenchViewer {
   private startingFrames = false;
   private frameChecking = false;
   constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private command: Command, private remove: () => void,
-    private clock: Clock, private showWorkbench: () => boolean, private scope?: AuthorizationWorkbench, private desktop?: LocalDesktop) {
+    private clock: Clock, private showWorkbench: () => boolean, private scope?: AuthorizationWorkbench, private desktop?: DesktopControl) {
     this.control = new BrowserControl(chrome, clock, value => this.send(value), scope ? this.projectionOwner : undefined,
       scope ? () => { this.auth.returnNative(scope.id); } : undefined, desktop);
   }
@@ -253,9 +253,9 @@ export class WorkbenchViewer {
           this.viewDialog = dialog;
         } else {
           workspace = status.showWorkbench && status.state === "ready" && watch.workspace ? await this.chrome.workspaceTabs() : undefined;
-          const desktop = this.desktop?.tab();
-          if (desktop && watch.workspace) {
-            workspace = {tabs:[...(workspace?.tabs ?? []),desktop],defaultAccountId:workspace?.defaultAccountId ?? ""};
+          const desktops = this.desktop?.tabs?.() ?? (this.desktop?.tab() ? [this.desktop.tab()!] : []);
+          if (desktops.length && watch.workspace) {
+            workspace = {tabs:[...(workspace?.tabs ?? []),...desktops],defaultAccountId:workspace?.defaultAccountId ?? ""};
           }
           this.emptyAccount = workspace && !workspace.tabs.length ? workspace.defaultAccountId : undefined;
           const view = this.view;
@@ -439,6 +439,7 @@ export class WorkbenchViewer {
   private async project(account: string, tab: string, viewport: Viewport, generation: number, controller: AbortController) {
     this.generation=generation;
     if (!this.scope && this.desktop?.matches(account,tab)) {
+      this.desktop.select?.(account,tab);
       while (!controller.signal.aborted && this.desktop.matches(account,tab)) {
         if (!this.inFlight && !this.latest && (this.socket?.getBufferedAmount() ?? Infinity) < 512*1024) {
           const image = await this.desktop.frame();

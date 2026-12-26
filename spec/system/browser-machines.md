@@ -99,6 +99,8 @@
 - 实现：`backend/src/crossdesk-local.ts#LocalDesktop`
 - 实现：`backend/src/crossdesk-local.ts#startCrossDesk`
 - 实现：`backend/src/crossdesk-local.ts#desktopBitmap`
+- 实现：`backend/src/desktop-sharing.ts#DesktopSharingHub`
+- 实现：`backend/src/desktop-sharing.ts#RemoteDesktop`
 - 实现：`backend/src/business-resource-grants.ts#getPendingBusinessResourceSignal`
 - 实现：`backend/src/business-resource-grants.ts#completeBrowserResource`
 - 实现：`backend/src/business-resource-grants.ts#recoverBusinessResourceWaits`
@@ -212,6 +214,8 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 服务端启用路径要求签名覆盖 channel.sequence、channel.expiresAt 和可选 channel.fallbackDigest。本机持久化已验证的最高序号和最近通过自检的版本，不保存临时 URL、配对信息或控制租约。过期清单、序号倒退、同序号内容改变和签名失败均阻止加载。下载或体检失败时只允许回退到当前清单明确批准、已通过签名验证的上次版本。运行 --self-test 前后均复核二进制文件，要求明确返回无输入权的协议体检回执。升级和回退均需重新确认共享。单独使用 CrossDeskRelease 读取旧格式仅限从未使用过签名频道的兼容入口。
 
 工作台不要求同时开启 Chrome。管理员连接按当前代次订阅已授权窗口，私人浏览器连接不发布桌面。画面使用 BGRX32 到 BMP 的局部适配，当前仅用于本机兼容窗口。手动输入沿用显式接管。可选的受信 `desktopRuntime` 为已授权 MCU 会话提供 RGB 观察、输入前复核和授权失效通知。未配置时仅开放人工操作。接管先冻结旧代，新输入需等待原生进程确认释放。Agent 每次发送前要有未消费、未过期且与当前内容一致的观察。输入已分发不代表业务成功。
+
+工作台的桌面入口由 `DesktopControl` 统一表示。本机 `LocalDesktop` 与通过受信节点连接登记的 `RemoteDesktop` 都必须提供相同的观察、接管、输入、心跳和交还语义。`DesktopSharingHub` 只路由已登记的桌面，不保存 CrossDesk 凭据。一个工作台可以显示多个已登记桌面，按 `accountId` 与 `tabId` 选择目标。观看不会取得写权，所有来源仍由目标桌面自己的代次和租约裁决。远端传输失效时只撤销该桌面，不把输入转到另一台机器。
 
 ### 5.3 本机浏览器
 

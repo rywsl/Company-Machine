@@ -1,4 +1,4 @@
-import { LocalDesktop } from "./crossdesk-local";
+import type { DesktopControl } from "./crossdesk-local";
 import type { SqliteStore } from "./db";
 import type { AsyncBusinessStore } from "./async-db";
 import type { SecretProvider } from "./providers";
@@ -37,7 +37,7 @@ export class BrowserWorkbench {
   private workbenchProjection = new AbortController();
   private settingsWrites = Promise.resolve();
   constructor(private chrome: ManagedBrowser, private store: Store, private secret: SecretProvider, dispatch: (id:string)=>void,
-    private options: {localTest?:boolean; publicOrigin?:string; desktop?:LocalDesktop} = {}) {
+    private options: {localTest?:boolean; publicOrigin?:string; desktop?:DesktopControl} = {}) {
     this.auth = new BrowserAuthorizations(store,chrome,secret, async (spec,secretRequestId) => {
       const runs = await completeBrowserResource(store,{signalId:spec.signalId,name:spec.name,accountId:spec.accountId,secretRequestId});
       for (const id of runs) dispatch(id);

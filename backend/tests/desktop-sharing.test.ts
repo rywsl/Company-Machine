@@ -1,0 +1,58 @@
+import { expect, test } from "bun:test";
+import { DesktopSharingHub, RemoteDesktop } from "../src/desktop-sharing";
+import type { BrowserInput } from "../src/managed-browser";
+import type { DesktopControl, DesktopFrame, DesktopTab } from "../src/crossdesk-local";
+
+function fake(id:string):DesktopControl {
+  let mode="watch", token:string|undefined, frame=0, listener=()=>{};
+  const tab:DesktopTab={accountId:"::mao-desktop",id,title:id,url:"",desktop:true};
+  const image=():DesktopFrame=>({width:1,height:1,frame:++frame,pixels:new Uint8Array([1,2,3,0]),generation:id});
+  return {
+    onChange(callback){listener=callback;}, status:()=>mode, tab:()=>mode==="off"?undefined:tab,
+    tabs:()=>[tab], matches:(account,current)=>account===tab.accountId&&current===tab.id,
+    controlStatus:()=>token?"human":"free", frame:async()=>image(), checkHumanControl:(a,t,v)=>{
+      if(a!==tab.accountId||t!==tab.id||v!==token)throw Error("stale");
+    }, claim:async(a,t,current)=>{if(!await current())throw Error("inactive");token="token-"+id;mode="paused";listener();return {token};},
+    renew(a,t,v){if(v!==token)throw Error("stale");}, finishControl:async(a,t,v,kind,current)=>{
+      if(v!==token)throw Error("stale"); token=undefined; if(kind==="handback"&&current&&await current())mode="watch"; listener();
+    }, input:async(a,t,v,input,current)=>{if(v!==token||!await current())throw Error("stale");return input;},
+    enable:async()=>{mode="watch";listener();}, disable:async()=>{mode="off";listener();},
+  };
+}
+
+test("desktop sharing hub exposes every registered desktop and routes explicit takeover by target", async()=>{
+  const hub=new DesktopSharingHub();
+  const first=fake("win");
+  const second=fake("mac");
+  hub.add({id:"node-a",nodeId:"A",machineId:"machine.win",desktop:first});
+  hub.add({id:"node-b",nodeId:"B",machineId:"machine.mac",desktop:second});
+  expect(hub.tabs().map(item=>item.id)).toEqual(["win","mac"]);
+  const current=async()=>true;
+  const lease=await hub.claim("::mao-desktop","mac",current);
+  expect(hub.controlStatus("::mao-desktop","mac")).toBe("human");
+  await hub.input("::mao-desktop","mac",lease.token,{type:"text",text:"ok"} as BrowserInput,current);
+  await hub.finishControl("::mao-desktop","mac",lease.token,"handback",current);
+  expect(hub.controlStatus("::mao-desktop","mac")).toBe("free");
+  expect(hub.matches("::mao-desktop","win")).toBe(true);
+  await hub.disable();
+  expect(hub.tabs()).toEqual([]);
+});
+
+test("remote desktop adapter keeps viewing passive and requires a fresh explicit lease for input", async()=>{
+  const calls:Record<string,unknown>[]=[];
+  const remote=new RemoteDesktop(async request=>{
+    calls.push(request);
+    if(request.op==="bind")return {generation:"remote-g1"};
+    if(request.op==="capture")return {width:1,height:1,frame:1,pixels:Buffer.from([4,5,6,0]).toString("base64")};
+    if(request.op==="takeover")return {token:"human-1"};
+    return {};
+  },{accountId:"::mao-desktop",surfaceId:"desktop.mac",title:"macOS",platform:"darwin"});
+  await remote.enable();
+  const tab=remote.tab()!;
+  expect(calls.map(item=>item.op)).toEqual(["bind","capture"]);
+  await expect(remote.input(tab.accountId,tab.id,"wrong",{type:"text",text:"x"} as BrowserInput,async()=>true)).rejects.toThrow();
+  const lease=await remote.claim(tab.accountId,tab.id,async()=>true);
+  await remote.input(tab.accountId,tab.id,lease.token,{type:"text",text:"x"} as BrowserInput,async()=>true);
+  await remote.finishControl(tab.accountId,tab.id,lease.token,"handback",async()=>true);
+  expect(calls.map(item=>item.op)).toEqual(["bind","capture","takeover","input","handback","capture"]);
+});

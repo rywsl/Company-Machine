@@ -1,5 +1,5 @@
 import { randomUuid, type Clock } from "./legacy/foundation";
-import type { LocalDesktop } from "./crossdesk-local";
+import type { DesktopControl } from "./crossdesk-local";
 import type { ManagedBrowser } from "./managed-browser";
 
 export type BrowserTarget = { account: string; tab?: string };
@@ -18,7 +18,7 @@ export class BrowserControl {
   private last = "";
 
   constructor(private chrome: ManagedBrowser, private clock: Clock, private send: (value: unknown) => void,
-    private projectionOwner?: string, private beforeTake?: () => void, private desktop?: LocalDesktop) {}
+    private projectionOwner?: string, private beforeTake?: () => void, private desktop?: DesktopControl) {}
 
   private source(target: BrowserTarget) {
     return target.tab && this.desktop?.matches(target.account, target.tab) ? this.desktop : this.chrome;
