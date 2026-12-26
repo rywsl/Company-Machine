@@ -64,7 +64,7 @@ class UniverseParser {
       return value;
     }
     if (/^[A-Za-z_]/.test(token)) return { kind: "param", name: token };
-    error(`invalid universe token ${token}`);
+    return error(`invalid universe token ${token}`);
   }
 }
 
@@ -81,8 +81,8 @@ function compareStructural(left: Universe, right: Universe): number {
   if (left.kind === "param" && right.kind === "param") return left.name.localeCompare(right.name);
   if (left.kind === "succ" && right.kind === "succ") return compareStructural(left.level, right.level);
   if (left.kind === "max" && right.kind === "max") {
-    const a = left.levels.map(normalizeUniverse).sort(compareStructural);
-    const b = right.levels.map(normalizeUniverse).sort(compareStructural);
+    const a = left.levels.map(item => normalizeUniverse(item)).sort(compareStructural);
+    const b = right.levels.map(item => normalizeUniverse(item)).sort(compareStructural);
     for (let i = 0; i < Math.min(a.length, b.length); i += 1) { const comparison = compareStructural(a[i], b[i]); if (comparison) return comparison; }
     return a.length - b.length;
   }
@@ -120,6 +120,6 @@ export function universeText(level: Universe): string {
   const normalized = normalizeUniverse(level);
   if (normalized.kind === "zero") return "0";
   if (normalized.kind === "param") return normalized.name;
-  if (normalized.kind === "succ") { let count = 0; let current = normalized; while (current.kind === "succ") { count += 1; current = current.level; } return `${universeText(current)}+${count}`; }
+  if (normalized.kind === "succ") { let count = 0; let current: Universe = normalized; while (current.kind === "succ") { count += 1; current = current.level; } return `${universeText(current)}+${count}`; }
   return `max(${normalized.levels.map(universeText).join(",")})`;
 }
