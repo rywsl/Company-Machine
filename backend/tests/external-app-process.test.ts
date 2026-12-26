@@ -97,7 +97,7 @@ test("independent external app process closes CrossDesk to MCP and reconciles a 
     const reconciliation = {
       state: "returned" as const,
       result: { id: evidence.lastId, effect: evidence.effects },
-      evidence: { source: "external-app-state", effects: evidence.effects },
+      evidence: { sourceId: "external-app", machineId: "external-app", sourceGeneration: "fixture-v1", actionId: "orders.draft", revision: "fixture-v1", inputDigest: (await ledger.get(lostRequestId))!.input_digest, source: "external-app-state", effects: evidence.effects },
       reconciliationId: "external-reconcile-1",
       reconcilerId: "foreman-1",
     };
@@ -161,7 +161,7 @@ test("external app restart changes source generation and blocks stale receipt re
     const evidence = (await fixture.call("tools/call", { name: "application.state", arguments: {} })).result.structuredContent;
     expect(evidence).toMatchObject({ effects: 0, generation: "fixture-v2" });
     const reconciled = await ledger.reconcile(unknownId, {
-      state: "failed", errorCode: "SOURCE_RESTARTED_EMPTY", evidence,
+       state: "failed", errorCode: "SOURCE_RESTARTED_EMPTY", evidence: { ...evidence, sourceId: "external-app", machineId: "external-app", sourceGeneration: "fixture-v2", actionId: "orders.draft", revision: "fixture-v1", inputDigest: (await ledger.get(unknownId))!.input_digest },
       reconciliationId: "external-restart-reconcile-1", reconcilerId: "foreman-1",
     }, "2026-12-26T12:00:03.000Z");
     expect(reconciled.state).toBe("failed");

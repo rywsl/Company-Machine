@@ -46,8 +46,9 @@ test("expired leases become unknown and can be reconciled exactly once", async (
     await ledger.claim("req-3", "operator-1", 5);
     expect(await ledger.expire("2026-12-26T12:00:06.000Z")).toEqual(["req-3"]);
     expect((await ledger.get("req-3"))?.state).toBe("unknown");
+    const op = await ledger.get("req-3");
     const reconciliation = { reconciliationId: "reconcile-3", reconcilerId: "operator-1" };
-    const outcome = { state: "returned" as const, result: { id: "A", status: "draft" }, evidence: { provider: "query" }, ...reconciliation };
+    const outcome = { state: "returned" as const, result: { id: "A", status: "draft" }, evidence: { sourceId: "reports", machineId: "reports", actionId: "reports.draft", revision: "rev-3", inputDigest: op!.input_digest, provider: "query" }, ...reconciliation };
     const receipt = await ledger.reconcile("req-3", outcome, "2026-12-26T12:00:07.000Z");
     expect(receipt.reconciled).toBe(true);
     expect(receipt.evidenceDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
@@ -185,5 +186,37 @@ test("explicit operation times outside the server clock skew window are rejected
       revision: "rev-1", input: { id: "A" }, now: "2026-12-26T12:04:59.000Z",
     });
     expect(op.state).toBe("pending");
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("mcp2cli invokes independent machine, operator, and foreman authorization callbacks", async () => {
+  const { root, db } = open();
+  try {
+    const calls: string[] = [];
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z", 5 * 60 * 1000, {
+      machine: context => { calls.push(`machine:${context.machineId}`); },
+      operator: context => { calls.push(`operator:${context.principalId}`); },
+      foreman: context => { calls.push(`foreman:${context.principalId}`); },
+    }).open();
+    const input = { requestId: "req-authz", sourceId: "inside", machineId: "machine-1", actionId: "inside.write", surface: "native" as const, revision: "rev-1", input: { id: "A" } };
+    await executeMcp2CliOperation(ledger, { ...input, owner: "operator-1", role: "operator" }, async () => ({ ok: true }));
+    expect(calls).toEqual(["machine:machine-1", "operator:operator-1"]);
+
+    await ledger.begin({ ...input, requestId: "req-authz-reconcile" });
+    const lease = await ledger.claim("req-authz-reconcile", "operator-1");
+    await ledger.unknown(lease.leaseId, "operator-1", "TRANSPORT_ERROR");
+    const operation = await ledger.get("req-authz-reconcile");
+    const receipt = await ledger.reconcile("req-authz-reconcile", {
+      state: "failed", errorCode: "SOURCE_OFFLINE", reconcilerId: "foreman-1",
+      evidence: { sourceId: "inside", machineId: "machine-1", actionId: "inside.write", revision: "rev-1", inputDigest: operation!.input_digest, payload: { healthy: false } },
+      reconciliationId: "reconcile-authz",
+    });
+    expect(receipt.state).toBe("failed");
+    expect(calls).toEqual(["machine:machine-1", "operator:operator-1", "machine:machine-1", "operator:operator-1", "foreman:foreman-1"]);
+    await expect(ledger.reconcile("req-authz-reconcile", {
+      state: "failed", errorCode: "SOURCE_OFFLINE", reconcilerId: "foreman-1",
+      evidence: { sourceId: "inside", machineId: "wrong-machine", actionId: "inside.write", revision: "rev-1", inputDigest: operation!.input_digest },
+      reconciliationId: "reconcile-authz-2",
+    })).rejects.toMatchObject({ code: "MCP2CLI_EVIDENCE_MISMATCH" });
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
