@@ -456,6 +456,10 @@ async function appFixture(synchronous:boolean, windows:boolean|"checkbox"=false,
     },
     async changes(){return f.options.store.db.query<{status:string}>(
       "SELECT status FROM application_changes ORDER BY ordinal").all();},
+    async lifecycle(){
+      const events = await f.options.store.eventsAfter();
+      return events.filter(event => event.type === "application.lifecycle").map(event => event.data as Record<string, unknown>);
+    },
     approve(preview:any,id="reviewed") {
       f.binding.approvals.length=0;
       const attempt=f.options.attempt;
@@ -559,6 +563,32 @@ test("application repair can switch back from production and the change budget p
       await expect(app.open()).rejects.toMatchObject({code:"APPLICATION_REVIEW_REQUIRED"});
       expect(app.counts.inputs).toBe(2);
     }finally{await app.close();}
+  }
+});
+
+test("external application loop records CrossDesk configuration, MCP production, repair fallback and MCP resume",{timeout:30000},async()=>{
+  for(const synchronous of [true,false]) {
+    const app=await appFixture(synchronous);
+    try {
+      // The fixture is a real localhost JSON-RPC MCP service. CrossDesk is the
+      // only configuration path, while the steady-state call is MCP-only.
+      await app.desktop.enable();
+      const first=await app.open();
+      expect(await first.handle("capability.call",inspectApp)).toMatchObject({data:{structuredContent:{document:"doc-A"}}});
+      expect(app.counts.inputs).toBe(1);
+      app.disconnect();
+      expect(await first.handle("capability.call",inspectApp)).toMatchObject({status:"returned"});
+      expect(app.counts.inputs).toBe(2);
+      const resumed=await app.open();
+      expect(await resumed.handle("capability.call",inspectApp)).toMatchObject({data:{structuredContent:{document:"doc-A"}}});
+      const lifecycle=await app.lifecycle();
+      const signals=lifecycle.map(item=>item.signal).filter((value): value is string=>typeof value === "string");
+      expect(signals).toEqual(expect.arrayContaining(["online","offline","managed_off","verified"]));
+      expect(lifecycle.some(item=>item.mode === "configure")).toBe(true);
+      expect(lifecycle.some(item=>item.mode === "operate")).toBe(true);
+      expect((await app.changes()).every(item=>item.status === "confirmed")).toBe(true);
+      await resumed.close();
+    } finally { await app.close(); }
   }
 });
 

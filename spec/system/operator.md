@@ -208,6 +208,7 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 - 验收：`backend/tests/inside-capabilities.test.ts#a CrossDesk Windows test window gates the real application MCP handshake and direct reads`
 - 验收：`backend/tests/crossdesk-local.test.ts#configuration input needs a unique unchanged unchecked native control even when pixels are unchanged`
 - 验收：`backend/tests/inside-capabilities.test.ts#application repair can switch back from production and the change budget persists across sessions`
+- 验收：`backend/tests/inside-capabilities.test.ts#external application loop records CrossDesk configuration, MCP production, repair fallback and MCP resume`
 - 验收：`backend/tests/inside-capabilities.test.ts#a restarted application-MCP supervisor reconciles a pending setting receipt without replay`
 - 验收：`backend/tests/inside-capabilities.test.ts#lost application replies can only read a receipt for the same key document and request`
 
