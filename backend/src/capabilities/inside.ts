@@ -20,6 +20,7 @@ type Options = {
 };
 type Permit = { id: string; operation: string; unitRunId: string; attempt: number; inputDigest: string; revision: string };
 type Binding = { machineId: string; machineRef: string; operatorId: string; businessSystemId: string; sources: Source[]; approvals?: Permit[] };
+type ActiveCall = { cancelled: boolean; permit?: string };
 const digest = (value: unknown) => digestBytes(canonicalBytes(value));
 const denied = (code: string) => new FactoryError(code, "工位能力未获授权、已变更或当前不可用");
 const safeError = (cause: unknown) => cause instanceof FactoryError ? cause : denied(cause instanceof Fault ? cause.code : "CAPABILITY_UNAVAILABLE");
@@ -161,6 +162,7 @@ export class InsideSession {
   private readonly channel = randomBearerToken();
   private closed = false;
   private tail = Promise.resolve();
+  private readonly activeCalls = new Map<string, ActiveCall>();
   constructor(private options: Options, readonly revision: string, private catalog: Catalog) {}
 
   summary() {
@@ -176,7 +178,40 @@ export class InsideSession {
     return next;
   }
 
+  async cancel(args: Record<string, unknown>, script = false) {
+    await verify(this.options, this.revision);
+    const surface = args.surface;
+    check(surface === "cli" || surface === "native" && !script && this.options.native && args.channel === this.channel, "ACTION_NOT_AVAILABLE");
+    const token = typeof args.callToken === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(args.callToken) ? args.callToken : undefined;
+    check(token, "CAPABILITY_CANCEL_INVALID");
+    const call = this.activeCalls.get(token);
+    if (!call) return { status: "not_found" };
+    call.cancelled = true;
+    if (call.permit) {
+      await this.options.store.db.query("UPDATE capability_effects SET state='cancel_requested' WHERE call_id=? AND state='pending'").run(call.permit);
+      return { status: "effect_unknown" };
+    }
+    return { status: "cancel_requested" };
+  }
+
   private async run(op: string, args: Record<string, unknown>, script: boolean) {
+    const token = typeof args.callToken === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(args.callToken) ? args.callToken : undefined;
+    if (!token) return this.execute(op, args, script);
+    const call: ActiveCall = { cancelled: false };
+    this.activeCalls.set(token, call);
+    try { return await this.execute(op, args, script, call); }
+    finally { this.activeCalls.delete(token); }
+  }
+
+  private async execute(op: string, args: Record<string, unknown>, script: boolean, activeCall?: ActiveCall) {
+    const cancellation = async () => {
+      if (!activeCall?.cancelled) return;
+      if (activeCall.permit) {
+        await this.options.store.db.query("UPDATE capability_effects SET state='cancel_requested' WHERE call_id=? AND state='pending'").run(activeCall.permit);
+        throw new FactoryError("CAPABILITY_WRITE_CANCELLED", "写操作已取消等待，实际效果未知");
+      }
+      throw new FactoryError("CAPABILITY_CANCELLED", "能力调用已取消");
+    };
     check(!this.closed, "CAPABILITY_CLAIM_ENDED");
     const binding = await verify(this.options, this.revision);
     const surface = args.surface;
@@ -235,10 +270,12 @@ export class InsideSession {
         }
         const previous=await store.db.query(`SELECT 1 FROM capability_effects e JOIN unit_recovery_calls c ON c.call_id=e.call_id
           AND c.unit_run_id=e.unit_run_id WHERE e.call_id=? AND e.unit_run_id=? AND c.attempt=? AND c.kind='capability'
-          AND e.operation_digest=? AND e.state='pending'`).get(permit,attempt.id,attempt.attempt,digest([item.id,item.revision,inputDigest]));
+          AND e.operation_digest=? AND e.state IN ('pending','cancel_requested')`).get(permit,attempt.id,attempt.attempt,digest([item.id,item.revision,inputDigest]));
         if (!previous || !(lookup=this.catalog.recovery(item.id,surface,args.input,item.revision))) throw denied("CAPABILITY_ALREADY_RESERVED");
       }
+      if (activeCall) activeCall.permit = permit;
     }
+    await cancellation();
     check(!this.closed && await this.options.active(), "CAPABILITY_CLAIM_ENDED");
     if (permit) {
       const current = await verify(this.options, this.revision);
@@ -249,12 +286,17 @@ export class InsideSession {
     let data: unknown;
     try {
       data = lookup ? await lookup() : await this.catalog.invoke(item.id, surface, args.input, item.revision, permit);
+      await cancellation();
       if (permit) {
-        const saved = await store.db.query("UPDATE capability_effects SET state='returned',result_digest=? WHERE call_id=? AND state='pending'")
+        const saved = await store.db.query("UPDATE capability_effects SET state='returned',result_digest=? WHERE call_id=? AND state IN ('pending','cancel_requested')")
           .run(digest(data), permit);
         check(saved.changes === 1, "EFFECT_UNKNOWN");
       }
-    } catch (error) { if (permit) throw denied("EFFECT_UNKNOWN"); throw error; }
+    } catch (error) {
+      if (error instanceof FactoryError && (error.message === "CAPABILITY_WRITE_CANCELLED" || error.message === "CAPABILITY_CANCELLED")) throw error;
+      if (permit) throw denied("EFFECT_UNKNOWN");
+      throw error;
+    }
     await verify(this.options, this.revision);
     return { id:item.id, protocol:item.protocol, revision:item.revision, status:"returned", data };
   }

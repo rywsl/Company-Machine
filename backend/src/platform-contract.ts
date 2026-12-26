@@ -160,7 +160,7 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
         "a2a.list", "a2a.send", "a2a.get", "a2a.review",
         "operator.script.start", "operator.script.status", "operator.script.logs", "operator.script.result", "operator.script.resume", "operator.script.pause",
         "operator.script.stop", "operator.script.progress", "operator.script.checkpoint", "operator.script.put", "operator.script.get",
-        "desktop.observe", "desktop.annotate", "capability.list", "capability.describe", "capability.call",
+        "desktop.observe", "desktop.annotate", "capability.list", "capability.describe", "capability.call", "capability.cancel",
         "mcu.perception.start", "mcu.perception.update", "mcu.perception.status", "mcu.perception.stop",
         "mcu.perception.pause", "mcu.perception.resume", "mcu.observe", "mcu.correct", "mcu.watch", "mcu.events.read", "mcu.events.ack",
         "mcu.execute", "mcu.executeAsync", "mcu.execution.status", "mcu.execution.interrupt", "mcu.recover", "mcu.experience",
@@ -202,7 +202,7 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
     },
   }, { responseMode: 0o644, waitOperations:["browser.watch.next","browser.watch.nextNotice",
     // Keep interrupt/stop reachable while a read, plan or watch awaits the host.
-    "mcu.watch", "mcu.observe", "mcu.correct", "mcu.execute", "mcu.executeAsync", "mcu.recover"],
+    "mcu.watch", "mcu.observe", "mcu.correct", "mcu.execute", "mcu.executeAsync", "mcu.recover", "capability.call"],
     afterResponse: (command, response) => {
       if (response.ok && (command.op === "operator.signal" || [operatorLoginOperation, "operator.script.start", "operator.script.resume"].includes(command.op) &&
           (response.result as {accepted?:boolean})?.accepted)) afterSignal?.();

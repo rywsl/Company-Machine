@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { request } from "./machine.mjs";
 import { createInterface } from "node:readline";
 import { stdin, stdout } from "node:process";
@@ -85,7 +86,11 @@ async function serve() {
       if (method === "notifications/initialized" && initialized) ready = true;
       if (method === "notifications/cancelled") {
         const requestId = params?.requestId;
-        if (typeof requestId === "string" || typeof requestId === "number") cancellations.get(String(requestId))?.abort();
+        if (typeof requestId === "string" || typeof requestId === "number") {
+          const target = cancellations.get(String(requestId));
+          target?.controller.abort();
+          void target?.hostCancel?.().catch(() => {});
+        }
       }
       return;
     }
@@ -93,8 +98,9 @@ async function serve() {
     const reply = result => print({ jsonrpc:"2.0", id, result: stateless ? { ...result, resultType:"complete",
       _meta:{ ...result._meta, "io.modelcontextprotocol/serverInfo":info },
       ...(["server/discover","tools/list"].includes(method) && { ttlMs:0, cacheScope:"private" }) } : result });
-    const controller = method === "tools/call" ? (suppliedController ?? new AbortController()) : undefined;
-    if (controller) cancellations.set(String(id), controller);
+    const target = method === "tools/call" ? cancellations.get(String(id)) : undefined;
+    const controller = method === "tools/call" ? (suppliedController ?? target?.controller ?? new AbortController()) : undefined;
+    if (controller && !target) cancellations.set(String(id), { controller });
     try {
       if (version !== undefined && !stateless) error(-32022, "Unsupported protocol version");
       else if (method === "ping") reply({});
@@ -112,6 +118,13 @@ async function serve() {
       } else if (method === "tools/call") {
         const meta = params?._meta && typeof params._meta === "object" ? params._meta : {};
         const described = await call("describe", { id: params?.name }, { signal: controller?.signal });
+        const cancellation = cancellations.get(String(id));
+        const callToken = cancellation?.callToken ?? `mcp:${randomUUID().replaceAll("-", "")}`;
+        if (cancellation) {
+          cancellation.callToken = callToken;
+          cancellation.write = described.effect === "write";
+          cancellation.hostCancel = () => call("cancel", { callToken });
+        }
         const revision = typeof meta["mao/revision"] === "string" ? meta["mao/revision"] : undefined;
         const requestId = typeof meta["mao/requestId"] === "string" ? meta["mao/requestId"] : undefined;
         const apply = meta["mao/apply"] === true;
@@ -123,14 +136,18 @@ async function serve() {
         }
         controller?.signal.throwIfAborted();
         const receipt = await call("call",{id:params.name, input:params.arguments ?? {},
-          ...(revision && {revision}), ...(apply && {apply}), ...(requestId && {requestId})}, { signal: controller?.signal });
+          ...(revision && {revision}), ...(apply && {apply}), ...(requestId && {requestId}), callToken}, { signal: controller?.signal });
         const data = receipt.data;
         const value = receipt.protocol === "mcp" ? { content:data.content, structuredContent:data.structuredContent }
           : { content:[{type:"text",text:JSON.stringify(data)}], structuredContent:{ data } };
         reply({ ...value, _meta:{"mao/receipt":{id:receipt.id,revision:receipt.revision,status:receipt.status}} });
       } else error(-32601, "Method not found");
     } catch (cause) {
-      if (method === "tools/call" && (cause?.name === "AbortError" || cause?.code === "ABORT_ERR")) error(-32800, "Request cancelled");
+      if (method === "tools/call" && (cause?.name === "AbortError" || cause?.code === "ABORT_ERR" || cause?.code === "CAPABILITY_CANCELLED")) {
+        const target = cancellations.get(String(id));
+        error(-32800, target?.write ? "Request cancelled; write effect is unknown" : "Request cancelled");
+      }
+      else if (method === "tools/call" && cause?.code === "CAPABILITY_WRITE_CANCELLED") error(-32800, "Request cancelled; write effect is unknown");
       else if (method === "tools/call") reply({isError:true,content:[{type:"text",text:code(cause)}]});
       else error(-32000,code(cause));
     } finally {
@@ -146,7 +163,7 @@ async function serve() {
     // continue through this loop and can abort an in-flight call immediately.
     const isToolCall = message?.id !== undefined && message?.method === "tools/call";
     const controller = isToolCall ? new AbortController() : undefined;
-    if (controller) cancellations.set(String(message.id), controller);
+    if (controller) cancellations.set(String(message.id), { controller });
     // Keep tool replies in request order for clients that expect the legacy
     // serialized behavior. Cancellation notifications are handled outside this
     // queue, so a running call can still be interrupted promptly.
