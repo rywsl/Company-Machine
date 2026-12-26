@@ -45,8 +45,9 @@ function exclusive<T>(desktop:Desktop,fn:()=>Promise<T>) {
 
 export async function applicationProvider(source:Source,context:Context):Promise<Provider> {
   const {host,scope,active,record}=context;
-  const desktop=host.desktopForMachine ? host.desktopForMachine(source.machine) : host.desktop;
-  if (!desktop) throw new Fault("APPLICATION_MACHINE_UNAVAILABLE");
+  const selectedDesktop=host.desktopForMachine ? host.desktopForMachine(source.machine) : host.desktop;
+  if (!selectedDesktop) throw new Fault("APPLICATION_MACHINE_UNAVAILABLE");
+  const desktop=selectedDesktop;
   const plan=source.application;
   const recipe=host.resolve(scope,source);
   const original=desktop.source();

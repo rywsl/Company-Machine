@@ -140,7 +140,7 @@ test("cluster application bindings keep observe and repair input fenced by deskt
       read: async () => ({ input: { width: 1, height: 1, rgb: new Uint8Array([3, 2, 1]) }, sourceSequence: 1, sourceGeneration: "remote", independent: true, elements: [] }),
       dispatch: async () => { dispatched++; return true; }, close: async () => {},
     }),
-    operate: async (_generation: string, _epoch: number, action: () => Promise<unknown>) => action(),
+    operate: async <T>(_generation: string, _epoch: number, action: () => Promise<T>) => action(),
   });
   targetHub.add({ id: "remote", nodeId: "N", machineId: "machine.remote", surfaceId: "desktop.remote", desktop: target });
   const remote = new RemoteDesktop(request => targetHub.relay(request), {
