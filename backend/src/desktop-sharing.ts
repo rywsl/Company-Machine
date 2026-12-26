@@ -161,7 +161,7 @@ export class DesktopSharingHub implements DesktopControl {
   list() { return [...this.entries.values()]; }
   tabs():DesktopTab[] { return this.list().flatMap(({desktop}) => desktop.tab() ? [desktop.tab()!] : []); }
 
-  async relay(request:Record<string,unknown>) {
+  async relay(request:Record<string,unknown>):Promise<Record<string,unknown>> {
     const id=request.desktopId;
     if (typeof id!=="string") throw new Error("桌面目标缺失");
     const registration=this.entries.get(id);
@@ -224,7 +224,7 @@ export class DesktopSharingHub implements DesktopControl {
       if (typeof request.tool !== "string" || !request.input || typeof request.input !== "object" || Array.isArray(request.input)
         || typeof request.applicationRevision !== "string" || typeof request.applicationGeneration !== "string") throw new Error("远端应用调用无效");
       return await catalog.callTool(request.applicationId, request.tool, request.input as Record<string, unknown>, request.applicationRevision,
-        request.applicationGeneration, typeof request.requestId === "string" ? request.requestId : undefined);
+        request.applicationGeneration, typeof request.requestId === "string" ? request.requestId : undefined) as Record<string, unknown>;
     }
     if (op==="takeover") {
       let lease:ClusterLease|undefined;

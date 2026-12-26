@@ -41,7 +41,7 @@ function catalogBody(value: Record<string, unknown>, requestedId: string): Cross
     fail("CrossDesk 应用目录身份无效");
   if (!Array.isArray(value.tools) || value.tools.length > 256) fail("CrossDesk 应用工具目录无效");
   const names = new Set<string>();
-  const tools = value.tools.map((raw) => {
+  const tools = (value.tools as unknown[]).map((raw) => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) fail("CrossDesk 应用工具条目无效");
     const item = raw as Record<string, unknown>;
     if (!safeId(item.name) || !item.inputSchema || typeof item.inputSchema !== "object" || Array.isArray(item.inputSchema))
