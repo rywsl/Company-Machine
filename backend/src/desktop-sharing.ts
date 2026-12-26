@@ -6,6 +6,7 @@ export type DesktopRegistration = {
   nodeId?:string;
   machineId?:string;
   surfaceId?:string;
+  title?:string;
   platform?:string;
   endpoint?:string;
   desktop:DesktopControl;
