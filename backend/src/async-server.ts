@@ -1,5 +1,7 @@
 import { LocalDesktop } from "./crossdesk-local";
 import { DesktopSharingHub, type RemoteDesktopRegistration } from "./desktop-sharing";
+import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
+import { crossDeskDeviceApiPath, handleCrossDeskDeviceApi } from "./crossdesk-device-http";
 import { hostRelease } from "./crossdesk-release";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
@@ -297,6 +299,7 @@ export interface AsyncBusinessApp {
   readonly machineWeb: Promise<MachineWebPlatform>;
   readonly browserWorkbench: Promise<BrowserWorkbench>;
   readonly desktop: DesktopSharingHub;
+  readonly crossdeskDevices: CrossDeskDeviceRegistry;
   readonly storage: AsyncStorageProviders;
   readonly store: Promise<AsyncBusinessStore>;
   readonly legacy: Promise<AsyncLegacyRuntime>;
@@ -329,6 +332,7 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveR
   desktopRuntime?: import("./crossdesk-local").DesktopRuntimeFactory;
   desktopApplications?: import("./capabilities/application").ApplicationResolver;
   desktopPeers?: RemoteDesktopRegistration[];
+  crossdeskDevices?: CrossDeskDeviceRegistry;
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
   stopArchiveRun?: (runId: string) => Promise<void>;
   dispatchers?: AsyncDispatchers;
@@ -422,6 +426,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (!health.available) throw new Error(health.reason ?? "container runtime unavailable");
   });
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
+  const crossdeskDevices = options.crossdeskDevices ?? new CrossDeskDeviceRegistry(join(asyncRoot,"crossdesk","devices.sqlite"));
+  const ownsCrossdeskDevices = !options.crossdeskDevices;
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const desktop = new LocalDesktop(hostRelease(asyncRoot,env));
   const desktopHub = new DesktopSharingHub();
@@ -935,11 +941,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const mailboxRequest = Boolean(mailboxTransaction) || mailboxRequests.delete(request);
         const principal: AuthPrincipal | undefined = mailboxRequest ? { role: "admin", scoped: false } : authenticateRequest(request);
         const publicIngress = method === "POST" && url.pathname.startsWith("/api/async/in/");
+        const crossdeskRegistration = method === "POST" && /\/crossdesk\/devices\/register$/.test(url.pathname);
         if (method === "GET" && url.pathname === "/healthz") {
           const health = releaseHealth();
           return response(health, health.ok ? 200 : 503);
         }
-        if (url.pathname.startsWith("/api/") && !publicIngress && !mailboxRequest && (!principal || !authorizedRequest(request))) {
+        if (url.pathname.startsWith("/api/") && !publicIngress && !crossdeskRegistration && !mailboxRequest && (!principal || !authorizedRequest(request))) {
           return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
         }
         if (a2aAdminRoute(originalPath)) return a2aAdmin(request, a2a, !mailboxRequest && principal?.role === "admin");
@@ -947,6 +954,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (principal && !mailboxRequest && machineWebApiPath.test(url.pathname)) {
           return handleMachineWebApi(request,await machineWeb,{role:principal.role,subject:managementActor(request,principal.role),
             system:id => explicitSystemScope(principal,id)});
+        }
+        if (crossDeskDeviceApiPath.test(url.pathname)) {
+          return handleCrossDeskDeviceApi(request,crossdeskDevices,principal?.role === "admin");
         }
         if (/^\/api\/async\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
           if (!mailboxRequest && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
@@ -4129,7 +4139,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await management.close();
     await storePromise.then((value) => value.close());
     await closeAsyncStorage(storage);
-  })() };
+    if (ownsCrossdeskDevices) crossdeskDevices.close();
+  })(), crossdeskDevices };
 }
 
 /** Starts the Promise-only control plane without constructing the sync server. */

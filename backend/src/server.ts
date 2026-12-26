@@ -1,5 +1,7 @@
 import { LocalDesktop } from "./crossdesk-local";
 import { DesktopSharingHub, type RemoteDesktopRegistration } from "./desktop-sharing";
+import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
+import { crossDeskDeviceApiPath, handleCrossDeskDeviceApi } from "./crossdesk-device-http";
 import { hostRelease } from "./crossdesk-release";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
@@ -428,6 +430,7 @@ export interface BackendApp {
   readonly machineWeb: MachineWebPlatform;
   readonly browserWorkbench: BrowserWorkbench;
   readonly desktop: DesktopSharingHub;
+  readonly crossdeskDevices: CrossDeskDeviceRegistry;
   store: SqliteStore;
   events: EventBus;
   vault: VaultAccess;
@@ -475,6 +478,7 @@ interface BackendAppOptions {
   desktopRuntime?: import("./crossdesk-local").DesktopRuntimeFactory;
   desktopApplications?: import("./capabilities/application").ApplicationResolver;
   desktopPeers?: RemoteDesktopRegistration[];
+  crossdeskDevices?: CrossDeskDeviceRegistry;
   dbPath?: string;
   legacyPath?: string;
   runtime?: RuntimeProbe | ContainerProvider;
@@ -492,6 +496,8 @@ interface BackendAppOptions {
 
 export function createApp(options: BackendAppOptions = {}): BackendApp {
   const storageRoot = resolve(options.storageRoot ?? process.env.FACTORY_ROOT ?? dirname(process.env.FACTORY_DB_PATH ?? ".factory/factory.db"));
+  const crossdeskDevices = options.crossdeskDevices ?? new CrossDeskDeviceRegistry(join(storageRoot,"crossdesk","devices.sqlite"));
+  const ownsCrossdeskDevices = !options.crossdeskDevices;
   const storageConfig = options.storage?.config ?? resolveStorageProviderConfig();
   if (!options.storage && storageConfig.mode === "production" && storageConfig.state !== "sqlite") {
     throw new ProviderError("PROVIDER_CONFIG_INVALID", "production remote provider state requires createAsyncApp and MAO_ASYNC_SQL=1", { state: storageConfig.state, required: "MAO_ASYNC_SQL=1" });
@@ -1330,12 +1336,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         || foremanMailboxConstitutionInbox(request) !== undefined);
     const principal: AuthPrincipal | undefined = trustedMailbox ? { role: "admin", scoped: false } : authenticateRequest(request);
     const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
-    if (url.pathname.startsWith("/api/") && !publicIngress && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
+    const crossdeskRegistration = request.method === "POST" && /\/crossdesk\/devices\/register$/.test(url.pathname);
+    if (url.pathname.startsWith("/api/") && !publicIngress && !crossdeskRegistration && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
     if (a2aAdminRoute(url.pathname)) return a2aAdmin(request, a2a, !foremanMailboxRequests.has(request) && principal?.role === "admin");
     if (managementPath.test(new URL(request.url).pathname)) return management.admin(request, !foremanMailboxRequests.has(request) && principal?.role === "admin");
     if (principal && !foremanMailboxRequests.has(request) && machineWebApiPath.test(url.pathname)) {
       return handleMachineWebApi(request,machineWeb,{role:principal.role,subject:managementActor(request,principal.role),
         system:id => canAccessSystem(principal,id)});
+    }
+    if (crossDeskDeviceApiPath.test(url.pathname)) {
+      return handleCrossDeskDeviceApi(request,crossdeskDevices,principal?.role === "admin");
     }
     if (/^\/api\/v1\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
       if (!trustedMailbox && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
@@ -4183,6 +4193,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     activeKernelContexts.clear();
     storage.state.close();
     store.close();
+    if (ownsCrossdeskDevices) crossdeskDevices.close();
   })();
   const stop = () => {
     beginStop();
@@ -4191,8 +4202,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     activeKernelContexts.clear();
     storage.state.close();
     store.close();
+    if (ownsCrossdeskDevices) crossdeskDevices.close();
   };
-  return { management, machineWeb, browserWorkbench, desktop:desktopHub, store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
+  return { management, machineWeb, browserWorkbench, desktop:desktopHub, crossdeskDevices, store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
 }
 
 function isArchiveRoute(path: string): boolean {

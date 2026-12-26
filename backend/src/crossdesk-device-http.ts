@@ -1,0 +1,34 @@
+import { FactoryError } from "./legacy/errors";
+import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
+
+export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|revoke))?$/;
+const json=(body:unknown,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
+
+export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDeskDeviceRegistry,admin:boolean) {
+  const match=crossDeskDeviceApiPath.exec(new URL(request.url).pathname);
+  if (!match) return json({code:"NOT_FOUND"},404);
+  if (request.method!=="POST") return json({code:"METHOD_NOT_ALLOWED"},405);
+  const body=await request.json().catch(()=>undefined);
+  if (!body || typeof body!=="object" || Array.isArray(body)) return json({code:"CROSSDESK_REQUEST_INVALID"},400);
+  try {
+    if (match[1]==="register") {
+      const value=body as Record<string,unknown>;
+      return json(registry.register(String(value.token??""),{platform:String(value.platform??""),arch:String(value.arch??"")}),201);
+    }
+    if (!admin) return json({code:"FORBIDDEN_ROLE"},403);
+    const value=body as Record<string,unknown>;
+    if (match[1]==="invite") {
+      return json(registry.issue({clusterId:String(value.clusterId??""),expiresAt:String(value.expiresAt??""),
+        ...(value.allowedPlatform!==undefined&&{allowedPlatform:String(value.allowedPlatform)}),
+        ...(value.allowedArch!==undefined&&{allowedArch:String(value.allowedArch)})}),201);
+    }
+    if (match[1]==="revoke") {
+      registry.revoke(String(value.deviceId??""));
+      return json({ok:true});
+    }
+    return json({code:"CROSSDESK_REQUEST_INVALID"},400);
+  } catch(error) {
+    if (error instanceof FactoryError) return json({code:error.code,message:error.message},409);
+    return json({code:"CROSSDESK_REQUEST_INVALID"},400);
+  }
+}

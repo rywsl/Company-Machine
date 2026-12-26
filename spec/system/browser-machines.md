@@ -93,6 +93,7 @@
 - 实现：`backend/src/browser-workbench.ts#BrowserWorkbench`
 - 实现：`backend/src/browser-control.ts#BrowserControl`
 - 实现：`backend/src/crossdesk-release.ts#CrossDeskRelease`
+- 实现：`backend/src/crossdesk-device-registry.ts#CrossDeskDeviceRegistry`
 - 实现：`backend/src/crossdesk-release.ts#preflightHost`
 - 实现：`backend/src/crossdesk-mcu.ts#crossDeskMcu`
 - 实现：`backend/src/crossdesk-mcu.ts#mergeDesktopControls`
@@ -222,6 +223,8 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 集群节点之间的观看和输入可以通过受保护的 `/api/v1/browser/desktop/relay` 或异步等价入口转发。中继只接受管理员 Bearer 身份，目标节点从自己的登记表取得桌面，不接受调用方提交的 CrossDesk 地址、可执行文件或窗口句柄。每次绑定返回目标代次，截图和输入都核对该代次以及最新帧，接管、心跳、交还沿用目标端租约。远端节点撤销或掉线时调用失败，工作台保持只读或暂停，不切换到另一台桌面。
 
 同步和异步应用都可以在创建时通过 `desktopPeers` 注入远端登记。登记只保留节点、Machine、平台、受信中继地址和短期 Bearer 令牌，令牌不进入工作台状态、日志或桌面二进制。未调用 `enable` 前远端桌面不会发起网络连接。
+
+设备注册台账由 `CrossDeskDeviceRegistry` 持久化。管理员通过 `/api/v1/crossdesk/devices/invite` 或异步等价入口签发一次性引导凭据，目标端只提交该凭据、平台和架构到 `/api/v1/crossdesk/devices/register`。注册成功后凭据立即核销，平台不符、过期、重复消费和已撤销设备均拒绝。管理员可通过 `revoke` 使设备失效，重启后登记状态和撤销状态保持不变。
 
 ### 5.3 本机浏览器
 
