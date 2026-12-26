@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { buildRuleProgram } from "../mrl/rules";
 import { scriptBoundary } from "../src/script-boundary";
-import { compileScriptResponsibility, scriptResponsibility } from "../src/script-responsibility";
+import { assertAuthorRepairResponsibility, compileScriptResponsibility, scriptResponsibility } from "../src/script-responsibility";
 
 // Derive the domain separately so deleting an input from the runtime breaks the proof binding.
 function exportDecisions() {
@@ -72,6 +72,13 @@ test("script responsibility compilation rejects a policy that omits an entire ph
   const text = readFileSync("spec/mrl/machine/responsibility.mrl", "utf8");
   const missingContain = text.replace(/responsibility\("foreman", F, K, "contain"\)[^\n]*\n/, "");
   expect(() => compileScriptResponsibility(missingContain)).toThrow("SCRIPT_RESPONSIBILITY_INCOMPLETE_DOMAIN");
+});
+
+test("author repair is admitted only by the compiled responsibility policy", () => {
+  expect(assertAuthorRepairResponsibility({
+    originId: "origin-1", release: "release-1", entry: "main.ts", operatorId: "operator-1",
+    contextRef: "ctx-1", businessForeman: "foreman-1",
+  })).toMatchObject({ boundary: "inside", role: "operator", actor: "operator-1", context: "ctx-1", dispatch: "script" });
 });
 
 import { compileResidentPolicy } from "../src/machine-lifecycle";

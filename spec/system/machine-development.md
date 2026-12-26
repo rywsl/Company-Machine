@@ -181,6 +181,7 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/machine-lifecycle-contract.test.ts#all Machine capability kinds share a generation-fenced runtime lifecycle`
 - 验收：`backend/tests/machine-lifecycle-contract.test.ts#runtime lifecycle blocks unsafe recovery and preserves Foreman accountability`
 - 验收：`backend/tests/machine-lifecycle-contract.test.ts#runtime ready keeps an existing configuration digest stable`
+- 验收：`backend/tests/machine-lifecycle-contract.test.ts#lifecycle supervision is due only for non-terminal missed wakes or deadlines`
 
 - 验收：`backend/tests/machine-development.test.ts#local authored Machines migrate into a fenced runtime lifecycle and stop on release`
 - 验收：`backend/tests/machine-development.test.ts#capability runtimes migrate legacy Machines, fence generations and keep kinds isolated`

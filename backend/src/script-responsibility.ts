@@ -26,6 +26,41 @@ export type ResponsibilityDecision = {
   revision: string;
 };
 
+/**
+ * Runtime guard for the author-repair path.  The repair worker is allowed to
+ * rebuild a script only when the responsibility policy still assigns the
+ * inside boundary to the script's original Operator context.  Keeping this
+ * check next to the MRL compiler prevents the repair dispatcher from silently
+ * growing a second, unverified ownership rule.
+ */
+export function assertAuthorRepairResponsibility(input: {
+  originId: string;
+  release: string;
+  entry: string;
+  operatorId: string;
+  contextRef: string;
+  businessForeman: string;
+}) {
+  const decision = scriptResponsibility.decide({
+    release: input.release,
+    entry: input.entry,
+    origin: input.originId,
+    authored: { role: "operator", actor: input.operatorId, context: input.contextRef },
+    contextState: "rebuild",
+    businessForeman: { actor: input.businessForeman, context: input.businessForeman },
+    phase: "initial",
+    // The compiled policy names the in-boundary retry action `retry_script`.
+    // `author-repair` is the runtime dispatcher for that action, while
+    // `repair_script` is an exit-side diagnostic in older frames.
+    assessed: "retry_script",
+  });
+  if (decision.boundary !== "inside" || decision.role !== "operator" || decision.actor !== input.operatorId
+    || decision.context !== input.contextRef || decision.dispatch !== "script") {
+    throw new Error("SCRIPT_RESPONSIBILITY_DENIED");
+  }
+  return decision;
+}
+
 function validateFrame(frame: ResponsibilityFrame): void {
   if (!frame || typeof frame !== "object") throw new Error("SCRIPT_RESPONSIBILITY_INVALID_FRAME");
   for (const key of ["release", "entry", "origin", "contextState", "phase", "assessed"] as const) {

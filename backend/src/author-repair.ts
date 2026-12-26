@@ -12,6 +12,7 @@ import { getActivePlatformSettings } from "./platform-settings";
 import { openOperatorMailbox, writePlatformContract } from "./platform-contract";
 import { operatorFeedback } from "./prompt-feedback";
 import { scriptBoundary, scriptEffectUnknown } from "./script-boundary";
+import { assertAuthorRepairResponsibility } from "./script-responsibility";
 import { commitSupervisedWrites, idOf, logTransition, type SupervisedRecord, type SupervisedWrite } from "./machine-supervision";
 import { hasTable } from "./legacy/schema";
 
@@ -117,6 +118,14 @@ export async function dispatchAuthorRepair(host:Host, job:Job):Promise<"waiting"
         origin.context.businessSystemId!==scope.businessSystemId || evidence.policy!==scriptBoundary.revision ||
         evidence.versionId!==job.versionId || origin.originId!==job.originId || origin.entry!==job.entry ||
         idOf(evidence.execution)!==idOf(scope) || await scriptEffectUnknown(db,scope)) unavailable();
+    assertAuthorRepairResponsibility({
+      originId: origin.originId,
+      release: origin.sourceVersion,
+      entry: origin.entry,
+      operatorId: origin.context.unitId,
+      contextRef: origin.contextRef,
+      businessForeman: scope.businessSystemId,
+    });
     const resolved=await skills.scriptOrigin(scope,job.versionId,job.entry);
     if (!resolved || idOf(resolved)!==idOf(origin)) unavailable();
     const source=await skills.repairSource(origin);

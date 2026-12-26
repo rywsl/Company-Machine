@@ -167,6 +167,8 @@ Machine 回执的 `products` 每项须有 `kind`、`summary`。`record_type` 可
 
 责任策略入口单独编译 [MRL 规则](../mrl/machine/responsibility.mrl)，为脚本边界提供 authored、context_state、phase 和 assessed 的责任求值。它目前作为独立验证入口，不替换既有 48 格脚本边界表。编译时验证代表路径，并穷举作者角色、上下文状态、阶段和受评动作的有限控制域，任何组合缺少唯一边界或责任主体都会拒绝编译。运行求值要求恰好一个边界和一个责任主体。
 
+作者维修在进入 `dispatchAuthorRepair` 前再次调用同一份已编译责任策略。只有原始 Operator、原始编写上下文、`inside` 边界和 `dispatch="script"` 的决策可以继续重建脚本。责任策略拒绝时维修立即失败关闭并保留原故障证据，不得通过运行时分支绕过 MRL 的作者归属规则。该检查与脚本来源、版本、入口和执行回执核对处于同一维修事务。
+
 程序断点、越界事件和维修义务在同一事务登记。当前编写尝试可在 300 秒内提交修订。其他本业务编写上下文按修订追溯。发现跨业务编写来源时由当前业务厂长核实。未决回执只待核对。超期从工位升级厂长，厂长超期后转隔离复查，定时检查不反复发送新消息。业务完成不直接清偿缺陷。核销当前尝试提交的替代修订须在复查时有不同尝试、相同工位和入口、改变的代码、受管程序成功及业务验收产生的独立晋升证据。诊断数据不包含原作者的私有脚本输入或检查点。
 
 同业务其他尝试的脚本故障先回原工位。领取事务按编写上下文互斥，核对工位、业务、运行、尝试、绑定、当前授权和完整源文件。使用 rebuild 新建专用维修会话，独立请求目录只允许提交同一入口的候选修订或报告无法解决。不会向维修会话挂载采用方物料、原登录、生产邮箱或 Machine 授权。原生 Harness 仍有其宿主权限。原作者绑定失效或受托远端无法在当前主机还原时直接升级，拒绝自动改用其他工位或本地登录。领取后 30 秒内启动，维修与独立验证各至多 300 秒，受最初 900 秒总限约束。无法解决、迟到和失效分别登记，校验旧代次不能发布。候选修订和验证事件原子登记，历史生产状态保持不变。
@@ -226,6 +228,7 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 
 - 验收：`backend/tests/machine-proof.test.ts#the shipped Lean decision table is exactly the one evaluated and dispatched by MAO`
 - 验收：`backend/tests/machine-proof.test.ts#script responsibility routes authored, unavailable and Foreman-owned paths`
+- 验收：`backend/tests/machine-proof.test.ts#author repair is admitted only by the compiled responsibility policy`
 - 验收：`backend/tests/operator-program.test.ts#an independent promoted trial discharges only the matching script repair on both stores`
 
 - 验收：`backend/tests/operator-program.test.ts#managed script decisions cover every frame and reject missing, overlapping and unsafe branches`
