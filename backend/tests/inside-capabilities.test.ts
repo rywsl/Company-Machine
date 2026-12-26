@@ -95,14 +95,15 @@ test("host-approved writes reserve before dispatch and unknown effects stay fenc
         const args = {surface:"cli",id:"orders.draft",input:{id,body:{title:"sample"}}};
         const preview = await f.session.handle("capability.call",{...args,dry:true}) as any;
         expect(preview.dispatched).toBe(false);
-        await expect(f.session.handle("capability.call",{...args,apply:true,requestId:id})).rejects.toMatchObject({code:"WRITE_REQUIRES_APPROVAL"});
+        const approvedArgs = {...args,apply:true,requestId:id,revision:preview.revision};
+        await expect(f.session.handle("capability.call",approvedArgs)).rejects.toMatchObject({code:"WRITE_REQUIRES_APPROVAL"});
         f.binding.approvals.push({id,operation:args.id,unitRunId:attempt.id,attempt:attempt.attempt,
           inputDigest:preview.inputDigest,revision:preview.revision});
         f.publish();
-        if (id==="demo") expect(await f.session.handle("capability.call",args)).toMatchObject({data:{id,draft:"sample"}});
-        else await expect(f.session.handle("capability.call",args)).rejects.toMatchObject({code:"EFFECT_UNKNOWN"});
+        if (id==="demo") expect(await f.session.handle("capability.call",approvedArgs)).toMatchObject({data:{id,draft:"sample"}});
+        else await expect(f.session.handle("capability.call",approvedArgs)).rejects.toMatchObject({code:"EFFECT_UNKNOWN"});
         const next = (await prepareInside(f.options))!;
-        try { await expect(next.handle("capability.call",args)).rejects.toMatchObject({code:"CAPABILITY_ALREADY_RESERVED"}); }
+        try { await expect(next.handle("capability.call",approvedArgs)).rejects.toMatchObject({code:"CAPABILITY_ALREADY_RESERVED"}); }
         finally { await next.close(); }
       }
       expect(f.api.calls.filter(call=>call.path.endsWith("/draft"))).toHaveLength(2);
@@ -115,6 +116,27 @@ test("host-approved writes reserve before dispatch and unknown effects stay fenc
       expect(JSON.stringify(effects)).not.toContain("sample");
     } finally { await f.close(); }
   }
+});
+
+test("InsideSession enforces write metadata and keeps read calls free of approval metadata", async () => {
+  const f = await fixture(true);
+  try {
+    const args = {surface:"cli",id:"orders.draft",input:{id:"metadata",body:{title:"sample"}}};
+    const preview = await f.session.handle("capability.call",{...args,dry:true}) as any;
+    await expect(f.session.handle("capability.call",{...args,revision:preview.revision,requestId:"metadata"}))
+      .rejects.toMatchObject({code:"WRITE_REQUIRES_APPROVAL"});
+    await expect(f.session.handle("capability.call",{...args,apply:true,requestId:"metadata"}))
+      .rejects.toMatchObject({code:"WRITE_REQUIRES_REVISION"});
+    await expect(f.session.handle("capability.call",{...args,apply:true,requestId:"bad id",revision:preview.revision}))
+      .rejects.toMatchObject({code:"WRITE_REQUEST_INVALID"});
+    f.binding.approvals.push({id:"approved",operation:args.id,unitRunId:f.options.attempt.id,
+      attempt:f.options.attempt.attempt,inputDigest:preview.inputDigest,revision:preview.revision});
+    f.publish();
+    await expect(f.session.handle("capability.call",{...args,apply:true,requestId:"other",revision:preview.revision}))
+      .rejects.toMatchObject({code:"WRITE_REQUEST_MISMATCH"});
+    await expect(f.session.handle("capability.call",{surface:"cli",id:"inside.history",input:{id:"board"},apply:true,requestId:"read-1"}))
+      .rejects.toMatchObject({code:"READ_METADATA_FORBIDDEN"});
+  } finally { await f.close(); }
 });
 
 test("MCP HTTP and SSE preserve pagination and MAO controls the internal native tool selection", async () => {
@@ -191,7 +213,7 @@ async function appFixture(synchronous:boolean, windows:boolean|"checkbox"=false,
     return new Response(null,{status:400});
   }});
   const child=windows ? Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW!,...(windows==="checkbox"?["--checkbox"]:[])],
-    {stdin:"ignore",stdout:"pipe",stderr:"inherit"}) : undefined;
+    {stdin:"ignore",stdout:"pipe",stderr:"inherit",windowsHide:true}) : undefined;
   const [hwnd,pid,created]=child?new TextDecoder().decode((await child.stdout.getReader().read()).value).trim().split(" "):[];
   const desktop=new LocalDesktop({enable:async()=>process.env.MAO_CROSSDESK_TEST_HOST ?? "approved",disable(){}},path=>{
     if(child) {
@@ -392,16 +414,18 @@ test("lost application replies can only read a receipt for the same key document
       const session=await app.open();
       const preview=await session.handle("capability.call",{...inspectApp,dry:true});
       app.approve(preview);
+      const firstCall={...inspectApp,apply:true,requestId:"reviewed",revision:(preview as any).revision};
       app.receipt("unknown");
-      await expect(session.handle("capability.call",inspectApp)).rejects.toMatchObject({code:"EFFECT_UNKNOWN"});
+      await expect(session.handle("capability.call",firstCall)).rejects.toMatchObject({code:"EFFECT_UNKNOWN"});
       expect(app.counts.business).toBe(1);
       app.approve(preview,"new-approval-for-same-order");
+      const secondCall={...inspectApp,apply:true,requestId:"new-approval-for-same-order",revision:(preview as any).revision};
       app.receipt("wrong");
       const restored=await app.open();
-      await expect(restored.handle("capability.call",inspectApp)).rejects.toMatchObject({code:"EFFECT_UNKNOWN"});
+      await expect(restored.handle("capability.call",secondCall)).rejects.toMatchObject({code:"EFFECT_UNKNOWN"});
       app.receipt("applied");
-      expect(await restored.handle("capability.call",inspectApp)).toMatchObject({data:{structuredContent:{order:"current"}}});
-      await expect(restored.handle("capability.call",inspectApp)).rejects.toMatchObject({code:"CAPABILITY_ALREADY_RESERVED"});
+      expect(await restored.handle("capability.call",secondCall)).toMatchObject({data:{structuredContent:{order:"current"}}});
+      await expect(restored.handle("capability.call",secondCall)).rejects.toMatchObject({code:"CAPABILITY_ALREADY_RESERVED"});
       expect(app.counts.business).toBe(1);
       expect(app.queries()).toBe(3);
       expect(app.counts.inputs).toBe(0);
