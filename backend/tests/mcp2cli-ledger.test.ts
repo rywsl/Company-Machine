@@ -7,7 +7,7 @@ import { executeMcp2CliOperation, Mcp2CliCatalogBridge, Mcp2CliLedger } from "..
 import { Catalog } from "../src/capabilities/catalog";
 import { applicationContract, applicationProvider, type ApplicationRecipe } from "../src/capabilities/application";
 import { CrossDeskApplicationCatalog } from "../src/crossdesk-application-catalog";
-import { Fault } from "../src/capabilities/common";
+import { Fault, type Provider } from "../src/capabilities/common";
 
 function open() {
   const root = mkdtempSync(join(tmpdir(), "mao-mcp2cli-ledger-"));

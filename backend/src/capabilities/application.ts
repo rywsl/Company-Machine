@@ -290,7 +290,7 @@ export async function applicationProvider(source:Source,context:Context):Promise
     if (writeRequest && context.execution) {
       const result = await context.execution.bridge.call({
         requestId: permit, sourceId: source.id, machineId: source.machine,
-        sourceGeneration: invocationContext?.sourceGeneration ?? original.sourceGeneration,
+        sourceGeneration: invocationContext?.sourceGeneration ?? original!.sourceGeneration,
         actionId: `${source.id}.${name}`, surface: source.allow[name].surface,
         revision: invocationContext?.revision ?? plan!.revision, input,
         owner: context.execution.owner,
