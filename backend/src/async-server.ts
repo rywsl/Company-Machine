@@ -1,5 +1,5 @@
 import { LocalDesktop } from "./crossdesk-local";
-import { DesktopSharingHub } from "./desktop-sharing";
+import { DesktopSharingHub, type RemoteDesktopRegistration } from "./desktop-sharing";
 import { hostRelease } from "./crossdesk-release";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
@@ -328,6 +328,7 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveR
   perceptionRuntime?: import("./perception-runtime").PerceptionRuntime;
   desktopRuntime?: import("./crossdesk-local").DesktopRuntimeFactory;
   desktopApplications?: import("./capabilities/application").ApplicationResolver;
+  desktopPeers?: RemoteDesktopRegistration[];
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
   stopArchiveRun?: (runId: string) => Promise<void>;
   dispatchers?: AsyncDispatchers;
@@ -425,6 +426,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const desktop = new LocalDesktop(hostRelease(asyncRoot,env));
   const desktopHub = new DesktopSharingHub();
   desktopHub.add({id:"local",desktop});
+  for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
   const applications=options.desktopApplications ? {desktop:desktop.applicationBinding(),resolve:options.desktopApplications} : undefined;
   const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
   const managedBrowser = options.browserOwner?.managedBrowser ?? new ManagedBrowser({ root: join(asyncRoot, "browser"), ...options.browser });

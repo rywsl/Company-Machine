@@ -1,5 +1,5 @@
 import { LocalDesktop } from "./crossdesk-local";
-import { DesktopSharingHub } from "./desktop-sharing";
+import { DesktopSharingHub, type RemoteDesktopRegistration } from "./desktop-sharing";
 import { hostRelease } from "./crossdesk-release";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
@@ -474,6 +474,7 @@ interface BackendAppOptions {
   perceptionRuntime?: import("./perception-runtime").PerceptionRuntime;
   desktopRuntime?: import("./crossdesk-local").DesktopRuntimeFactory;
   desktopApplications?: import("./capabilities/application").ApplicationResolver;
+  desktopPeers?: RemoteDesktopRegistration[];
   dbPath?: string;
   legacyPath?: string;
   runtime?: RuntimeProbe | ContainerProvider;
@@ -538,6 +539,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const desktop = new LocalDesktop(hostRelease(storageRoot,process.env));
   const desktopHub = new DesktopSharingHub();
   desktopHub.add({id:"local",desktop});
+  for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
   const applications=options.desktopApplications ? {desktop:desktop.applicationBinding(),resolve:options.desktopApplications} : undefined;
   const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
   const managedBrowser = new ManagedBrowser({ root: join(storageRoot, "browser"), ...options.browser });
