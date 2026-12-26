@@ -90,6 +90,25 @@ test("review prototypes cannot launch visible Windows fixture consoles", () => {
   expect(violations).toEqual([]);
 });
 
+test("CrossDesk fixture launches always hide the Windows console host", () => {
+  const root = resolve(import.meta.dir, "../..");
+  const files: string[] = [];
+  const scan = (directory: string) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) scan(path);
+      else if (entry.isFile() && /\.[cm]?[jt]s$/.test(entry.name)) files.push(path);
+    }
+  };
+  for (const directory of ["backend/tests", "tools", "tests/fakes"]) scan(join(root, directory));
+  const violations = files.filter(path => !path.endsWith("test-windows.test.ts")).flatMap(path => testProcessWindowPolicy.unhiddenCrossDeskFixtureCalls(readFileSync(path, "utf8"))
+    .map(call => `${path}: ${call}`));
+  expect(violations).toEqual([]);
+  expect(testProcessWindowPolicy.unhiddenCrossDeskFixtureCalls(
+    'Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW], { stderr: "inherit" });',
+  )).toHaveLength(1);
+});
+
 test("Bun acceptance uses exact repository-relative files and cannot select output copies", () => {
   const root = "D:/workspace/mao";
   const allowedRoots = ["backend/tests", "backend/runtime", "backend/mrl", "tests/fakes"];

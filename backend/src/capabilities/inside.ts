@@ -188,7 +188,17 @@ export class InsideSession {
     check(op === "capability.call" && obj(args.input), "BAD_CALL");
     if (args.revision !== undefined) check(item.revision === args.revision, "STALE_REVISION");
     validate(args.input, item.inputSchema);
-    if (args.dry === true) return { revision:item.revision, effect:item.effect, dispatched:false, inputDigest:digest(args.input) };
+    if (args.dry === true) {
+      if (item.effect === "read") check(!own(args, "apply") && !own(args, "requestId"), "READ_METADATA_FORBIDDEN");
+      return { revision:item.revision, effect:item.effect, dispatched:false, inputDigest:digest(args.input) };
+    }
+    if (item.effect === "write") {
+      check(args.apply === true, "WRITE_REQUIRES_APPROVAL");
+      check(typeof args.requestId === "string" && /^[a-zA-Z0-9_.:-]{1,96}$/.test(args.requestId), "WRITE_REQUEST_INVALID");
+      check(typeof args.revision === "string" && args.revision.length > 0, "WRITE_REQUIRES_REVISION");
+    } else {
+      check(!own(args, "apply") && !own(args, "requestId"), "READ_METADATA_FORBIDDEN");
+    }
     const { store, attempt, operator } = this.options;
     let permit: string | undefined;
     let lookup:(()=>Promise<unknown>)|undefined;
@@ -198,6 +208,7 @@ export class InsideSession {
       const approvals = binding.approvals?.filter(entry => entry.unitRunId === attempt.id && entry.attempt === attempt.attempt
         && entry.operation === item.id && entry.inputDigest === inputDigest && entry.revision === item.revision);
       check(approvals?.length === 1 && /^[a-zA-Z0-9_.:-]{1,96}$/.test(approvals[0].id), "WRITE_REQUIRES_APPROVAL");
+      check(args.requestId === approvals[0].id, "WRITE_REQUEST_MISMATCH");
       approval = digest(["mao.inside/1", operator.businessSystemId, binding.machineId, approvals[0].id]);
       permit=approval;
       const effectId=this.catalog.effectId(item.id,surface,args.input,item.revision);

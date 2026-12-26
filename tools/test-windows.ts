@@ -49,6 +49,23 @@ function unhiddenChildProcessCalls(source: string): string[] {
   return violations;
 }
 
+/** CrossDesk fixtures are native GUI targets. Their console host must never be
+ * left visible by an acceptance test. Keep this check narrow so ordinary
+ * headless subprocesses can continue to use inherited stdio where needed. */
+function unhiddenCrossDeskFixtureCalls(source: string): string[] {
+  const violations: string[] = [];
+  for (const match of source.matchAll(/\bBun\.spawn(?:Sync)?\s*\(/g)) {
+    const start = match.index!;
+    const end = source.indexOf(";", start);
+    const statement = source.slice(start, end < 0 ? Math.min(source.length, start + 4000) : end);
+    if (/MAO_CROSSDESK_TEST_WINDOW/.test(statement)
+      && !/\bwindowsHide\s*:\s*true\b/.test(statement)) {
+      violations.push(`CrossDesk fixture call at offset ${start}`);
+    }
+  }
+  return violations;
+}
+
 const spawn = Bun.spawn.bind(Bun) as (...args: unknown[]) => ReturnType<typeof Bun.spawn>;
 Bun.spawn = ((command: TestCommand, options?: TestProcessOptions) => {
   if (!hideUnlessVisibleFixture(command)) return spawn(command, options);
@@ -63,4 +80,6 @@ Bun.spawnSync = ((command: TestCommand, options?: TestProcessOptions) => {
   return spawnSync({ ...command, windowsHide: true });
 }) as typeof Bun.spawnSync;
 
-export const testProcessWindowPolicy = { hideUnlessVisibleFixture, withHiddenConsole, unhiddenChildProcessCalls };
+export const testProcessWindowPolicy = {
+  hideUnlessVisibleFixture, withHiddenConsole, unhiddenChildProcessCalls, unhiddenCrossDeskFixtureCalls,
+};

@@ -131,7 +131,7 @@ import {startCrossDesk} from "../src/crossdesk-local";
 
 if (process.platform === "win32" && process.env.MAO_CROSSDESK_TEST_HOST && process.env.MAO_CROSSDESK_TEST_WINDOW) {
   test("the fork host captures and changes only the dedicated Windows test window over Bun IPC", {timeout:25_000}, async()=>{
-    const fixture = Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW!],{stdin:"ignore",stdout:"pipe",stderr:"inherit"});
+    const fixture = Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW!],{stdin:"ignore",stdout:"pipe",stderr:"inherit",windowsHide:true});
     const reader = fixture.stdout.getReader();
     const [hwnd,pid,created] = new TextDecoder().decode((await reader.read()).value).trim().split(" ");
     const desktop = new LocalDesktop({enable:async()=>process.env.MAO_CROSSDESK_TEST_HOST!,disable(){}}, path=>{
@@ -284,7 +284,7 @@ if (process.platform==="win32" && process.env.MAO_CROSSDESK_TEST_HOST && process
     process.env.MAO_MCU_TEST_MODULE && process.env.MAO_MCU_TEST_LIBRARY && process.env.MAO_MCU_TEST_ORT) {
   test("the native MCU model observes an authorized CrossDesk window and retains geometric controls",{timeout:50000},async()=>{
     const {createMaoV62Host}=await import(pathToFileURL(process.env.MAO_MCU_TEST_MODULE!).href);
-    const child=Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW!],{stdin:"ignore",stdout:"pipe",stderr:"inherit"});
+    const child=Bun.spawn([process.env.MAO_CROSSDESK_TEST_WINDOW!],{stdin:"ignore",stdout:"pipe",stderr:"inherit",windowsHide:true});
     const [hwnd,pid,created]=new TextDecoder().decode((await child.stdout.getReader().read()).value).trim().split(" ");
     const operations:string[]=[];
     const desktop=new LocalDesktop({enable:async()=>process.env.MAO_CROSSDESK_TEST_HOST!,disable(){}},path=>{
