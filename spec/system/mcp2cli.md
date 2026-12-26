@@ -54,7 +54,7 @@
 - 验收：`backend/tests/mcp2cli-ledger.test.ts#event sequence preserves causal order when timestamps are identical`
 - 验收：`backend/tests/inside-capabilities.test.ts#external application loop records CrossDesk configuration, MCP production, repair fallback and MCP resume`
 - 验收：`backend/tests/external-app-process.test.ts#independent external app process closes CrossDesk to MCP and reconciles a lost reply`
-- 验收：`backend/tests/crossdesk-application-catalog.test.ts#CrossDesk application catalog discovers a bounded host MCP surface and invokes through the same pipe`
+- 验收：`backend/tests/crossdesk-application-catalog.test.ts#CrossDesk application catalog discovers tools and reads resources and prompts through the same pipe`
 - 验收：`backend/tests/crossdesk-local.test.ts#CrossDesk host parent provider callback keeps catalog and call fenced by revision and generation`
 - 验收：`backend/tests/desktop-sharing.test.ts#cluster desktop relay exposes only the registered CrossDesk application catalog`
 

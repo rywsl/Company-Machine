@@ -259,12 +259,33 @@ export class LocalDesktop {
   private async applicationProviderRequest(request:Record<string,unknown>) {
     const op = request.op;
     const applicationId = request.applicationId;
-    if ((op !== "application.catalog" && op !== "application.call") || typeof applicationId !== "string")
+    if (!(["application.catalog", "application.call", "application.resource.read", "application.prompt.get"] as unknown[]).includes(op) || typeof applicationId !== "string")
       throw new FactoryError("CROSSDESK_APPLICATION_PROVIDER_INVALID", "CrossDesk 应用 provider 请求无效");
     const local = this.applicationProviders.get(applicationId);
     if (!local || local.generation !== this.generation || this.mode !== "watch" || this.handoff || this.token || this.agent)
       throw new FactoryError("CROSSDESK_APPLICATION_PROVIDER_UNAVAILABLE", "CrossDesk 应用 provider 不可用");
     if (op === "application.catalog") return this.localApplicationCatalog(applicationId, local);
+    if (op === "application.resource.read") {
+      if (typeof request.uri !== "string" || request.applicationRevision !== local.revision || request.applicationGeneration !== local.generation
+        || !local.provider.resources?.some(resource => resource.uri === request.uri) || typeof local.provider.readResource !== "function")
+        throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用资源读取代次或资源无效");
+      const result = await local.provider.readResource(request.uri);
+      const serialized = JSON.stringify(result);
+      if (serialized === undefined || serialized.length > 256 * 1024)
+        throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用资源结果超出限制");
+      return {result};
+    }
+    if (op === "application.prompt.get") {
+      if (typeof request.name !== "string" || request.applicationRevision !== local.revision || request.applicationGeneration !== local.generation
+        || !local.provider.prompts?.some(prompt => prompt.name === request.name) || typeof local.provider.getPrompt !== "function"
+        || !request.arguments || typeof request.arguments !== "object" || Array.isArray(request.arguments))
+        throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用提示词读取代次或提示词无效");
+      const result = await local.provider.getPrompt(request.name, request.arguments as Obj);
+      const serialized = JSON.stringify(result);
+      if (serialized === undefined || serialized.length > 256 * 1024)
+        throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用提示词结果超出限制");
+      return {result};
+    }
     if (typeof request.tool !== "string" || !request.input || typeof request.input !== "object" || Array.isArray(request.input)
       || request.applicationRevision !== local.revision || request.applicationGeneration !== local.generation)
       throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用调用代次或修订无效");

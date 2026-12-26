@@ -2,7 +2,7 @@ import { FactoryError } from "./legacy/errors";
 import type { Action, Obj, Provider, Prompt, Resource } from "./capabilities/common";
 
 /** Bounded application MCP catalog carried by the authenticated CrossDesk pipe. */
-export type CrossDeskApplicationCall = (op: "application.catalog" | "application.call", args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+export type CrossDeskApplicationCall = (op: "application.catalog" | "application.call" | "application.resource.read" | "application.prompt.get", args: Record<string, unknown>) => Promise<Record<string, unknown>>;
 export type CrossDeskApplicationCatalogEntry = {
   applicationId: string;
   generation: string;
@@ -95,7 +95,37 @@ export class CrossDeskApplicationCatalog {
         return this.callTool(applicationId, tool.name, input, catalog.revision, catalog.generation, requestId);
       },
     }));
-    return { actions, resources: catalog.resources, prompts: catalog.prompts };
+    return {
+      actions,
+      resources: catalog.resources,
+      prompts: catalog.prompts,
+      ...(catalog.resources && {
+        readResource: async (uri: string) => this.readResource(applicationId, uri, catalog.revision, catalog.generation),
+      }),
+      ...(catalog.prompts && {
+        getPrompt: async (name: string, args: Obj = {}) => this.getPrompt(applicationId, name, args, catalog.revision, catalog.generation),
+      }),
+    };
+  }
+
+  async readResource(applicationId: string, uri: string, revision: string, generation: string) {
+    if (!safeId(applicationId) || typeof uri !== "string" || uri.length < 1 || uri.length > 512 || /[\r\n]/.test(uri)
+      || !safeRevision(revision) || !safeRevision(generation)) fail("CrossDesk 资源读取边界无效");
+    const reply = await this.call("application.resource.read", {
+      applicationId, uri, applicationRevision: revision, applicationGeneration: generation,
+    });
+    if (reply.ok === false) throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用资源读取失败");
+    return reply.result ?? reply.data ?? reply;
+  }
+
+  async getPrompt(applicationId: string, name: string, args: Obj = {}, revision: string, generation: string) {
+    if (!safeId(applicationId) || !safeId(name) || !args || typeof args !== "object" || Array.isArray(args)
+      || !safeRevision(revision) || !safeRevision(generation)) fail("CrossDesk 提示词读取边界无效");
+    const reply = await this.call("application.prompt.get", {
+      applicationId, name, arguments: args, applicationRevision: revision, applicationGeneration: generation,
+    });
+    if (reply.ok === false) throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用提示词读取失败");
+    return reply.result ?? reply.data ?? reply;
   }
 
   async callTool(applicationId: string, tool: string, input: Obj, revision: string, generation: string, requestId?: string) {

@@ -314,10 +314,22 @@ export class DesktopSharingHub implements DesktopControl {
       }
       return {...response,applicationEpoch:binding.source()?.authorityEpoch ?? agentEpoch};
     }
-    if (op==="application.catalog" || op==="application.call") {
+    if (op==="application.catalog" || op==="application.call" || op==="application.resource.read" || op==="application.prompt.get") {
       const catalog = desktop.applicationCatalog;
       if (!catalog || typeof request.applicationId !== "string") throw new Error("远端应用 MCP 不可用");
       if (op === "application.catalog") return await catalog.discover(request.applicationId);
+      if (op === "application.resource.read") {
+        if (typeof request.uri !== "string" || typeof request.applicationRevision !== "string" || typeof request.applicationGeneration !== "string")
+          throw new Error("远端应用资源读取无效");
+        return await catalog.readResource(request.applicationId, request.uri, request.applicationRevision, request.applicationGeneration) as Record<string, unknown>;
+      }
+      if (op === "application.prompt.get") {
+        if (typeof request.name !== "string" || !request.arguments || typeof request.arguments !== "object" || Array.isArray(request.arguments)
+          || typeof request.applicationRevision !== "string" || typeof request.applicationGeneration !== "string")
+          throw new Error("远端应用提示词读取无效");
+        return await catalog.getPrompt(request.applicationId, request.name, request.arguments as Record<string, unknown>, request.applicationRevision,
+          request.applicationGeneration) as Record<string, unknown>;
+      }
       if (typeof request.tool !== "string" || !request.input || typeof request.input !== "object" || Array.isArray(request.input)
         || typeof request.applicationRevision !== "string" || typeof request.applicationGeneration !== "string") throw new Error("远端应用调用无效");
       // Application MCP calls may carry write effects. Acquire the same

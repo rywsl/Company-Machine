@@ -94,7 +94,11 @@ test("cluster desktop relay exposes only the registered CrossDesk application ca
     if (op === "application.catalog") return {
       applicationId: args.applicationId, generation: "app-v1", revision: "r1",
       tools: [{ name: "editor.inspect", inputSchema: {}, effect: "read" }],
+      resources: [{ uri: "memo://editor", name: "Editor state" }],
+      prompts: [{ name: "summarize", description: "Summarize" }],
     };
+    if (op === "application.resource.read") return { result: { contents: [{ uri: args.uri, text: "remote" }] } };
+    if (op === "application.prompt.get") return { result: { messages: [{ role: "user", content: { type: "text", text: String(args.name) } }] } };
     return { result: { structuredContent: { ok: true } } };
   });
   targetHub.add({ id: "remote", nodeId: "N", machineId: "machine.remote", surfaceId: "desktop.remote", desktop: target });
@@ -104,6 +108,9 @@ test("cluster desktop relay exposes only the registered CrossDesk application ca
   await source.enable();
   const catalog = await source.applicationCatalog.discover("editor");
   expect(catalog).toMatchObject({ applicationId: "editor", generation: "app-v1", revision: "r1" });
+  const provider = await source.applicationCatalog.provider("editor");
+  await expect(provider.readResource!("memo://editor")).resolves.toMatchObject({ contents: [{ text: "remote" }] });
+  await expect(provider.getPrompt!("summarize", {})).resolves.toMatchObject({ messages: [{ role: "user" }] });
   await expect(source.applicationCatalog.discover("../socket")).rejects.toMatchObject({ code: "CROSSDESK_APPLICATION_CATALOG_INVALID" });
   await expect(targetHub.relay({ desktopId: "remote", op: "application.catalog", generation: "wrong", applicationId: "editor" }))
     .rejects.toThrow("代次");

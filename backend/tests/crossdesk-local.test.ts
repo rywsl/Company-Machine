@@ -143,7 +143,10 @@ test("CrossDesk host parent provider callback keeps catalog and call fenced by r
   }, {
     name:"write", description:"write", input:{type:"object",properties:{value:{type:"string"}}},
     binding:{readOnly:false}, invoke:async input => ({structuredContent:{value:input.value}}),
-  }]};
+  }], resources:[{uri:"memo://demo",name:"Demo state"}], prompts:[{name:"summarize",description:"Summarize"}],
+    readResource:async(uri)=>({contents:[{uri,text:"local"}]}),
+    getPrompt:async(name)=>({messages:[{role:"user",content:{type:"text",text:name}}]}),
+  };
   try {
     await desktop.enable();
     expect(parentProvider).toBeDefined();
@@ -154,6 +157,10 @@ test("CrossDesk host parent provider callback keeps catalog and call fenced by r
       .resolves.toMatchObject({applicationId:"demo.app",revision:"r1",generation:target.sourceGeneration});
     await expect(parentProvider!({type:"application_provider.request",requestId:"call-1",op:"application.call",applicationId:"demo.app",tool:"write",input:{value:"ok"},applicationRevision:"r1",applicationGeneration:target.sourceGeneration}))
       .resolves.toMatchObject({result:{structuredContent:{value:"ok"}}});
+    await expect(parentProvider!({type:"application_provider.request",requestId:"resource-1",op:"application.resource.read",applicationId:"demo.app",uri:"memo://demo",applicationRevision:"r1",applicationGeneration:target.sourceGeneration}))
+      .resolves.toMatchObject({result:{contents:[{text:"local"}]}});
+    await expect(parentProvider!({type:"application_provider.request",requestId:"prompt-1",op:"application.prompt.get",applicationId:"demo.app",name:"summarize",arguments:{},applicationRevision:"r1",applicationGeneration:target.sourceGeneration}))
+      .resolves.toMatchObject({result:{messages:[{role:"user"}]}});
     await expect(parentProvider!({type:"application_provider.request",requestId:"stale",op:"application.call",applicationId:"demo.app",tool:"write",input:{value:"x"},applicationRevision:"old",applicationGeneration:target.sourceGeneration}))
       .rejects.toMatchObject({code:"CROSSDESK_APPLICATION_CALL_FAILED"});
     await expect(parentProvider!({type:"application_provider.request",requestId:"unknown",op:"application.call",applicationId:"demo.app",tool:"missing",input:{},applicationRevision:"r1",applicationGeneration:target.sourceGeneration}))
