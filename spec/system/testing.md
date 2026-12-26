@@ -104,11 +104,12 @@
 | `backend/tests/crossdesk-local.test.ts` | 桌面组件按需获取、签名和缓存、工作台交接、旧代次拒绝。Windows 可选 MAO_CROSSDESK_TEST_HOST 和 MAO_CROSSDESK_TEST_WINDOW 运行 fork 实际 IPC 验收。再指定 MAO_MCU_TEST_MODULE、MAO_MCU_TEST_LIBRARY 和 MAO_MCU_TEST_ORT 验证模型、控件和单次获准输入。MAO_CROSSDESK_PREFLIGHT_HOST 指向发行构建，验证离线体检。设置 MAO_CROSSDESK_CANDIDATE_MANIFEST 后用临时测试签名验证本地候选的完整安装 |
 | `backend/tests/crossdesk-lifecycle-registration.test.ts` | 同步与异步服务在缺少 `MAO_DESKTOP_MACHINE_ID` 时拒绝启用本机 CrossDesk，验证桌面不会绕过统一 Machine 生命周期监管器 |
 | `backend/tests/external-app-process.test.ts` | 独立外部应用进程的 CrossDesk 配置、应用故障、CrossDesk 修复、MCP 恢复、丢失客户端回执后的 effect evidence/reconcile |
-| `backend/tests/mcp2cli-ledger.test.ts` | mcp2cli 持久台账的 requestId 与 surface 幂等、并发 claim、late-claim 过期租约回收、事务状态转换、事件 counter、schema version、provisional recovery、对账证据身份和 MCP/OpenAPI/GraphQL 统一 Catalog bridge |
+| `backend/tests/mcp2cli-ledger.test.ts` | mcp2cli 持久台账的 requestId 与 surface 幂等、并发 claim、late-claim 过期租约回收、server clock skew 拒绝、事务状态转换、事件 counter、schema version、provisional recovery、对账证据身份和 MCP/OpenAPI/GraphQL 统一 Catalog bridge |
 | `backend/mrl/kernel.test.ts` | MRL Kernel Stage 1 的模块/import、inductive、typed definition、归约、结构递归边界和 theorem `by rfl` 验证 |
 | `backend/mrl/dependent.test.ts` | MRL Kernel Stage 3 依赖类型 vertical slice 的 Universe、Pi、lambda、应用、beta 归约、捕获避免和拒绝非法项 |
 | `backend/mrl/inductive.test.ts` | MRL Kernel Stage 5 的 Nat/Bool 构造器、字段类型、完整模式覆盖、分支绑定和受限归纳消去验证 |
 | `backend/mrl/implicit.test.ts` | MRL Kernel Stage 6 的隐式参数推断、预期结果约束、类型类实例解析、缺失/歧义实例与稳定边界诊断 |
+| `backend/mrl/pattern-coverage.test.ts` | MRL Kernel Stage 7 的有限构造器覆盖、嵌套模式、冗余分支、构造器元数和递归深度边界 |
 | `backend/mrl/proof-terms.test.ts` | MRL Kernel Stage 4 proof-term/elaborator vertical slice 的变量、lambda、应用、`rfl`、`Eq.rec`、theorem API 与稳定失败诊断 |
 | `backend/mrl/universe.test.ts` | MRL Kernel Stage 6 universe arithmetic 的显式 level、`max` 归一化、累积排序与参数上下文验证 |
 | `backend/tests/crossdesk-device-registry.test.ts` | CrossDesk 一次性设备引导凭据、平台范围、持久登记、撤销和重启恢复、设备令牌一次性回执、心跳续租、投影租约、确定性冲突仲裁与令牌不泄漏 |

@@ -141,11 +141,28 @@ export async function ensureMcp2CliLedgerSchema(db: Database): Promise<void> {
 }
 
 export class Mcp2CliLedger {
-  constructor(private readonly db: Database, private readonly clock: () => string = () => utcIso()) {}
+  constructor(
+    private readonly db: Database,
+    private readonly clock: () => string = () => utcIso(),
+    /** Maximum caller/server clock skew accepted for explicit operation times. */
+    private readonly maxClockSkewMs = 5 * 60 * 1000,
+  ) {}
 
   async open(): Promise<this> { await ensureMcp2CliLedgerSchema(this.db); return this; }
 
-  private now(now?: string) { return instant(now ?? this.clock()); }
+  private now(now?: string) {
+    const serverNow = instant(this.clock());
+    if (!now) return serverNow;
+    const requested = instant(now);
+    if (Math.abs(Date.parse(requested) - Date.parse(serverNow)) > this.maxClockSkewMs) {
+      throw new FactoryError("MCP2CLI_CLOCK_SKEW", "调用方时间超出服务端允许偏差", {
+        serverTime: serverNow,
+        requestedTime: requested,
+        maxClockSkewMs: this.maxClockSkewMs,
+      });
+    }
+    return requested;
+  }
   private async event(requestId: string, kind: string, body: unknown, at: string, db: Database = this.db) {
     let sequence = await one<{ next_seq: number }>(db, "SELECT next_seq FROM mcp2cli_event_counters WHERE request_id=?", requestId);
     if (!sequence) {

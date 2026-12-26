@@ -157,3 +157,19 @@ test("a late claimant closes an expired active lease before reclaiming the reque
     expect((await ledger.events("req-late-claim")).map(event => event.kind)).toEqual(["created", "claimed", "expired", "claimed"]);
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("explicit operation times outside the server clock skew window are rejected", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    await expect(ledger.begin({
+      requestId: "req-clock-skew", sourceId: "inside", actionId: "inside.inspect", surface: "native",
+      revision: "rev-1", input: { id: "A" }, now: "2026-12-26T12:10:01.000Z",
+    })).rejects.toMatchObject({ code: "MCP2CLI_CLOCK_SKEW" });
+    const op = await ledger.begin({
+      requestId: "req-clock-ok", sourceId: "inside", actionId: "inside.inspect", surface: "native",
+      revision: "rev-1", input: { id: "A" }, now: "2026-12-26T12:04:59.000Z",
+    });
+    expect(op.state).toBe("pending");
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});

@@ -25,11 +25,12 @@
 3. claim 在发现当前租约已过期时，会在同一事务中将旧租约标记为 expired、将仍处于 leased 的操作转为 unknown 并记录 expired 事件，然后按新的 epoch 建立租约。这样即使周期性 expire 尚未运行，也不会留下隐藏的旧租约阻塞。状态事件顺序为 created、claimed、expired、claimed。
 4. invoke 失败会进入 unknown 并保留恢复边界。结果产生但回执提交失败时返回 `MCP2CLI_COMMIT_FAILED`，不得伪装成传输失败。
 5. 过期租约进入 unknown。重复执行未知效果前必须先 reconcile。late-claim 只关闭租约边界并重新领取，不会自动重放外部效果，旧执行者的回执仍会因 epoch/lease fencing 被拒绝。
-6. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序、对账人和证据摘要绑定，以及独立外部应用进程的 CrossDesk 配置到应用 MCP 闭环和丢回复后的 evidence/reconcile。
+6. 显式传入的操作时间必须处于服务端时钟的允许偏差内，默认最大偏差为 5 分钟。超出窗口返回 `MCP2CLI_CLOCK_SKEW`，防止客户端时钟漂移伪造租约有效期或事件顺序。服务端自动时间仍由 ledger clock 提供。
+7. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序、对账人和证据摘要绑定、时钟偏差拒绝，以及独立外部应用进程的 CrossDesk 配置到应用 MCP 闭环和丢回复后的 evidence/reconcile。
 
 ## 6. 错误
 
-常见错误包括 `MCP2CLI_REQUEST_CONFLICT`、`MCP2CLI_LEASE_HELD`、`MCP2CLI_LEASE_EXPIRED`、`MCP2CLI_RECONCILIATION_REQUIRED`、`MCP2CLI_RECONCILE_CONFLICT` 和 `MCP2CLI_COMMIT_FAILED`。
+常见错误包括 `MCP2CLI_REQUEST_CONFLICT`、`MCP2CLI_LEASE_HELD`、`MCP2CLI_LEASE_EXPIRED`、`MCP2CLI_RECONCILIATION_REQUIRED`、`MCP2CLI_RECONCILE_CONFLICT`、`MCP2CLI_CLOCK_SKEW` 和 `MCP2CLI_COMMIT_FAILED`。
 
 ## 7. 验收测试
 
