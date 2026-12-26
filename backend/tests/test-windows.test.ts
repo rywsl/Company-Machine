@@ -34,6 +34,16 @@ test("nested Bun test helpers inherit the hidden-console guard", () => {
   expect(command.at(-1)).toBe("https://manager.invalid");
   expect(testProcessWindowPolicy.withChildWindowGuard(command)).toEqual(command);
   expect(testProcessWindowPolicy.withChildWindowGuard(["git", "status"])).toEqual(["git", "status"]);
+  expect(testProcessWindowPolicy.withChildWindowGuard([process.execPath, "install", "--frozen-lockfile"])).toEqual([
+    process.execPath,
+    "install",
+    "--frozen-lockfile",
+  ]);
+  expect(testProcessWindowPolicy.withChildWindowGuard([process.execPath, "build", "entry.ts"])).toEqual([
+    process.execPath,
+    "build",
+    "entry.ts",
+  ]);
 });
 
 test("test sources cannot spawn Node child processes without an explicit hidden-console option", () => {

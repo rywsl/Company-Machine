@@ -10,6 +10,17 @@ function isBunExecutable(value: unknown): boolean {
     || normalized.endsWith("/bun") || normalized.endsWith("/bun.exe");
 }
 
+function shouldPreloadChildGuard(argv: string[]): boolean {
+  const command = argv.slice(1).find((value) => !value.startsWith("-"));
+  // Bun's package-management and build commands have their own argument
+  // parser. A preload placed before these commands is treated as a script
+  // argument and makes the command fail before it starts.
+  if (["install", "add", "remove", "update", "upgrade", "build", "x", "pm", "create", "init", "link", "unlink"].includes(command ?? "")) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Test helpers frequently start another Bun process. That child does not
  * inherit this module's monkey patch unless we explicitly preload it. Keep
@@ -19,6 +30,7 @@ function isBunExecutable(value: unknown): boolean {
 function withChildWindowGuard(command: TestCommand): TestCommand {
   const argv = Array.isArray(command) ? command : command.cmd;
   if (!isBunExecutable(argv[0])) return command;
+  if (!shouldPreloadChildGuard(argv)) return command;
   if (argv.some((value) => value === testWindowGuardPath)) return command;
   const guarded = [argv[0]!, "--preload", testWindowGuardPath, ...argv.slice(1)];
   return Array.isArray(command) ? guarded : { ...command, cmd: guarded };
