@@ -139,7 +139,11 @@ export async function ensureMcp2CliLedgerSchema(db: Database): Promise<void> {
   // Add the causal sequence to ledgers created before the production event
   // ordering contract. SQLite and provider backends expose the same ALTER TABLE
   // boundary. Existing rows are backfilled on first read by their timestamp.
-  try { await promise(db.exec("ALTER TABLE mcp2cli_events ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0")); } catch (error) { if (!/duplicate|already exists|exists/i.test(String(error))) throw error; }
+  try { await promise(db.exec("ALTER TABLE mcp2cli_events ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0")); }
+  catch (error) {
+    const detail = `${String(error)} ${JSON.stringify(error)}`;
+    if (!/duplicate(?:\s+column)?|already exists|exists/i.test(detail)) throw error;
+  }
   for (const statement of [
     "ALTER TABLE mcp2cli_operations ADD COLUMN machine_id VARCHAR(192)",
     "ALTER TABLE mcp2cli_operations ADD COLUMN source_generation VARCHAR(192)",
@@ -149,7 +153,10 @@ export async function ensureMcp2CliLedgerSchema(db: Database): Promise<void> {
     "ALTER TABLE mcp2cli_operations ADD COLUMN reconciliation_digest VARCHAR(255)",
   ]) {
     try { await promise(db.exec(statement)); }
-    catch (error) { if (!/duplicate|already exists|exists/i.test(String(error))) throw error; }
+    catch (error) {
+      const detail = `${String(error)} ${JSON.stringify(error)}`;
+      if (!/duplicate(?:\s+column)?|already exists|exists/i.test(detail)) throw error;
+    }
   }
   await run(db, "UPDATE mcp2cli_operations SET machine_id=source_id WHERE machine_id IS NULL OR machine_id='' ");
   if (db.dialect === "mysql") {

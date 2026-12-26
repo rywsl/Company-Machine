@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ManagedDatabase } from "../src/sqlite";
 import { executeMcp2CliOperation, Mcp2CliCatalogBridge, Mcp2CliLedger } from "../src/mcp2cli-ledger";
+import { Catalog } from "../src/capabilities/catalog";
 
 function open() {
   const root = mkdtempSync(join(tmpdir(), "mao-mcp2cli-ledger-"));
@@ -101,6 +102,32 @@ test("Catalog bridge rejects request identity conflicts before returned replay",
       .rejects.toMatchObject({ code: "MCP2CLI_REQUEST_CONFLICT" });
     await expect(bridge.call({ ...input, revision: "rev-2" }, async () => ({ status: "wrong" })))
       .rejects.toMatchObject({ code: "MCP2CLI_REQUEST_CONFLICT" });
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Catalog write actions use the durable mcp2cli bridge and replay without redispatch", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    const bridge = new Mcp2CliCatalogBridge(ledger, "operator-1");
+    let calls = 0;
+    const catalog = new Catalog([{
+      id: "orders", machine: "machine-1", protocol: "mcp", url: "https://example.test/mcp",
+      allow: { draft: { surface: "cli", effect: "write" } },
+    }], async () => ({ actions: [{
+      name: "draft", description: "draft", input: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false },
+      invoke: async (input, requestId) => { calls++; return { id: input.id, requestId }; },
+    }] }), { bridge, owner: "operator-1", sourceGeneration: "orders-v1" });
+    await catalog.open();
+    const entry = catalog.describe("orders.draft", "cli");
+    const context = { revision: entry.revision, requestId: "catalog-request-1" };
+    expect(await catalog.invoke(entry.id, "cli", { id: "A" }, entry.revision, context.requestId, context))
+      .toEqual({ id: "A", requestId: "catalog-request-1" });
+    expect(await catalog.invoke(entry.id, "cli", { id: "A" }, entry.revision, context.requestId, context))
+      .toEqual({ id: "A", requestId: "catalog-request-1" });
+    expect(calls).toBe(1);
+    expect(await ledger.get("catalog-request-1")).toMatchObject({ source_id: "orders", machine_id: "machine-1", source_generation: "orders-v1", state: "returned" });
+    await catalog.close();
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

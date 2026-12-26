@@ -10,6 +10,7 @@ import { insertIgnore } from "../sql";
 import { commitSupervisedWrites } from "../machine-supervision";
 import { nativePerceptionTools, type perceptionTools } from "../operator-perception";
 import { Catalog, loadSource } from "./catalog";
+import { Mcp2CliCatalogBridge, Mcp2CliLedger } from "../mcp2cli-ledger";
 import { applicationProvider,type ApplicationHost } from "./application";
 import { check, Fault, MAX, obj, own, parse, validate, surfaceRoute, routeSurface, type Source, type Obj, type SurfaceRoute } from "./common";
 
@@ -151,6 +152,7 @@ async function verify(options: Options, revision: string) {
 }
 
 export async function prepareInside(options: Options) {
+  const { store, attempt, operator } = options;
   const plan = options.operator.metadata.capabilityPlan;
   if (plan === undefined) return;
   try {
@@ -159,6 +161,11 @@ export async function prepareInside(options: Options) {
     const revision = bindingDigest(binding, plan);
     await verify(options, revision);
     const sources = projection(binding, foremanProjection(plan, options.operator.id), options.native && !options.script);
+    const ledger = await new Mcp2CliLedger(options.store.db, undefined, undefined, {
+      machine: context => { check(context.machineId === binding.machineId, "MCP2CLI_MACHINE_SCOPE"); },
+      operator: context => { check(context.principalId === operator.id, "MCP2CLI_OPERATOR_SCOPE"); },
+    }).open();
+    const bridge = new Mcp2CliCatalogBridge(ledger, operator.id);
     const runtimeKind = sources.some(source => !!source.application) ? "application_mcp" : "inside";
     const runtimeLease = options.runtime?.acquire ? await options.runtime.acquire(options.runtime.machineId, runtimeKind, undefined, revision) : undefined;
     const runtimeStarted = runtimeLease ? true : options.runtime ? Boolean(await options.runtime.transition("start")) : false;
@@ -201,6 +208,11 @@ export async function prepareInside(options: Options) {
         active:async()=>{await verify(options,revision);},
         record:async data=>{await store.appendEvent!("application.lifecycle",{...scope,...data});},
       });
+    }, {
+      bridge,
+      owner: operator.id,
+      role: "operator",
+      sourceGeneration: entry => `${entry.source.id}:inside:${revision}`,
     }).open();
     try {
       await verify(options, revision);
@@ -358,7 +370,10 @@ export class InsideSession {
     }
     let data: unknown;
     try {
-      data = lookup ? await lookup() : await this.catalog.invoke(item.id, surface, args.input, item.revision, permit, { revision: item.revision });
+      data = lookup ? await lookup() : await this.catalog.invoke(item.id, surface, args.input, item.revision, permit, {
+        revision: item.revision,
+        requestId: item.effect === "write" ? args.requestId as string : undefined,
+      });
       await cancellation();
       if (permit) {
         const saved = await store.db.query("UPDATE capability_effects SET state='returned',result_digest=? WHERE call_id=? AND state IN ('pending','cancel_requested')")

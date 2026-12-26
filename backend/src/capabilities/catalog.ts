@@ -2,10 +2,17 @@ import {type Action,type Obj,type Provider,type Source,type Grant,type Resource,
 import {digestBytes} from "../legacy/foundation";
 import {mcp} from "./mcp";
 import {openapi,graphql} from "./api";
-type Entry={id:string;source:Source;grant:Grant;action:Action;revision:string};
+import { Mcp2CliCatalogBridge, type Mcp2CliPrincipalRole } from "../mcp2cli-ledger";
+export type Entry={id:string;source:Source;grant:Grant;action:Action;revision:string};
 const digest=(x:unknown)=>digestBytes(new TextEncoder().encode(JSON.stringify(x)));
 type Surface=Grant["surface"];
 export type Loader=(s:Source)=>Promise<Provider>;
+export type CatalogExecutionBoundary = {
+  bridge: Mcp2CliCatalogBridge;
+  owner: string;
+  role?: Mcp2CliPrincipalRole;
+  sourceGeneration?: string | ((entry: Entry) => string | undefined);
+};
 const loaders:Record<Source["protocol"],Loader>={mcp,openapi,graphql};
 const routeFor=(source:Source,kind:"resources"|"prompts")=>source.surfaces?.[kind];
 const isAllowed=(route:SurfaceRoute|undefined,item:Obj)=>{
@@ -24,7 +31,8 @@ export class Catalog{
   private lifecycle:"closed"|"opening"|"ready"|"reconnecting"|"failed"="closed";
   private handshakeEpoch=0;
   private reconnecting?:Promise<void>;
-  constructor(private readonly sources:Source[],private load:Loader=loadSource){
+  constructor(private readonly sources:Source[],private load:Loader=loadSource,
+    private readonly execution?: CatalogExecutionBoundary){
     validateSources(sources);
   }
   async open(only?:Surface){
@@ -160,7 +168,17 @@ export class Catalog{
       check(e.revision===revision,"STALE_REVISION");
       validate(args,e.action.input);
       check(e.grant.effect==="read"||!!permit,"WRITE_REQUIRES_APPROVAL");
-      return {entry:e,result:await e.action.invoke(args,permit,context)};
+      const requestId=context?.requestId ?? permit;
+      const invoke=()=>e.action.invoke(args,requestId,context);
+      if (e.grant.effect !== "write" || !this.execution) return {entry:e,result:await invoke()};
+      check(typeof requestId === "string" && requestId.length > 0,"WRITE_REQUEST_INVALID");
+      const generation=context?.sourceGeneration ?? (typeof this.execution.sourceGeneration === "function"
+        ? this.execution.sourceGeneration(e) : this.execution.sourceGeneration);
+      const result=await this.execution.bridge.call({
+        requestId, sourceId:e.source.id, machineId:e.source.machine, ...(generation && {sourceGeneration:generation}),
+        actionId:e.id, surface, revision, input:args, owner:this.execution.owner, role:this.execution.role,
+      }, invoke);
+      return {entry:e,result:result.value};
     };
     try{return (await invokeCurrent()).result}
     catch(error){
