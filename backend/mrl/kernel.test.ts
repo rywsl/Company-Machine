@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { MrlKernel, MrlKernelError, parseKernelModule, resolveKernelModules } from "./kernel";
+import { parseDependentTerm } from "./dependent";
 
 test("MRL kernel parses modules, imports and inductive declarations", () => {
   const module = parseKernelModule(`module NatOps.
@@ -16,6 +17,14 @@ def identity (n : Nat) : Nat := n`);
   expect(module.inductives[0].constructors.map(item => item.name)).toEqual(["zero", "succ"]);
   expect(module.definitions[0].name).toBe("identity");
   new MrlKernel([module]);
+});
+
+test("MRL kernel exposes an opt-in dependent proof bridge", () => {
+  const kernel = new MrlKernel();
+  const proposition = parseDependentTerm("Eq Nat zero zero");
+  const result = kernel.checkDependentTheorem({ name: "zero_refl", proposition, proof: { kind: "rfl" } });
+  expect(result.proofType).toEqual(proposition);
+  expect(() => kernel.checkDependentTheorem({ name: "bad", proposition: parseDependentTerm("Eq Nat zero true"), proof: { kind: "rfl" } })).toThrow(/rfl/);
 });
 
 test("MRL kernel normalizes definitions and checks rfl theorems", () => {

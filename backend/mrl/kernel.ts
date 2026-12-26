@@ -11,6 +11,8 @@
 
 import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { elaborateTheorem, type ElaboratedProof, type ProofTheorem } from "./proof-terms";
+import type { DependentContext, DependentGlobals } from "./dependent";
 
 export class MrlKernelError extends Error {
   constructor(public readonly code: string, message: string) { super(message); this.name = "MrlKernelError"; }
@@ -180,6 +182,14 @@ export class MrlKernel {
     }
   }
   hasTheorem(name: string) { return this.theorems.has(name); }
+  /** Admit a theorem through the dependent proof-term slice via an opt-in API. */
+  checkDependentTheorem(
+    theorem: ProofTheorem,
+    context?: DependentContext,
+    globals?: DependentGlobals,
+  ): ElaboratedProof {
+    return elaborateTheorem(theorem, context, globals);
+  }
   normalize(term: Term, fuel = 1000): Term {
     if (fuel <= 0) throw new MrlKernelError("MRL-KERNEL-FUEL", "normalization fuel exhausted");
     if (term.kind === "app") {

@@ -69,6 +69,12 @@ or a stable `MRL-PROOF-*` diagnostic. This is an executable proof-term slice,
 not a complete elaborator, tactic framework, inductive theorem prover or claim
 of Lean4 compatibility.
 
+The main kernel exposes `MrlKernel.checkDependentTheorem` as an explicit,
+opt-in bridge to this proof-term checker. The bridge accepts the dependent AST
+directly and returns the elaborated proof record. It does not translate legacy
+`KernelModule` terms, merge the two environments, or imply that theorem
+admission through the legacy `by rfl` surface has become dependent elaboration.
+
 ## Stage 5 inductive data and eliminator vertical slice
 
 `backend/mrl/inductive.ts` adds finite inductive declarations, constructor
