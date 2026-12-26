@@ -478,6 +478,8 @@ interface BackendAppOptions {
   desktopRuntime?: import("./crossdesk-local").DesktopRuntimeFactory;
   desktopApplications?: import("./capabilities/application").ApplicationResolver;
   desktopPeers?: RemoteDesktopRegistration[];
+  /** Optional cluster scope for bootstrapping protected CrossDesk desktop projections. */
+  desktopProjectionClusterId?: string;
   crossdeskDevices?: CrossDeskDeviceRegistry;
   dbPath?: string;
   legacyPath?: string;
@@ -546,6 +548,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const desktopHub = new DesktopSharingHub();
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
+  if (options.desktopProjectionClusterId) {
+    desktopHub.syncRemotes(crossdeskDevices.listDesktopRelayRegistrations(options.desktopProjectionClusterId));
+  }
   const applications=options.desktopApplications ? {desktop:desktop.applicationBinding(),resolve:options.desktopApplications} : undefined;
   const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
   const managedBrowser = new ManagedBrowser({ root: join(storageRoot, "browser"), ...options.browser });

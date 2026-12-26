@@ -332,6 +332,8 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveR
   desktopRuntime?: import("./crossdesk-local").DesktopRuntimeFactory;
   desktopApplications?: import("./capabilities/application").ApplicationResolver;
   desktopPeers?: RemoteDesktopRegistration[];
+  /** Optional cluster scope for bootstrapping protected CrossDesk desktop projections. */
+  desktopProjectionClusterId?: string;
   crossdeskDevices?: CrossDeskDeviceRegistry;
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
   stopArchiveRun?: (runId: string) => Promise<void>;
@@ -433,6 +435,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const desktopHub = new DesktopSharingHub();
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
+  if (options.desktopProjectionClusterId) {
+    desktopHub.syncRemotes(crossdeskDevices.listDesktopRelayRegistrations(options.desktopProjectionClusterId));
+  }
   const applications=options.desktopApplications ? {desktop:desktop.applicationBinding(),resolve:options.desktopApplications} : undefined;
   const perceptionRuntime = options.desktopRuntime ? desktop.bindRuntime(options.desktopRuntime) : options.perceptionRuntime;
   const managedBrowser = options.browserOwner?.managedBrowser ?? new ManagedBrowser({ root: join(asyncRoot, "browser"), ...options.browser });

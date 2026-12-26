@@ -51,3 +51,25 @@ test("device HTTP registration consumes a one-time token without pre-authenticat
     expect(denied.status).toBe(403);
   } finally { registry.close(); }
 });
+
+test("desktop projections are protected metadata and keep relay credentials internal",async()=>{
+  const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const registry=new CrossDeskDeviceRegistry(":memory:",clock);
+  try {
+    const invite=registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-26T01:00:00Z"});
+    const device=registry.register(invite.token,{platform:"win32",arch:"x64"});
+    const response=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/projection",{method:"POST",body:JSON.stringify({
+      deviceId:device.deviceId,nodeId:"node-a",machineId:"machine.win",surfaceId:"desktop.win",title:"Windows desktop",platform:"win32",
+      endpoint:"https://node.example.invalid/api/v1/browser/desktop/relay",token:"relay-secret",
+    }),headers:{"content-type":"application/json"}}),registry,true);
+    expect(response.status).toBe(201);
+    const body=await response.json() as Record<string,unknown>;
+    expect(body).not.toHaveProperty("token");
+    expect(registry.listDesktopProjections("cluster-a")).toMatchObject([{deviceId:device.deviceId,nodeId:"node-a",status:"active"}]);
+    expect(registry.listDesktopRelayRegistrations("cluster-a")[0]?.token).toBe("relay-secret");
+    const listed=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/projections",{method:"POST",body:JSON.stringify({clusterId:"cluster-a"}),headers:{"content-type":"application/json"}}),registry,true);
+    expect((await listed.json()).projections[0]).not.toHaveProperty("token");
+    registry.revoke(device.deviceId);
+    expect(registry.listDesktopRelayRegistrations("cluster-a")).toEqual([]);
+  } finally { registry.close(); }
+});

@@ -222,9 +222,9 @@ Operator 将 `browser.research.open` 返回的 `id` 作为后续操作的 `sessi
 
 集群节点之间的观看和输入可以通过受保护的 `/api/v1/browser/desktop/relay` 或异步等价入口转发。中继只接受管理员 Bearer 身份，目标节点从自己的登记表取得桌面，不接受调用方提交的 CrossDesk 地址、可执行文件或窗口句柄。每次绑定返回目标代次，截图和输入都核对该代次以及最新帧，接管、心跳、交还沿用目标端租约。远端节点撤销或掉线时调用失败并撤销该桌面，工作台移除失效的远端标签，不切换到另一台桌面。启停时单个远端失败不会阻断本机或其他健康桌面。
 
-同步和异步应用都可以在创建时通过 `desktopPeers` 注入远端登记。登记只保留节点、Machine、平台、受信中继地址和短期 Bearer 令牌，令牌不进入工作台状态、日志或桌面二进制。未调用 `enable` 前远端桌面不会发起网络连接。
+同步和异步应用都可以在创建时通过 `desktopPeers` 注入远端登记，也可以设置 `desktopProjectionClusterId` 从本机受保护的 `CrossDeskDeviceRegistry` 投影启动远端桌面。管理员通过 `/api/v1/crossdesk/devices/projection` 写入节点、Machine、平台、受信中继地址和短期 Bearer 令牌，通过 `projections` 读取不含令牌的元数据。运行时使用受保护的内部投影读取将令牌交给 `DesktopSharingHub.reconcile`，工作台状态和普通 API 响应不会带出令牌。撤销设备会同步标记投影，下一次 reconcile 移除对应远端，缺失、撤销或单个坏投影不会阻断本机和其他健康桌面。未调用 `enable` 前远端桌面不会发起网络连接。
 
-设备注册台账由 `CrossDeskDeviceRegistry` 持久化。管理员通过 `/api/v1/crossdesk/devices/invite` 或异步等价入口签发一次性引导凭据，目标端只提交该凭据、平台和架构到 `/api/v1/crossdesk/devices/register`。注册成功后凭据立即核销，平台不符、过期、重复消费和已撤销设备均拒绝。管理员可通过 `revoke` 使设备失效，重启后登记状态和撤销状态保持不变。
+设备注册台账由 `CrossDeskDeviceRegistry` 持久化。管理员通过 `/api/v1/crossdesk/devices/invite` 或异步等价入口签发一次性引导凭据，目标端只提交该凭据、平台和架构到 `/api/v1/crossdesk/devices/register`。注册成功后凭据立即核销，平台不符、过期、重复消费和已撤销设备均拒绝。管理员可通过 `revoke` 使设备失效，重启后登记状态和撤销状态保持不变。桌面投影必须绑定活动设备，校验 HTTPS 或本机回环中继地址、节点和 Machine 标识，且只有管理员入口可以写入或读取投影元数据。
 
 ### 5.3 本机浏览器
 

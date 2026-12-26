@@ -102,6 +102,29 @@ test("hub can register a remote desktop without connecting before it is enabled"
   expect(hub.list().map(item=>[item.id,item.nodeId,item.machineId])).toEqual([["node-a","A","machine.mac"]]);
 });
 
+test("hub reconciles trusted desktop projections without removing the local desktop",()=>{
+  const hub=new DesktopSharingHub();
+  hub.add({id:"local",desktop:fake("local")});
+  const endpoint="https://node.example.invalid/api/v1/browser/desktop/relay";
+  const first=hub.syncRemotes([{id:"node-a",nodeId:"A",machineId:"machine.win",surfaceId:"desktop.win",endpoint,token:"secret-a",platform:"win32",title:"Windows"}]);
+  expect(first).toMatchObject({added:["node-a"],updated:[],removed:[],failed:[]});
+  expect(hub.list().map(item=>item.id)).toEqual(["local","node-a"]);
+  expect(hub.syncRemotes([{id:"node-a",nodeId:"A",machineId:"machine.win",surfaceId:"desktop.win",endpoint,token:"secret-b",platform:"win32",title:"Windows"}])).toMatchObject({updated:["node-a"]});
+  expect(hub.syncRemotes([])).toMatchObject({removed:["node-a"]});
+  expect(hub.list().map(item=>item.id)).toEqual(["local"]);
+});
+
+test("hub isolates invalid projection entries while applying healthy entries",()=>{
+  const hub=new DesktopSharingHub();
+  hub.add({id:"local",desktop:fake("local")});
+  const result=hub.syncRemotes([
+    {id:"bad",nodeId:"B",machineId:"machine.bad",surfaceId:"desktop.bad",endpoint:"http://node.example.invalid/relay",token:"x",platform:"linux",title:"Linux"},
+    {id:"good",nodeId:"G",machineId:"machine.good",surfaceId:"desktop.good",endpoint:"https://node.example.invalid/relay",token:"x",platform:"linux",title:"Linux"},
+  ]);
+  expect(result.added).toEqual(["good"]);
+  expect(result.failed.map(item=>item.id)).toEqual(["bad"]);
+});
+
 test("remote relay loss retires the target and cannot leave a stale tab visible",async()=>{
   let lost=false;
   const remote=new RemoteDesktop(async request=>{

@@ -1,7 +1,7 @@
 import { FactoryError } from "./legacy/errors";
 import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 
-export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|revoke))?$/;
+export const crossDeskDeviceApiPath=/^\/api\/(?:v1|async)\/crossdesk\/devices(?:\/(invite|register|revoke|projection|projections))?$/;
 const json=(body:unknown,status=200)=>Response.json(body,{status,headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
 
 export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDeskDeviceRegistry,admin:boolean) {
@@ -25,6 +25,18 @@ export async function handleCrossDeskDeviceApi(request:Request,registry:CrossDes
     if (match[1]==="revoke") {
       registry.revoke(String(value.deviceId??""));
       return json({ok:true});
+    }
+    if (match[1]==="projection") {
+      const projection=registry.upsertDesktopProjection(String(value.deviceId??""),{
+        nodeId:String(value.nodeId??""),machineId:String(value.machineId??""),surfaceId:String(value.surfaceId??""),
+        title:String(value.title??""),platform:String(value.platform??""),endpoint:String(value.endpoint??""),token:String(value.token??""),
+        ...(value.lastSeen!==undefined&&{lastSeen:String(value.lastSeen)}),
+      });
+      return json(projection,201);
+    }
+    if (match[1]==="projections") {
+      const clusterId=value.clusterId===undefined?undefined:String(value.clusterId);
+      return json({projections:registry.listDesktopProjections(clusterId)});
     }
     return json({code:"CROSSDESK_REQUEST_INVALID"},400);
   } catch(error) {

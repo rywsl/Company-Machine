@@ -17,6 +17,7 @@ export type RemoteDesktopRegistration = Omit<DesktopRegistration,"desktop"> & {
   accountId?:string;
   title?:string;
 };
+export type DesktopProjectionSyncResult = { added:string[]; updated:string[]; removed:string[]; failed:Array<{id:string;message:string}> };
 
 /**
  * Routes a workbench desktop target to one local or remote CrossDesk control.
@@ -28,6 +29,8 @@ export class DesktopSharingHub implements DesktopControl {
   private selected?:string;
   private changed = () => {};
   private readonly unsubs = new Map<string,()=>void>();
+  private readonly projected = new Set<string>();
+  private readonly projectedConfig = new Map<string,string>();
 
   add(registration:DesktopRegistration) {
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(registration.id)) throw new Error("桌面登记标识无效");
@@ -68,9 +71,44 @@ export class DesktopSharingHub implements DesktopControl {
     registration.desktop.disable().catch(()=>undefined);
     this.entries.delete(id);
     this.unsubs.delete(id);
+    this.projected.delete(id);
+    this.projectedConfig.delete(id);
     if (this.selected===id) this.selected=this.entries.keys().next().value;
     this.changed();
     return true;
+  }
+
+  /** Reconcile authenticated desktop projections received from a trusted cluster source. */
+  syncRemotes(registrations:ReadonlyArray<RemoteDesktopRegistration & {status?:"active"|"revoked"}>):DesktopProjectionSyncResult {
+    const result:DesktopProjectionSyncResult={added:[],updated:[],removed:[],failed:[]};
+    const desired=new Map(registrations.filter(item=>item.status!=="revoked").map(item=>[item.id,item]));
+    for (const [id,registration] of desired) {
+      const existing=this.entries.get(id);
+      const config=JSON.stringify({endpoint:registration.endpoint,token:registration.token,nodeId:registration.nodeId,machineId:registration.machineId,
+        surfaceId:registration.surfaceId,title:registration.title,platform:registration.platform,accountId:registration.accountId});
+      if (existing && !this.projected.has(id)) {
+        result.failed.push({id,message:"桌面登记标识已被本地或静态远端占用"});
+        continue;
+      }
+      if (existing && this.projectedConfig.get(id)===config) continue;
+      if (existing) { this.remove(id); result.updated.push(id); }
+      try {
+        this.addRemote(registration);
+        this.projected.add(id);
+        this.projectedConfig.set(id,config);
+        if (!result.updated.includes(id)) result.added.push(id);
+      } catch(error) {
+        result.failed.push({id,message:error instanceof Error?error.message:"远端桌面登记失败"});
+      }
+    }
+    for (const id of [...this.projected]) {
+      if (desired.has(id)) continue;
+      if (this.remove(id)) result.removed.push(id);
+    }
+    return result;
+  }
+  reconcile(registrations:ReadonlyArray<RemoteDesktopRegistration & {status?:"active"|"revoked"}>):DesktopProjectionSyncResult {
+    return this.syncRemotes(registrations);
   }
 
   list() { return [...this.entries.values()]; }

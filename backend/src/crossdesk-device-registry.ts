@@ -9,6 +9,20 @@ export type CrossDeskDevice = {
   deviceId:string; clusterId:string; platform:string; arch:string; status:"active"|"revoked";
   registeredAt:string; revokedAt?:string;
 };
+export type CrossDeskDesktopProjection = {
+  deviceId:string;
+  clusterId:string;
+  nodeId:string;
+  machineId:string;
+  surfaceId:string;
+  title:string;
+  platform:string;
+  endpoint:string;
+  status:"active"|"revoked";
+  lastSeen:string;
+  updatedAt:string;
+};
+export type CrossDeskDesktopRelayRegistration = CrossDeskDesktopProjection & { id:string; token:string };
 export type CrossDeskInvite = { token:string; clusterId:string; expiresAt:string; allowedPlatform?:string; allowedArch?:string };
 type InviteRow = { token_digest:string; cluster_id:string; expires_at:string; allowed_platform:string|null; allowed_arch:string|null; consumed_at:string|null };
 const fail=(code:string,message:string)=>new FactoryError(code,message);
@@ -33,6 +47,15 @@ export class CrossDeskDeviceRegistry {
         device_id TEXT PRIMARY KEY, cluster_id TEXT NOT NULL, platform TEXT NOT NULL,
         arch TEXT NOT NULL, status TEXT NOT NULL, registered_at TEXT NOT NULL, revoked_at TEXT
       );
+      CREATE TABLE IF NOT EXISTS crossdesk_desktop_projections (
+        device_id TEXT PRIMARY KEY, cluster_id TEXT NOT NULL, node_id TEXT NOT NULL,
+        machine_id TEXT NOT NULL, surface_id TEXT NOT NULL, title TEXT NOT NULL,
+        platform TEXT NOT NULL, endpoint TEXT NOT NULL, relay_token TEXT NOT NULL,
+        status TEXT NOT NULL, last_seen TEXT NOT NULL, updated_at TEXT NOT NULL,
+        FOREIGN KEY(device_id) REFERENCES crossdesk_devices(device_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS crossdesk_desktop_projections_cluster
+        ON crossdesk_desktop_projections(cluster_id,status);
       CREATE INDEX IF NOT EXISTS crossdesk_devices_cluster ON crossdesk_devices(cluster_id,status);
     `);
   }
@@ -83,9 +106,58 @@ export class CrossDeskDeviceRegistry {
     return rows.map((row:any)=>this.get(row.device_id)!);
   }
   revoke(deviceId:string) {
+    const now=this.clock.now().toISOString();
     const result=this.db.query("UPDATE crossdesk_devices SET status='revoked',revoked_at=? WHERE device_id=? AND status='active'")
-      .run(this.clock.now().toISOString(),deviceId);
+      .run(now,deviceId);
     if (!result.changes) throw fail("CROSSDESK_DEVICE_NOT_FOUND","CrossDesk 设备不存在或已撤销");
+    this.db.query("UPDATE crossdesk_desktop_projections SET status='revoked',updated_at=? WHERE device_id=?").run(now,deviceId);
+  }
+  /** Register the authenticated relay details used for clustered desktop discovery. */
+  upsertDesktopProjection(deviceId:string,input:{nodeId:string;machineId:string;surfaceId:string;title:string;platform:string;endpoint:string;token:string;lastSeen?:string}):CrossDeskDesktopProjection {
+    const device=this.get(deviceId);
+    if (!device || device.status!=="active") throw fail("CROSSDESK_DEVICE_NOT_FOUND","CrossDesk 设备不存在或已撤销");
+    for (const [value,message] of [[input.nodeId,"节点标识无效"],[input.machineId,"Machine 标识无效"],[input.surfaceId,"桌面表面标识无效"],[input.platform,"平台标识无效"]] as const) {
+      if (typeof value!=="string" || !safeId.test(value)) throw fail("CROSSDESK_PROJECTION_INVALID",message);
+    }
+    if (typeof input.title!=="string" || input.title.length<1 || input.title.length>256 || /[\u0000-\u001f\u007f]/.test(input.title)) throw fail("CROSSDESK_PROJECTION_INVALID","桌面标题无效");
+    if (typeof input.token!=="string" || input.token.length<1 || input.token.length>512) throw fail("CROSSDESK_PROJECTION_INVALID","中继凭据无效");
+    let endpoint:URL;
+    try { endpoint=new URL(input.endpoint); } catch { throw fail("CROSSDESK_PROJECTION_INVALID","中继地址无效"); }
+    if (!['https:','http:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
+      (endpoint.hostname!=="localhost" && endpoint.hostname!=="127.0.0.1" && endpoint.hostname!=="[::1]" && endpoint.protocol!=="https:"))
+      throw fail("CROSSDESK_PROJECTION_INVALID","中继地址必须为 HTTPS 或本机回环 HTTP");
+    const now=this.clock.now().toISOString(), lastSeen=input.lastSeen ?? now;
+    if (!Number.isFinite(Date.parse(lastSeen))) throw fail("CROSSDESK_PROJECTION_INVALID","lastSeen 无效");
+    this.db.query(`INSERT INTO crossdesk_desktop_projections
+      (device_id,cluster_id,node_id,machine_id,surface_id,title,platform,endpoint,relay_token,status,last_seen,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,'active',?,?)
+      ON CONFLICT(device_id) DO UPDATE SET cluster_id=excluded.cluster_id,node_id=excluded.node_id,
+      machine_id=excluded.machine_id,surface_id=excluded.surface_id,title=excluded.title,platform=excluded.platform,
+      endpoint=excluded.endpoint,relay_token=excluded.relay_token,status='active',last_seen=excluded.last_seen,updated_at=excluded.updated_at`)
+      .run(device.deviceId,device.clusterId,input.nodeId,input.machineId,input.surfaceId,input.title,input.platform,endpoint.href,input.token,lastSeen,now);
+    return this.getDesktopProjection(deviceId)!;
+  }
+  getDesktopProjection(deviceId:string):CrossDeskDesktopProjection|undefined {
+    const row=this.db.query<any>("SELECT * FROM crossdesk_desktop_projections WHERE device_id=?").get(deviceId);
+    return row && {deviceId:row.device_id,clusterId:row.cluster_id,nodeId:row.node_id,machineId:row.machine_id,surfaceId:row.surface_id,
+      title:row.title,platform:row.platform,endpoint:row.endpoint,status:row.status,lastSeen:row.last_seen,updatedAt:row.updated_at};
+  }
+  listDesktopProjections(clusterId?:string):CrossDeskDesktopProjection[] {
+    const rows=clusterId===undefined
+      ? this.db.query<any>("SELECT * FROM crossdesk_desktop_projections ORDER BY updated_at,device_id").all()
+      : this.db.query<any>("SELECT * FROM crossdesk_desktop_projections WHERE cluster_id=? ORDER BY updated_at,device_id").all(clusterId);
+    return rows.map((row:any)=>this.getDesktopProjection(row.device_id)!);
+  }
+  /** Internal node-to-node projection read. The public projection omits relay credentials. */
+  listDesktopRelayRegistrations(clusterId?:string):CrossDeskDesktopRelayRegistration[] {
+    const rows=clusterId===undefined
+      ? this.db.query<any>("SELECT * FROM crossdesk_desktop_projections WHERE status='active' ORDER BY updated_at,device_id").all()
+      : this.db.query<any>("SELECT * FROM crossdesk_desktop_projections WHERE cluster_id=? AND status='active' ORDER BY updated_at,device_id").all(clusterId);
+    return rows.map((row:any)=>({...this.getDesktopProjection(row.device_id)!,id:row.device_id,token:row.relay_token}));
+  }
+  removeDesktopProjection(deviceId:string) {
+    const result=this.db.query("DELETE FROM crossdesk_desktop_projections WHERE device_id=?").run(deviceId);
+    if (!result.changes) throw fail("CROSSDESK_PROJECTION_NOT_FOUND","CrossDesk 桌面投影不存在");
   }
   close() { this.db.close(); }
 }
