@@ -1,4 +1,4 @@
-import {type Action,type Obj,type Provider,type Source,type Grant,type Resource,type Prompt,type SurfaceRoute,type InvocationContext,check,own,validate,validateSources,routeSurface,routeAllow} from "./common";
+import {type Action,type Obj,type Provider,type Source,type Grant,type Resource,type Prompt,type SurfaceRoute,type InvocationContext,Fault,check,own,validate,validateSources,routeSurface,routeAllow} from "./common";
 import {digestBytes} from "../legacy/foundation";
 import {mcp} from "./mcp";
 import {openapi,graphql} from "./api";
@@ -21,11 +21,15 @@ export class Catalog{
   private entries=new Map<string,Entry>();
   private active:{source:Source;provider:Provider}[]=[];
   private opened=false;
+  private lifecycle:"closed"|"opening"|"ready"|"reconnecting"|"failed"="closed";
+  private handshakeEpoch=0;
+  private reconnecting?:Promise<void>;
   constructor(private readonly sources:Source[],private load:Loader=loadSource){
     validateSources(sources);
   }
   async open(only?:Surface){
     check(!this.opened && this.active.length===0,"CATALOG_ALREADY_OPEN");
+    this.lifecycle="opening";
     try{
       for(const s of this.sources){
         const grants=Object.entries(s.allow).filter(([,g])=>!only||g.surface===only);
@@ -49,14 +53,31 @@ export class Catalog{
         for(const [name] of grants)check(this.entries.has(s.id+"."+name),"GRANT_NOT_FOUND",s.id+"."+name);
       }
       this.opened=true;
+      this.lifecycle="ready";
+      this.handshakeEpoch+=1;
       return this;
-    }catch(e){await this.close();throw e}
+    }catch(e){await this.close();this.lifecycle="failed";throw e}
   }
   /** Close stale providers and build a fresh catalog. This only re-discovers
    * capabilities. It never replays a pending write or changes its ledger. */
   async reopen(only?:Surface){
-    await this.close();
-    return this.open(only);
+    await this.reconnect(only);
+    return this;
+  }
+  /** Re-establish protocol sessions without replaying an external write.
+   * Concurrent callers share one handshake and observe the same result. */
+  async reconnect(only?:Surface):Promise<void>{
+    if(this.reconnecting)return this.reconnecting;
+    this.reconnecting=(async()=>{
+      this.lifecycle="reconnecting";
+      await this.close();
+      try{await this.open(only)}
+      catch(error){this.lifecycle="failed";throw error}
+    })();
+    try{await this.reconnecting}finally{this.reconnecting=undefined}
+  }
+  connectionStatus(){
+    return {state:this.lifecycle,epoch:this.handshakeEpoch,open:this.opened,actions:this.entries.size};
   }
   private lookup(id:string,surface:Surface){
     const e=this.entries.get(id);
@@ -134,11 +155,23 @@ export class Catalog{
     return provider.unsubscribeResource(uri);
   }
   async invoke(id:string,surface:Surface,args:Obj,revision:string,permit?:string,context?:InvocationContext) {
-    const e=this.lookup(id,surface);
-    check(e.revision===revision,"STALE_REVISION");
-    validate(args,e.action.input);
-    check(e.grant.effect==="read"||!!permit,"WRITE_REQUIRES_APPROVAL");
-    return e.action.invoke(args,permit,context);
+    const invokeCurrent=async()=>{
+      const e=this.lookup(id,surface);
+      check(e.revision===revision,"STALE_REVISION");
+      validate(args,e.action.input);
+      check(e.grant.effect==="read"||!!permit,"WRITE_REQUIRES_APPROVAL");
+      return {entry:e,result:await e.action.invoke(args,permit,context)};
+    };
+    try{return (await invokeCurrent()).result}
+    catch(error){
+      const reconnectable=error instanceof Fault && ["STALE_REVISION","TRANSPORT_ERROR","MCP_EOF","MCP_MESSAGE_LIMIT"].includes(error.code);
+      if(!reconnectable)throw error;
+      const previous=this.entries.get(id);
+      const write=previous?.grant.effect==="write";
+      await this.reconnect();
+      if(write)throw new Fault("RECONNECT_REQUIRED", "write was not replayed");
+      return (await invokeCurrent()).result;
+    }
   }
   effectId(id:string,surface:Surface,args:Obj,revision:string) {
     const entry=this.lookup(id,surface);
@@ -155,5 +188,6 @@ export class Catalog{
   async close(){
     this.opened=false;
     await Promise.allSettled(this.active.splice(0).map(({provider})=>provider.close?.()));this.entries.clear();
+    if(this.lifecycle!=="reconnecting"&&this.lifecycle!=="opening")this.lifecycle="closed";
   }
 }

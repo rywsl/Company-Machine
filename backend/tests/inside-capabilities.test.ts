@@ -14,6 +14,7 @@ import { operatorMachines } from "../src/operator-machines";
 import { openOperatorMailbox, writePlatformContract } from "../src/platform-contract";
 import { pendingUnitCalls } from "../src/unit-recovery";
 import { demo } from "./capability-fixtures";
+import { Fault } from "../src/capabilities/common";
 
 async function fixture(synchronous: boolean,persistent=false) {
   const api = demo();
@@ -263,6 +264,40 @@ test("Catalog reopen closes stale providers and rediscoveries without replaying 
   expect(invokes).toBe(2);
   await catalog.close();
   expect(closes).toBe(2);
+});
+
+test("Catalog performs one shared read handshake after transport loss and never replays a write", async () => {
+  let loads = 0, reads = 0, writes = 0, closes = 0;
+  const source = { id: "handshake", machine: "handshake-machine", protocol: "mcp" as const,
+    url: "https://example.test/mcp", allow: {
+      inspect: { surface: "cli" as const, effect: "read" as const },
+      update: { surface: "cli" as const, effect: "write" as const },
+    } };
+  const catalog = new Catalog([source], async () => {
+    loads++;
+    const generation = loads;
+    return {
+      actions: [
+        { name: "inspect", description: "inspect", input: { type: "object", properties: {}, additionalProperties: false },
+          invoke: async () => { reads++; if (generation === 1) throw new Fault("TRANSPORT_ERROR"); return { generation }; } },
+        { name: "update", description: "update", input: { type: "object", properties: {}, additionalProperties: false },
+          invoke: async () => { writes++; throw new Fault("TRANSPORT_ERROR"); } },
+      ],
+      close: async () => { closes++; },
+    };
+  });
+  await catalog.open();
+  const read = catalog.describe("handshake.inspect", "cli");
+  expect(await catalog.invoke(read.id, "cli", {}, read.revision)).toEqual({ generation: 2 });
+  expect(reads).toBe(2);
+  expect(catalog.connectionStatus()).toMatchObject({ state: "ready", epoch: 2, open: true });
+  const write = catalog.describe("handshake.update", "cli");
+  await expect(catalog.invoke(write.id, "cli", {}, write.revision, "approved")).rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+  expect(writes).toBe(1);
+  expect(loads).toBe(3);
+  expect(closes).toBe(2);
+  await catalog.close();
+  expect(closes).toBe(3);
 });
 
 test("resource-only and prompt-only MCP sources keep their independent surfaces", async () => {
