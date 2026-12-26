@@ -102,4 +102,16 @@ test("CrossDesk projection sources do not mask invalid or unauthorized peer rece
       ? Response.json({ code: "FORBIDDEN_ROLE" }, { status: 403 })
       : Response.json({ projections: [registration] }));
   await expect(unauthorized()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_FORBIDDEN" });
+
+  const invalidStatus = crossDeskProjectionSources(peers, async input =>
+    new URL(String(input)).hostname === "mao-bad.example.invalid"
+      ? Response.json({ error: "wrong route" }, { status: 404 })
+      : Response.json({ projections: [registration] }));
+  await expect(invalidStatus()).rejects.toMatchObject({ code: "CROSSDESK_PROJECTION_INVALID" });
+
+  const transient = crossDeskProjectionSources(peers, async input =>
+    new URL(String(input)).hostname === "mao-bad.example.invalid"
+      ? Response.json({ error: "temporary outage" }, { status: 503 })
+      : Response.json({ projections: [registration] }));
+  await expect(transient()).resolves.toEqual([registration]);
 });

@@ -60,7 +60,8 @@ export function crossDeskProjectionSource(peer: CrossDeskProjectionPeer, fetcher
       throw new FactoryError("CROSSDESK_DEVICE_FORBIDDEN", "集群桌面投影读取失败");
     }
     if (!response.ok) {
-      throw new FactoryError("CROSSDESK_DEVICE_HEARTBEAT_FAILED", "集群桌面投影读取失败");
+      const transient = [408, 425, 429, 500, 502, 503, 504].includes(response.status);
+      throw new FactoryError(transient ? "CROSSDESK_DEVICE_HEARTBEAT_FAILED" : "CROSSDESK_PROJECTION_INVALID", "集群桌面投影读取失败");
     }
     if (!body || typeof body !== "object" || Array.isArray(body) || !Array.isArray((body as Record<string, unknown>).projections)) {
       throw new FactoryError("CROSSDESK_PROJECTION_INVALID", "集群桌面投影回执无效");
