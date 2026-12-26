@@ -20,7 +20,7 @@ export const mrlUsage = `mrl (Bun/TypeScript)
   template TEXT [--env JSON|@FILE] [--types JSON|@FILE] [--budget N] [--json]
   check FILE... [--json]
   run FILE... [--facts JSON|@FILE] [--rel NAME]... [--json]
-  prove FILE... [--facts JSON|@FILE] [--responsibility NAME] [--decision NAME] [--json]
+  prove FILE... [--facts JSON|@FILE] [--responsibility NAME] [--decision NAME] [--terminal ACTION]... [--json]
 `;
 
 function mrlHelp(): string {
@@ -157,7 +157,7 @@ async function ruleCommand(command: "check" | "run", args: string[]): Promise<nu
 
 async function proofCommand(args: string[]): Promise<number> {
   const jsonMode = hasFlag(args, "--json");
-  const files = positional(args, new Set(["--facts", "--responsibility", "--decision", "--budget"]));
+  const files = positional(args, new Set(["--facts", "--responsibility", "--decision", "--budget", "--terminal"]));
   try {
     const program = buildRuleProgram(await sourceFiles(files));
     const facts = await readMapping(flag(args, "--facts"), "--facts");
@@ -167,6 +167,7 @@ async function proofCommand(args: string[]): Promise<number> {
     const result = proveClosedLoop(program, facts as Record<string, MrlValue[][]>, {
       ...(flag(args, "--responsibility") && { responsibilityRelation: flag(args, "--responsibility") }),
       ...(flag(args, "--decision") && { decisionRelation: flag(args, "--decision") }),
+      ...(flags(args, "--terminal").length && { terminalActions: flags(args, "--terminal") }),
       ...(budget !== undefined && { budget }),
     });
     output(jsonMode ? result : (result.ok ? "✔ MRL closed-loop proof passed" : result.obligations.filter(item => item.status === "failed").map(item => `${item.code}: ${item.message}`).join("\n")), jsonMode);

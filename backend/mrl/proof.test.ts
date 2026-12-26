@@ -26,3 +26,27 @@ candidate("wait", "waiting", 0) :- state("job-1").`;
   expect(codes.includes("MRL-PROOF-OWNER-MISSING")).toBe(true);
   expect(codes.includes("MRL-PROOF-TERMINATION")).toBe(true);
 });
+
+test("MRL closed-loop proof rejects ambiguous decisions and unreachable outputs", () => {
+  const broken = `module broken.
+    @input rel state(name: string).
+    rel responsibility(role: string, actor: string, context: string, dispatch: string).
+    rel candidate(action: string, stage: string, seconds: int).
+    responsibility("operator", "op-1", "ctx-1", "script") :- state("job-1").
+    candidate("verify", "checking", 30) :- state("job-1").
+    candidate("wait", "checking", 30) :- state("job-1").`;
+  const result = proveClosedLoop(buildRuleProgram([{ name: "broken", source: broken }]), { state: [["job-1"]] });
+  expect(result.ok).toBe(false);
+  expect(result.obligations.some(item => item.code === "MRL-PROOF-DECISION-AMBIGUOUS")).toBe(true);
+});
+
+test("MRL closed-loop proof allows zero deadlines only for declared terminal actions", () => {
+  const source = `module terminal.
+    @input rel state(name: string).
+    rel responsibility(role: string, actor: string, context: string, dispatch: string).
+    rel candidate(action: string, stage: string, seconds: int).
+    responsibility("operator", "op-1", "ctx-1", "script") :- state("job-1").
+    candidate("admit", "ready", 0) :- state("job-1").`;
+  const result = proveClosedLoop(buildRuleProgram([{ name: "terminal", source }]), { state: [["job-1"]] }, { terminalActions: ["admit"] });
+  expect(result.ok).toBe(true);
+});
