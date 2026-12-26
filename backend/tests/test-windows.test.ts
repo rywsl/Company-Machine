@@ -67,6 +67,28 @@ test("standalone test helpers hide nested Bun launches outside the test preload"
   expect(violations).toEqual(["fixture@0"]);
 });
 
+test("review prototypes cannot launch visible Windows fixture consoles", () => {
+  const root = resolve(import.meta.dir, "../..");
+  const violations: string[] = [];
+  const scan = (directory: string) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) scan(path);
+      else if (entry.isFile() && /\.[cm]?[jt]s$/.test(entry.name)) {
+        const source = readFileSync(path, "utf8");
+        for (const match of source.matchAll(/\bBun\.spawn(?:Sync)?\s*\(/g)) {
+          const start = match.index!;
+          const end = source.indexOf(";", start);
+          const statement = source.slice(start, end < 0 ? Math.min(source.length, start + 4000) : end);
+          if (!/windowsHide\s*:\s*true/.test(statement)) violations.push(`${path}@${start}`);
+        }
+      }
+    }
+  };
+  scan(join(root, "output/design/mao-machine-v2"));
+  expect(violations).toEqual([]);
+});
+
 test("Bun acceptance uses exact repository-relative files and cannot select output copies", () => {
   const root = "D:/workspace/mao";
   const allowedRoots = ["backend/tests", "backend/runtime", "backend/mrl", "tests/fakes"];
