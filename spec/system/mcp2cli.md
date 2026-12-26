@@ -37,7 +37,7 @@
 13. `Catalog.invoke` 在读操作遇到传输断连、EOF 或过期 revision 时执行一次共享重握手，并在新目录仍匹配原 revision 时重试一次。写操作只完成重握手并返回 `RECONNECT_REQUIRED`，不得自动重放外部效果。`connectionStatus()` 暴露当前握手状态和 epoch，供 Foreman/MRL 绑定生命周期证据。
 14. `reconcile` 的证据必须携带与台账完全一致的 `sourceId`、`machineId`、`actionId`、`revision` 和 `inputDigest`，有 generation 的操作还必须携带相同 `sourceGeneration`。没有 generation 的旧台账也不得接受额外 generation。证据可以附带 `observedAt` 和 `payload`，但不能替代这些绑定字段。绑定失败返回 `MCP2CLI_EVIDENCE_MISMATCH`。
 15. 台账可分别注入 machine、operator 和 foreman 授权回调。`begin` 先检查 machine，`claim` 检查 operator 或 foreman，`reconcile` 默认检查 foreman。回调返回 `false` 时返回 `MCP2CLI_AUTHZ_DENIED`，不会创建或推进状态。
-16. `Catalog.invoke` 对写 action 绑定调用方 requestId、sourceId、machineId、surface、revision、输入摘要和 source generation，并在 provider action 前取得 ledger lease。成功写入 returned receipt，provider 异常转为 unknown，已有 returned 回执只回放结果且不重新派发。没有 execution boundary 的独立 Catalog 仍保持兼容，适用于只做协议适配的测试和只读场景。
+16. `Catalog.invoke` 对普通写 action 绑定调用方 requestId、sourceId、machineId、surface、revision、输入摘要和 source generation，并在 provider action 前取得 ledger lease。reviewed CrossDesk application source 由 `applicationProvider` 在实际 host `application.call` 边界执行同一桥接，携带真实桌面 source generation 和 owner。这样应用层不会与外层 Catalog 重复领取同一 requestId 的租约。成功写入 returned receipt，provider 异常转为 unknown，已有 returned 回执只回放结果且不重新派发。没有 execution boundary 的独立 Catalog 仍保持兼容，适用于只做协议适配的测试和只读场景。
 17. 受控主机的 application MCP 目录通过 CrossDesk pipe 的 `application.catalog` 和 `application.call` 发现与调用。集群 relay 只转发已登记桌面、匹配当前 desktop generation 和 connection epoch 的请求，catalog 仅返回受限的 tools、resources、prompts，调用必须携带 application revision 和 generation。该路径不接受任意 URL、TCP 端口或未登记桌面。
 18. 本机 MAO 不在 Bun 进程内绕过 CrossDesk host。host 发现未随 bind manifest 固化的受管应用时，发送受限的 `application_provider.request`，父端只从当前桌面 generation 登记的 reviewed provider 返回 catalog 或一次工具结果，再以 `application_provider.response` 回写。父端复核 application、tool、revision、generation、接管状态和结果大小，host 收到异常或未登记应用时 fail closed。该回调只用于同一 CrossDesk pipe，不开放 URL、TCP、shell 或任意子进程。
 19. application provider 的登记和资源生命周期必须成对结束。应用重连、CrossDesk 握手失败、代次变化、会话关闭或 host 撤销时，先撤销 host 端登记，再关闭 provider 实例。清理错误不得覆盖原始故障，同一 provider 不得重复关闭。
@@ -50,6 +50,7 @@
 
 - 验收：`backend/tests/mcp2cli-ledger.test.ts#claim contention returns a classified lease conflict and preserves one active winner`
 - 验收：`backend/tests/mcp2cli-ledger.test.ts#Catalog write actions use the durable mcp2cli bridge and replay without redispatch`
+- 验收：`backend/tests/mcp2cli-ledger.test.ts#reviewed CrossDesk application writes use the same ledger at the host call boundary`
 - 验收：`backend/tests/mcp2cli-ledger.test.ts#event sequence preserves causal order when timestamps are identical`
 - 验收：`backend/tests/inside-capabilities.test.ts#external application loop records CrossDesk configuration, MCP production, repair fallback and MCP resume`
 - 验收：`backend/tests/external-app-process.test.ts#independent external app process closes CrossDesk to MCP and reconciles a lost reply`

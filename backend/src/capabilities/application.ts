@@ -4,6 +4,7 @@ import { canonicalBytes, digestBytes } from "../legacy/foundation";
 import { check, Fault, obj, own, safeName, timed, validate, type Action, type Obj, type Provider, type Source } from "./common";
 import { applicationPolicy, type AppGate, type AppSignal } from "./application-policy";
 import { mcp } from "./mcp";
+import type { Mcp2CliCatalogBridge } from "../mcp2cli-ledger";
 
 type Desktop=ReturnType<LocalDesktop["applicationBinding"]>;
 type Scope={businessSystemId:string;operatorId:string;machineId:string;unitRunId:string;attempt:number};
@@ -25,7 +26,8 @@ export type ApplicationRecipe={
 export type ApplicationResolver=(scope:Scope,source:Readonly<Source>)=>ApplicationRecipe|undefined;
 export type ApplicationHost={desktop:Desktop;resolve:ApplicationResolver;desktopForMachine?:(machineId:string)=>DesktopApplicationBinding|undefined};
 type Context={remaining:number;pendingChanges:string[];confirmPending:(ids:string[])=>Promise<number>;
-  reserve:(remaining:number)=>Promise<()=>Promise<void>>;host:ApplicationHost;scope:Scope;active:()=>Promise<void>;record:(data:Obj)=>Promise<void>};
+  reserve:(remaining:number)=>Promise<()=>Promise<void>>;host:ApplicationHost;scope:Scope;active:()=>Promise<void>;record:(data:Obj)=>Promise<void>;
+  execution?:{bridge:Mcp2CliCatalogBridge;owner:string}};
 const hash=(v:unknown)=>digestBytes(canonicalBytes(v));
 const offline=(cause:unknown)=>cause instanceof Fault &&
   (["MCP_EOF","TIMEOUT","TRANSPORT_ERROR"].includes(cause.code) || cause.code==="HTTP_ERROR" && ["502","503","504"].includes(cause.detail??""));
@@ -261,7 +263,7 @@ export async function applicationProvider(source:Source,context:Context):Promise
       return receipt.result;
     });
   }
-  async function invoke(name:string,input:Obj,permit?:string) {
+  async function invoke(name:string,input:Obj,permit?:string,invocationContext?:{revision?:string;sourceGeneration?:string}) {
     check(current && !closed,"APPLICATION_HELD");
     const write=source.allow[name].effect==="write";
     check(!write || !!permit,"WRITE_REQUIRES_APPROVAL");
@@ -275,13 +277,27 @@ export async function applicationProvider(source:Source,context:Context):Promise
         return action(selected,name).invoke(input,permit);
       });
     };
-    try {return await send();}
-    catch(error) {
-      if (!offline(error)) throw error;
-      if (write) return reconcile(name,input);
-      await recover();
-      return send();
+    const execute=async()=>{
+      try {return await send();}
+      catch(error) {
+        if (!offline(error)) throw error;
+        if (write) return reconcile(name,input);
+        await recover();
+        return send();
+      }
+    };
+    const writeRequest = source.allow[name].effect === "write" && permit;
+    if (writeRequest && context.execution) {
+      const result = await context.execution.bridge.call({
+        requestId: permit, sourceId: source.id, machineId: source.machine,
+        sourceGeneration: invocationContext?.sourceGeneration ?? original.sourceGeneration,
+        actionId: `${source.id}.${name}`, surface: source.allow[name].surface,
+        revision: invocationContext?.revision ?? plan!.revision, input,
+        owner: context.execution.owner,
+      }, execute);
+      return result.value;
     }
+    return execute();
   }
   const close=async()=>{closed=true;await clearRegisteredProvider();await closeProvider(current);current=undefined;};
   try {
@@ -299,7 +315,8 @@ export async function applicationProvider(source:Source,context:Context):Promise
           },
           reconcile:(input:Obj)=>exclusive(desktop,()=>reconcile(name,input)),
         }),
-        invoke:(input:Obj,permit?:string)=>exclusive(desktop,()=>invoke(name,input,permit))};
+        invoke:(input:Obj,permit?:string,invocationContext?:{revision?:string;sourceGeneration?:string})=>
+          exclusive(desktop,()=>invoke(name,input,permit,invocationContext))};
     });
     return {actions,close};
   } catch(error) { await close();throw error; }

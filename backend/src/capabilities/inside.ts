@@ -179,6 +179,7 @@ export async function prepareInside(options: Options) {
       const history=await store.db.query<{change_id:string;status:string}>(
         "SELECT change_id,status FROM application_changes WHERE binding_id=? ORDER BY ordinal").all(budget);
       return applicationProvider(source,{host:applications,scope,
+        execution:{bridge,owner:operator.id},
         pendingChanges:history.filter(item=>item.status==="pending").map(item=>item.change_id),
         remaining:history.some(item=>item.status!=="confirmed")?0:Math.max(0,2-history.length),
         confirmPending:async ids=>{
@@ -213,6 +214,7 @@ export async function prepareInside(options: Options) {
       owner: operator.id,
       role: "operator",
       sourceGeneration: entry => `${entry.source.id}:inside:${revision}`,
+      shouldLedger: entry => !entry.source.application,
     }).open();
     try {
       await verify(options, revision);

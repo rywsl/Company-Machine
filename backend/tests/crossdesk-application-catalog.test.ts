@@ -17,9 +17,9 @@ test("CrossDesk application catalog discovers a bounded host MCP surface and inv
   expect(discovered.tools.map(tool => tool.name)).toEqual(["editor.inspect"]);
   const provider = await catalog.provider("editor");
   expect(provider.actions[0]!.binding).toMatchObject({ readOnly: true });
-  expect(await provider.actions[0]!.invoke({})).toMatchObject({ structuredContent: { ok: true } });
+  expect(await provider.actions[0]!.invoke({}, "request-1", { revision: "sha256:catalog-v1", sourceGeneration: "host-v1" })).toMatchObject({ structuredContent: { ok: true } });
   expect(calls.map(call => call.op)).toEqual(["application.catalog", "application.catalog", "application.call"]);
-  expect(calls[2]!.args).toMatchObject({ applicationId: "editor", tool: "editor.inspect", applicationRevision: "sha256:catalog-v1", applicationGeneration: "host-v1" });
+  expect(calls[2]!.args).toMatchObject({ applicationId: "editor", tool: "editor.inspect", applicationRevision: "sha256:catalog-v1", applicationGeneration: "host-v1", requestId: "request-1" });
 });
 
 test("CrossDesk application catalog rejects arbitrary app ids, malformed entries and stale generations", async () => {

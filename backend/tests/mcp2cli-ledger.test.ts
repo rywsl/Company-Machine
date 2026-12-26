@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { ManagedDatabase } from "../src/sqlite";
 import { executeMcp2CliOperation, Mcp2CliCatalogBridge, Mcp2CliLedger } from "../src/mcp2cli-ledger";
 import { Catalog } from "../src/capabilities/catalog";
+import { applicationContract, applicationProvider, type ApplicationRecipe } from "../src/capabilities/application";
+import { CrossDeskApplicationCatalog } from "../src/crossdesk-application-catalog";
+import { Fault } from "../src/capabilities/common";
 
 function open() {
   const root = mkdtempSync(join(tmpdir(), "mao-mcp2cli-ledger-"));
@@ -128,6 +131,74 @@ test("Catalog write actions use the durable mcp2cli bridge and replay without re
     expect(calls).toBe(1);
     expect(await ledger.get("catalog-request-1")).toMatchObject({ source_id: "orders", machine_id: "machine-1", source_generation: "orders-v1", state: "returned" });
     await catalog.close();
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("reviewed CrossDesk application writes use the same ledger at the host call boundary", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    const bridge = new Mcp2CliCatalogBridge(ledger, "operator-1");
+    const input = { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false };
+    const upstream: Provider = { actions: [
+      { name: "identity", description: "identity", input, binding: { readOnly: true }, invoke: async () => ({ structuredContent: { document: "doc-A" } }) },
+      { name: "write", description: "write", input, binding: { readOnly: false }, invoke: async (value, requestId) => ({ structuredContent: { id: value.id, requestId } }) },
+    ] };
+    const recipe: ApplicationRecipe = {
+      revision: "sha256:" + "a".repeat(64), contract: applicationContract(upstream.actions),
+      identity: { name: "identity", input: { id: "current" }, expected: { document: "doc-A" } },
+      authorize: async () => "approved", inspect: async () => "enabled", enable: { type: "enable_checkbox", box: [0, 0, 1, 1] },
+      crossdeskApplicationId: "editor",
+    };
+    const target = { surfaceId: "desktop.local", sourceGeneration: "host-v1", controlDomain: "desktop.local", authorityEpoch: 1 };
+    let writes = 0;
+    let failWrite = false;
+    const catalog = new CrossDeskApplicationCatalog(async (op, args) => op === "application.catalog"
+      ? { applicationId: "editor", generation: "host-v1", revision: recipe.revision, tools: upstream.actions.map(action => ({ name: action.name, description: action.description, inputSchema: action.input, effect: action.binding?.readOnly === true ? "read" as const : "write" as const })) }
+      : args.tool === "identity"
+        ? { result: { structuredContent: { document: "doc-A" } } }
+        : (failWrite ? (() => { throw new Fault("TRANSPORT_ERROR"); })() : (writes++, { result: { structuredContent: { id: "A", requestId: String(args.requestId) } } })));
+    const desktop = {
+      source: () => target,
+      applicationCatalog: catalog,
+      registerApplicationProvider: () => {},
+      clearApplicationProvider: () => {},
+      operate: async <T>(_generation: string, _epoch: number, action: () => Promise<T>) => action(),
+    } as any;
+    const source = {
+      id: "editor", machine: "machine-1", protocol: "mcp" as const, allow: {
+        identity: { surface: "cli" as const, effect: "read" as const },
+        write: { surface: "cli" as const, effect: "write" as const },
+      },
+      application: { mode: "custom" as const, template: "crossdesk_app_mcp" as const, recipeRef: "fixture", revision: recipe.revision },
+    };
+    const provider = await applicationProvider(source, {
+      host: { desktop, resolve: () => recipe },
+      scope: { businessSystemId: "business", operatorId: "operator-1", machineId: "machine-1", unitRunId: "run-1", attempt: 1 },
+      remaining: 2, pendingChanges: [], confirmPending: async () => 0, reserve: async () => async () => {}, active: async () => {}, record: async () => {},
+      execution: { bridge, owner: "operator-1" },
+    });
+    const write = provider.actions.find(action => action.name === "write")!;
+    expect(await write.invoke({ id: "A" }, "catalog-request-1", { revision: recipe.revision, sourceGeneration: "host-v1" }))
+      .toMatchObject({ structuredContent: { id: "A", requestId: "catalog-request-1" } });
+    expect(await ledger.get("catalog-request-1")).toMatchObject({ source_id: "editor", machine_id: "machine-1", source_generation: "host-v1", action_id: "editor.write", state: "returned" });
+    expect(await write.invoke({ id: "A" }, "catalog-request-1", { revision: recipe.revision, sourceGeneration: "host-v1" }))
+      .toMatchObject({ structuredContent: { id: "A", requestId: "catalog-request-1" } });
+    expect(writes).toBe(1);
+    failWrite = true;
+    await expect(write.invoke({ id: "B" }, "catalog-request-unknown", { revision: recipe.revision, sourceGeneration: "host-v1" }))
+      .rejects.toMatchObject({ code: "EFFECT_UNKNOWN" });
+    expect(await ledger.get("catalog-request-unknown")).toMatchObject({ state: "unknown" });
+    await expect(write.invoke({ id: "B" }, "catalog-request-unknown", { revision: recipe.revision, sourceGeneration: "host-v1" }))
+      .rejects.toMatchObject({ code: "MCP2CLI_RECONCILIATION_REQUIRED" });
+    const unknown = await ledger.get("catalog-request-unknown");
+    const reconciled = await ledger.reconcile("catalog-request-unknown", {
+      state: "failed", errorCode: "SOURCE_OFFLINE", reconciliationId: "catalog-reconcile-1", reconcilerId: "foreman-1",
+      evidence: { sourceId: "editor", machineId: "machine-1", sourceGeneration: "host-v1", actionId: "editor.write", revision: recipe.revision,
+        inputDigest: unknown!.input_digest, observedAt: "2026-12-26T12:00:01.000Z", payload: { online: false } },
+    });
+    expect(reconciled.state).toBe("failed");
+    await provider.close?.();
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

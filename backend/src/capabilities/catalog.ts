@@ -12,6 +12,10 @@ export type CatalogExecutionBoundary = {
   owner: string;
   role?: Mcp2CliPrincipalRole;
   sourceGeneration?: string | ((entry: Entry) => string | undefined);
+  /** Reviewed CrossDesk application providers own their finer-grained
+   * generation and reconciliation boundary. They opt out here so the
+   * applicationProvider bridge can fence the actual host call once. */
+  shouldLedger?: (entry: Entry) => boolean;
 };
 const loaders:Record<Source["protocol"],Loader>={mcp,openapi,graphql};
 const routeFor=(source:Source,kind:"resources"|"prompts")=>source.surfaces?.[kind];
@@ -170,7 +174,8 @@ export class Catalog{
       check(e.grant.effect==="read"||!!permit,"WRITE_REQUIRES_APPROVAL");
       const requestId=context?.requestId ?? permit;
       const invoke=()=>e.action.invoke(args,requestId,context);
-      if (e.grant.effect !== "write" || !this.execution) return {entry:e,result:await invoke()};
+      if (e.grant.effect !== "write" || !this.execution || this.execution.shouldLedger?.(e) === false)
+        return {entry:e,result:await invoke()};
       check(typeof requestId === "string" && requestId.length > 0,"WRITE_REQUEST_INVALID");
       const generation=context?.sourceGeneration ?? (typeof this.execution.sourceGeneration === "function"
         ? this.execution.sourceGeneration(e) : this.execution.sourceGeneration);
