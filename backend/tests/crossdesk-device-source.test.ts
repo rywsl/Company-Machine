@@ -56,3 +56,26 @@ test("CrossDesk projection sources merge identical receipts and reject conflicti
   await expect(conflict()).rejects.toMatchObject({ code: "CROSSDESK_PROJECTION_INVALID" });
   expect(() => crossDeskProjectionSources([])).toThrow();
 });
+
+test("CrossDesk projection sources retain healthy peers during a partial outage", async () => {
+  const registration = {
+    id: "desktop:healthy", deviceId: "desktop:healthy", clusterId: "cluster-a", nodeId: "node-a",
+    machineId: "machine-a", surfaceId: "surface-a", title: "Windows", platform: "win32",
+    endpoint: "https://node.example.invalid/relay", token: "relay-token", status: "active" as const,
+    connectionEpoch: 3,
+  };
+  const source = crossDeskProjectionSources([
+    { endpoint: "https://mao-down.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-a-123456", clusterId: "cluster-a" },
+    { endpoint: "https://mao-up.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-b-123456", clusterId: "cluster-a" },
+  ], async input => {
+    if (new URL(String(input)).hostname === "mao-down.example.invalid") throw new Error("peer unavailable");
+    return Response.json({ projections: [registration] });
+  });
+  await expect(source()).resolves.toEqual([registration]);
+
+  const allDown = crossDeskProjectionSources([
+    { endpoint: "https://mao-down-a.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-a-123456", clusterId: "cluster-a" },
+    { endpoint: "https://mao-down-b.example.invalid/api/v1/crossdesk/devices/relay-projections", token: "admin-token-b-123456", clusterId: "cluster-a" },
+  ], async () => { throw new Error("peer unavailable"); });
+  await expect(allDown()).rejects.toThrow("peer unavailable");
+});

@@ -76,7 +76,20 @@ export function crossDeskProjectionSources(peers: readonly CrossDeskProjectionPe
   if (!Array.isArray(peers) || peers.length === 0) throw new FactoryError("CROSSDESK_DEVICE_INVALID", "集群投影源不能为空");
   const sources = peers.map(peer => crossDeskProjectionSource(peer, fetcher));
   return async () => {
-    const lists = await Promise.all(sources.map(source => source()));
+    // A single MAO peer can be restarting or temporarily unreachable while
+    // another authenticated peer still has a valid projection directory. Keep
+    // the healthy receipts available and only fail the read when every peer is
+    // unavailable. The caller can then clear dynamic projections on a total
+    // control-plane outage without taking healthy desktops offline for a
+    // partial outage.
+    const settled = await Promise.allSettled(sources.map(source => source()));
+    const lists = settled.filter((item): item is PromiseFulfilledResult<RemoteDesktopRegistration[]> => item.status === "fulfilled")
+      .map(item => item.value);
+    if (!lists.length) {
+      const failure = settled.find((item): item is PromiseRejectedResult => item.status === "rejected")?.reason;
+      if (failure instanceof Error) throw failure;
+      throw new FactoryError("CROSSDESK_DEVICE_HEARTBEAT_FAILED", "集群桌面投影读取失败");
+    }
     const merged = new Map<string, RemoteDesktopRegistration>();
     for (const list of lists) for (const item of list) {
       const previous = merged.get(item.id);
