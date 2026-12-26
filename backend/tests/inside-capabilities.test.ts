@@ -86,6 +86,20 @@ test("native MCP exposes only the frozen projection and rejects a guest-selected
   } finally { await mailbox.stop(); mailbox.remove(); await f.close(); }
 });
 
+test("Inside capability sessions bind the shared Machine runtime lifecycle when configured", async () => {
+  const f = await fixture(true);
+  const events: string[] = [];
+  await f.session.close();
+  try {
+    const session = await prepareInside({ ...f.options, runtime: {
+      machineId: "producer",
+      transition: async (type) => { events.push(type); return { status: type === "start" ? "starting" : type === "ready" ? "ready" : type }; },
+    } });
+    await session!.close();
+    expect(events).toEqual(["start", "ready", "stop", "stopped"]);
+  } finally { await f.close(); }
+});
+
 test("host-approved writes reserve before dispatch and unknown effects stay fenced across restarts on both stores", {timeout:30_000}, async () => {
   for (const synchronous of [true,false]) {
     const f = await fixture(synchronous);

@@ -75,6 +75,7 @@
 - 验收：`tests/fakes/fakes.test.ts#serves the scripted Anthropic fixture without a model API`
 - 验收：`backend/mrl/mrl.test.ts#reports stable MRL runtime codes`
 - 验收：`backend/mrl/proof.test.ts#MRL closed-loop proof establishes an owner and a finite next step`
+- 验收：`backend/tests/inside-capabilities.test.ts#Inside capability sessions bind the shared Machine runtime lifecycle when configured`
 - 验收：`backend/tests/async-portability.test.ts#async business portability remaps business references across a provider boundary`
 
 ### 7.1 活动 Bun 验收
