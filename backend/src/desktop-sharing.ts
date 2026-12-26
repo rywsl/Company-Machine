@@ -1,5 +1,5 @@
 import type { BrowserInput } from "./managed-browser";
-import type { DesktopControl, DesktopFrame, DesktopTab } from "./crossdesk-local";
+import { desktopPlatformTitle, type DesktopControl, type DesktopFrame, type DesktopTab } from "./crossdesk-local";
 
 export type DesktopRegistration = {
   id:string;
@@ -43,7 +43,7 @@ export class DesktopSharingHub implements DesktopControl {
     const desktop=new RemoteDesktop(remoteDesktopHttpCall(registration.endpoint,registration.token),{
       accountId:registration.accountId??"::mao-desktop",
       surfaceId:registration.surfaceId??registration.id,
-      title:registration.title??registration.platform??"Desktop",
+      title:registration.title??desktopPlatformTitle(registration.platform??"unknown"),
       platform:registration.platform??"unknown",
     });
     this.add({...registration,desktop});
