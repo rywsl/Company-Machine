@@ -1279,6 +1279,18 @@ set until its soundness and elaboration stages are accepted.
 | MRL-PROOF-RFL | proof elaborator | `rfl` does not establish a definitionally equal equality |
 | MRL-PROOF-APPLY | proof elaborator | A proof application target is not a Pi type |
 | MRL-PROOF-EQREC | proof elaborator | An `Eq.rec` term has an invalid equality or motive |
+| MRL-ELAB-UNIFY | implicit elaborator | Implicit parameter constraints are cyclic or cannot be unified |
+| MRL-ELAB-TYPE | implicit elaborator | An explicit, implicit, or instance argument has an incompatible type |
+| MRL-ELAB-DECL | implicit elaborator | A declaration, parameter, or class name is invalid |
+| MRL-ELAB-DUP | implicit elaborator | A declaration, parameter, class, or instance is duplicated |
+| MRL-ELAB-CLASS | implicit elaborator | An instance refers to an unknown type class |
+| MRL-ELAB-MISSING-INSTANCE | implicit elaborator | No registered instance matches a required class and target type |
+| MRL-ELAB-AMBIGUOUS-INSTANCE | implicit elaborator | More than one highest-priority instance matches a requirement |
+| MRL-ELAB-HEAD | implicit elaborator | An elaboration call does not have a named head |
+| MRL-ELAB-UNBOUND | implicit elaborator | A declaration or term name is not available in the elaboration environment |
+| MRL-ELAB-ARITY | implicit elaborator | The number of explicit arguments does not match the declaration |
+| MRL-ELAB-UNSOLVED | implicit elaborator | An implicit parameter or instance target remains unresolved |
+| MRL-UNIVERSE-SYNTAX | universe elaborator | A universe expression has invalid syntax |
 
 阶段：**静态** = 编译期（解析、静态检查、规则程序的装配），**运行期** = 求值期。“警告”不使编译失败，其余都是错误。
 

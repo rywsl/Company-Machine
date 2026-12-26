@@ -27,10 +27,11 @@ definition that cannot satisfy this boundary is rejected with
 ## Current boundary
 
 This core does not claim Lean4 compatibility. Persistent module resolution,
-dependent typing and explicit proof terms are implemented as bounded Stage 2,
-Stage 3 and Stage 4 vertical slices. Implicit arguments, type classes, tactics,
-general theorem induction, complete termination and coverage inference,
-inductive elimination and soundness/completeness proofs remain future stages.
+dependent typing, explicit proof terms, inductive elimination, and implicit
+argument/type-class resolution are implemented as bounded Stage 2 through
+Stage 6 vertical slices. Tactics, general theorem induction, complete
+termination and coverage inference, and soundness/completeness proofs remain
+future stages.
 The existing rule MRL runtime remains the production compatibility path until
 the remaining stages are implemented and proven against the MAO policy corpus.
 
@@ -62,3 +63,27 @@ nullary constructors. `InductiveKernel.eliminate` checks all branches before
 normalizing a constructor case. General dependent pattern elaboration,
 recursive induction hypotheses and Lean4's full recursor generation remain
 future work.
+
+## Stage 6 universe arithmetic slice
+
+`backend/mrl/universe.ts` provides explicit universe expressions with zero,
+successor, named parameters and finite `max` forms. It normalizes nested maxima,
+resolves a supplied parameter context, renders stable text, and checks the
+cumulative `level <= level` relation. This gives later elaboration a checked
+universe constraint representation. It is an arithmetic and ordering slice,
+not a complete Lean4 universe-polymorphic elaborator or a soundness proof for
+the whole MRL language.
+
+## Stage 6 implicit arguments and type-class resolution
+
+`backend/mrl/implicit.ts` adds a checked declaration environment with ordinary
+implicit parameters and instance parameters. Explicit arguments constrain
+omitted parameters through first-order unification, and an expected result type
+may provide the remaining constraint. Type-class instances are selected by
+class, target type, and deterministic priority. Missing and equal-priority
+ambiguous candidates report `MRL-ELAB-MISSING-INSTANCE` and
+`MRL-ELAB-AMBIGUOUS-INSTANCE`.
+
+The slice intentionally excludes full Lean elaboration. It has no higher-order
+unification, coercion search, local instance scopes, out-parameters, tactic
+framework, or proof-producing soundness theorem.
