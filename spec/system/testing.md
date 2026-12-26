@@ -23,7 +23,6 @@
 - 实现：`tools/mrl-conformance.ts#runMrlConformance`
 - 实现：`tools/test-windows.ts#testProcessWindowPolicy`
 - 实现：`tools/acceptance-paths.ts#exactBunTestPath`
-- 实现：`backend/bun-shim.d.ts#Buffer`
 
 ## 3. 接口
 
