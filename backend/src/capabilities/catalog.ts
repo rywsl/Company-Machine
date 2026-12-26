@@ -1,4 +1,4 @@
-import {type Action,type Obj,type Provider,type Source,type Grant,check,own,validate,validateSources} from "./common";
+import {type Action,type Obj,type Provider,type Source,type Grant,type Resource,type Prompt,check,own,validate,validateSources} from "./common";
 import {digestBytes} from "../legacy/foundation";
 import {mcp} from "./mcp";
 import {openapi,graphql} from "./api";
@@ -12,7 +12,7 @@ export const loadSource:Loader=s=>loaders[s.protocol](s);
 
 export class Catalog{
   private entries=new Map<string,Entry>();
-  private active:Provider[]=[];
+  private active:{source:Source;provider:Provider}[]=[];
   constructor(private readonly sources:Source[],private load:Loader=loadSource){
     validateSources(sources);
   }
@@ -23,7 +23,7 @@ export class Catalog{
         if(!grants.length)continue;
         const projection={...s,allow:Object.fromEntries(grants)};
         const provider=await this.load(projection);
-        this.active.push(provider);
+        this.active.push({source:s,provider});
         for(const a of provider.actions){
           if(!own(projection.allow,a.name))continue;
           const grant=projection.allow[a.name],id=s.id+"."+a.name;
@@ -59,6 +59,42 @@ export class Catalog{
         _meta:{"mao/revision":info.revision}};
     });
   }
+  resources():Resource[] {
+    return this.active.flatMap(({source,provider}) => (provider.resources??[]).map(resource => ({...resource,source:source.id})));
+  }
+  prompts():Prompt[] {
+    return this.active.flatMap(({source,provider}) => (provider.prompts??[]).map(prompt => ({...prompt,source:source.id})));
+  }
+  private resourceProvider(uri:string) {
+    const matches=this.active.filter(({provider}) => provider.resources?.some(resource => resource.uri===uri));
+    check(matches.length===1,"RESOURCE_NOT_FOUND");
+    return matches[0].provider;
+  }
+  private promptProvider(name:string) {
+    const matches=this.active.filter(({provider}) => provider.prompts?.some(prompt => prompt.name===name));
+    check(matches.length===1,"PROMPT_NOT_FOUND");
+    return matches[0].provider;
+  }
+  readResource(uri:string) {
+    const provider=this.resourceProvider(uri);
+    check(provider.readResource,"RESOURCE_READ_UNAVAILABLE");
+    return provider.readResource(uri);
+  }
+  getPrompt(name:string,args:Obj={}) {
+    const provider=this.promptProvider(name);
+    check(provider.getPrompt,"PROMPT_GET_UNAVAILABLE");
+    return provider.getPrompt(name,args);
+  }
+  subscribeResource(uri:string) {
+    const provider=this.resourceProvider(uri);
+    check(provider.subscribeResource,"RESOURCE_SUBSCRIBE_UNAVAILABLE");
+    return provider.subscribeResource(uri);
+  }
+  unsubscribeResource(uri:string) {
+    const provider=this.resourceProvider(uri);
+    check(provider.unsubscribeResource,"RESOURCE_UNSUBSCRIBE_UNAVAILABLE");
+    return provider.unsubscribeResource(uri);
+  }
   async invoke(id:string,surface:Surface,args:Obj,revision:string,permit?:string) {
     const e=this.lookup(id,surface);
     check(e.revision===revision,"STALE_REVISION");
@@ -79,6 +115,6 @@ export class Catalog{
     return query && (()=>query(args));
   }
   async close(){
-    await Promise.allSettled(this.active.splice(0).map(p=>p.close?.()));this.entries.clear();
+    await Promise.allSettled(this.active.splice(0).map(({provider})=>provider.close?.()));this.entries.clear();
   }
 }

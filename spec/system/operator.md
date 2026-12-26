@@ -94,7 +94,7 @@
 
 Inside 能力独立于 MCU。宿主的 `capabilities/inside.json` 绑定业务、Operator、主 Machine 和源码修订，声明批准的工具及效果。Operator 元数据 `capabilityPlan` 可按名称分配 native 或 cli，或提供只产生 `proposal(provider,tool,route)` 的 MRL 规则。未列出的工具不可用。外部接口不能声明系统命名空间。服务启动参数和地址留在宿主。缺少已要求的原生入口时拒绝派发，受限远端 Harness 暂不装配。
 
-本机 ACP 会话使用当前工位邮箱上的 stdio MCP 桥，直接注册工具名。CLI 和独立脚本使用平台目录内的 `mcp2cli.mjs`。只配置 Inside 时不启动桌面服务。已装配感知运行时的 ACP 会话原生提供观察、执行、等待和中断，其余操作按需通过命令访问。原有感知授权和唤醒校验继续有效。
+本机 ACP 会话使用当前工位邮箱上的 stdio MCP 桥，直接注册工具名。CLI 和独立脚本使用平台目录内的 `mcp2cli.mjs`。只配置 Inside 时不启动桌面服务。已装配感知运行时的 ACP 会话原生提供观察、执行、等待和中断，其余操作按需通过命令访问。MCP resources 与 prompts 通过同一 Inside 授权目录读取，支持 resources/list、resources/read、resources/subscribe、resources/unsubscribe、prompts/list 和 prompts/get。收到 tools、resources 或 prompts 的目录变更通知后，旧目录会失效并要求重新发现。原有感知授权和唤醒校验继续有效。
 
 统一 Catalog 派发写操作时，将已批准的 `requestId` 同时传递给 MCP provider。MCP `tools/call` 在 legacy 与 modern 协议中都带有 `_meta.mao/requestId` 和 `_meta.mao/apply=true`。modern 协议保留调用方已有 `_meta`，再合并 MAO 元数据，因此协议版本标记和上游幂等键不会被覆盖。读取操作不注入写入元数据。该转发只建立协议级关联，仍由宿主在派发前完成审批、唯一操作号登记和回执核对。
 
@@ -219,6 +219,7 @@ Agent 在程序负责交付时直调主 Machine 返回 `OPERATOR_SCRIPT_REQUIRED
 - 验收：`backend/tests/inside-capabilities.test.ts#host-approved writes reserve before dispatch and unknown effects stay fenced across restarts on both stores`
 - 验收：`backend/tests/inside-capabilities.test.ts#MCP HTTP and SSE preserve pagination and MAO controls the internal native tool selection`
 - 验收：`backend/tests/inside-capabilities.test.ts#MCP write request IDs cross the unified catalog into legacy and modern tool metadata`
+- 验收：`backend/tests/inside-capabilities.test.ts#Inside MCP processes cancellation notifications while a tool call is pending`
 - 验收：`backend/tests/inside-capabilities.test.ts#Foreman MRL projects only the assigned unit and rejects ambiguous, unbounded and missing routes`
 - 验收：`backend/tests/operator-program-delivery.test.ts#Operator dispatch exposes Inside services without MCU and preserves the Machine delivery gate on both stores`
 

@@ -161,6 +161,8 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
         "operator.script.start", "operator.script.status", "operator.script.logs", "operator.script.result", "operator.script.resume", "operator.script.pause",
         "operator.script.stop", "operator.script.progress", "operator.script.checkpoint", "operator.script.put", "operator.script.get",
         "desktop.observe", "desktop.annotate", "capability.list", "capability.describe", "capability.call", "capability.cancel",
+        "capability.resource.list", "capability.resource.read", "capability.resource.subscribe", "capability.resource.unsubscribe",
+        "capability.prompt.list", "capability.prompt.get",
         "mcu.perception.start", "mcu.perception.update", "mcu.perception.status", "mcu.perception.stop",
         "mcu.perception.pause", "mcu.perception.resume", "mcu.observe", "mcu.correct", "mcu.watch", "mcu.events.read", "mcu.events.ack",
         "mcu.execute", "mcu.executeAsync", "mcu.execution.status", "mcu.execution.interrupt", "mcu.recover", "mcu.experience",

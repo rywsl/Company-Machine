@@ -104,14 +104,28 @@ async function serve() {
     try {
       if (version !== undefined && !stateless) error(-32022, "Unsupported protocol version");
       else if (method === "ping") reply({});
-      else if (method === "server/discover" && stateless) reply({ supportedVersions:[modern], capabilities:{tools:{} } });
+      else if (method === "server/discover" && stateless) reply({ supportedVersions:[modern], capabilities:{tools:{},resources:{subscribe:true},prompts:{} } });
       else if (method === "initialize" && !stateless && !initialized) {
         initialized = true;
-        reply({ protocolVersion:legacy, capabilities:{ tools:{ listChanged:false } }, serverInfo:info });
+        reply({ protocolVersion:legacy, capabilities:{ tools:{ listChanged:false }, resources:{ subscribe:true }, prompts:{} }, serverInfo:info });
       } else if (!ready && !stateless) error(-32002, "Not initialized");
       else if (method === "tools/list") {
         const external = process.env.MAO_INSIDE_CHANNEL ? await call("list") : [];
         reply({tools:[...internal,...external]});
+      } else if (method === "resources/list") {
+        reply({resources:process.env.MAO_INSIDE_CHANNEL ? await call("resource.list") : []});
+      } else if (method === "resources/read") {
+        reply(process.env.MAO_INSIDE_CHANNEL ? await call("resource.read", { uri: params?.uri }) : { contents:[] });
+      } else if (method === "resources/subscribe") {
+        if (process.env.MAO_INSIDE_CHANNEL) await call("resource.subscribe", { uri: params?.uri });
+        reply({});
+      } else if (method === "resources/unsubscribe") {
+        if (process.env.MAO_INSIDE_CHANNEL) await call("resource.unsubscribe", { uri: params?.uri });
+        reply({});
+      } else if (method === "prompts/list") {
+        reply({prompts:process.env.MAO_INSIDE_CHANNEL ? await call("prompt.list") : []});
+      } else if (method === "prompts/get") {
+        reply(process.env.MAO_INSIDE_CHANNEL ? await call("prompt.get", { name: params?.name, arguments: params?.arguments ?? {} }) : { messages:[] });
       } else if (method === "tools/call" && internal.some(tool => tool.name === params?.name)) {
         const data = await request(params.name, params.arguments ?? {}, { signal: controller?.signal });
         reply({ content:[{type:"text",text:JSON.stringify(data)}], structuredContent:data });

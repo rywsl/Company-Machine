@@ -1,7 +1,7 @@
 import {mkdtempSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {type Obj,type Provider,type Source,Fault,address,check,http,lines,obj,own,parse,textBody,timed} from "./common";
+import {type Obj,type Provider,type Source,Fault,address,check,http,lines,obj,own,parse,textBody,timed,type Resource,type Prompt} from "./common";
 
 export const LEGACY="2025-11-25", MODERN="2026-07-28";
 const clientInfo={name:"mao-mcp2cli",version:"0.1"};
@@ -21,6 +21,7 @@ export async function mcp(s:Source):Promise<Provider>{
   }
   const io=child?lines(child.stdout):undefined;
   let serial=0,session:string|undefined,stale=false;
+  let supportsResources=false,supportsPrompts=false;
   const close=async()=>{
     if(child){
       try { child.stdin!.end(); } catch { /* The provider may already have closed stdin. Exit is checked below. */ }
@@ -51,7 +52,7 @@ export async function mcp(s:Source):Promise<Provider>{
         const next=await io.next();check(!next.done,"MCP_EOF");
         if(!next.value.trim())continue;
         const reply=parse(next.value);
-        if(reply.method==="notifications/tools/list_changed"){stale=true;throw new Fault("STALE_REVISION")}
+        if(["notifications/tools/list_changed","notifications/resources/list_changed","notifications/prompts/list_changed"].includes(reply.method)){stale=true;throw new Fault("STALE_REVISION")}
         if(reply.method&&!own(reply,"id"))continue;
         check(!reply.method,"MCP_REVERSE_UNSUPPORTED");return result(reply,id);
       }
@@ -71,7 +72,7 @@ export async function mcp(s:Source):Promise<Provider>{
         if(line.startsWith("data:"))data.push(line.slice(5).trimStart());
         if(line===""&&data.length){
           const reply=parse(data.splice(0).join("\n"));
-          if(reply.method==="notifications/tools/list_changed"){stale=true;throw new Fault("STALE_REVISION")}
+          if(["notifications/tools/list_changed","notifications/resources/list_changed","notifications/prompts/list_changed"].includes(reply.method)){stale=true;throw new Fault("STALE_REVISION")}
         if(reply.method&&!own(reply,"id"))continue;
           return result(reply,id);
         }
@@ -84,9 +85,13 @@ export async function mcp(s:Source):Promise<Provider>{
     if(v===MODERN){
       const info=await timed(rpc("server/discover"));
       check(info.supportedVersions?.includes(v)&&obj(info.capabilities?.tools),"MCP_INCOMPATIBLE");
+      supportsResources=obj(info.capabilities?.resources);
+      supportsPrompts=obj(info.capabilities?.prompts);
     }else{
       const info=await timed(rpc("initialize",{protocolVersion:v,capabilities:{},clientInfo}));
       check(info.protocolVersion===v&&obj(info.capabilities?.tools),"MCP_INCOMPATIBLE");
+      supportsResources=obj(info.capabilities?.resources);
+      supportsPrompts=obj(info.capabilities?.prompts);
       await timed(rpc("notifications/initialized",{},true));
     }
     const actions:Provider["actions"]=[], seen=new Set<string>();
@@ -113,6 +118,25 @@ export async function mcp(s:Source):Promise<Provider>{
         seen.add(cursor);
       }
     }while(cursor);
-    return {actions,close};
+    const page = async (method:string,key:string) => {
+      const rows:Obj[]=[]; const seenPages=new Set<string>(); let cursor:string|undefined;
+      do {
+        const result:Obj=await timed(rpc(method,cursor?{cursor}:{}));
+        check(Array.isArray(result[key]),"MCP_BAD_"+key.toUpperCase());
+        rows.push(...result[key]); cursor=result.nextCursor;
+        if(cursor!=null){
+          check(typeof cursor==="string"&&cursor.length>0&&!seenPages.has(cursor)&&seenPages.size<31,"MCP_CURSOR");
+          seenPages.add(cursor);
+        }
+      } while(cursor);
+      return rows;
+    };
+    const resources:Resource[] = supportsResources ? await page("resources/list","resources") as Resource[] : [];
+    const prompts:Prompt[] = supportsPrompts ? await page("prompts/list","prompts") as Prompt[] : [];
+    const readResource = supportsResources ? async(uri:string) => rpc("resources/read",{uri}) : undefined;
+    const getPrompt = supportsPrompts ? async(name:string,args:Obj) => rpc("prompts/get",{name,arguments:args}) : undefined;
+    const subscribeResource = supportsResources ? async(uri:string) => rpc("resources/subscribe",{uri},true) : undefined;
+    const unsubscribeResource = supportsResources ? async(uri:string) => rpc("resources/unsubscribe",{uri},true) : undefined;
+    return {actions,resources,prompts,readResource,getPrompt,subscribeResource,unsubscribeResource,close};
   }catch(error){await close();throw error}
 }

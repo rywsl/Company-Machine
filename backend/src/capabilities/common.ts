@@ -14,7 +14,18 @@ export type Action = {
   reconcile?:(params:Obj)=>Promise<unknown>;
   invoke:(params:Obj,requestId?:string)=>Promise<unknown>
 };
-export type Provider = {actions:Action[]; close?:()=>Promise<void>};
+export type Resource = {uri:string;name?:string;description?:string;mimeType?:string;[key:string]:unknown};
+export type Prompt = {name:string;description?:string;arguments?:unknown[];[key:string]:unknown};
+export type Provider = {
+  actions:Action[];
+  resources?:Resource[];
+  prompts?:Prompt[];
+  readResource?:(uri:string)=>Promise<Obj>;
+  getPrompt?:(name:string,args:Obj)=>Promise<Obj>;
+  subscribeResource?:(uri:string)=>Promise<unknown>;
+  unsubscribeResource?:(uri:string)=>Promise<unknown>;
+  close?:()=>Promise<void>;
+};
 export class Fault extends Error {
   constructor(readonly code:string,readonly detail?:string,readonly effect?:"unknown"){
     super(code);

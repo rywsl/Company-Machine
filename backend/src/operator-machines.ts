@@ -265,6 +265,7 @@ export function operatorMachines(
     if (op.startsWith("capability.")) {
       if (!task?.inside) throw new FactoryError("CAPABILITY_UNAVAILABLE", "本次尝试没有绑定接口目录");
       if (op === "capability.cancel") return task.inside.cancel(args, task.script);
+      if (op.startsWith("capability.resource.") || op.startsWith("capability.prompt.")) return task.inside.resource(op, args, task.script);
       return task.inside.handle(op,args,task.script);
     }
     if (op.startsWith("mcu.")) {

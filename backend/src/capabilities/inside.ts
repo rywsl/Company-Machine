@@ -194,6 +194,20 @@ export class InsideSession {
     return { status: "cancel_requested" };
   }
 
+  async resource(op: string, args: Record<string, unknown>, script = false) {
+    await verify(this.options, this.revision);
+    const surface = args.surface;
+    check(surface === "cli" || surface === "native" && !script && this.options.native && args.channel === this.channel, "ACTION_NOT_AVAILABLE");
+    if (op === "capability.resource.list") return this.catalog.resources();
+    if (op === "capability.prompt.list") return this.catalog.prompts();
+    check(typeof args.uri === "string" || typeof args.name === "string", "CAPABILITY_RESOURCE_INVALID");
+    if (op === "capability.resource.read") return this.catalog.readResource(args.uri as string);
+    if (op === "capability.resource.subscribe") return this.catalog.subscribeResource(args.uri as string);
+    if (op === "capability.resource.unsubscribe") return this.catalog.unsubscribeResource(args.uri as string);
+    if (op === "capability.prompt.get") return this.catalog.getPrompt(args.name as string, obj(args.arguments) ? args.arguments : {});
+    throw new FactoryError("CAPABILITY_RESOURCE_INVALID", "未知的资源或提示词操作");
+  }
+
   private async run(op: string, args: Record<string, unknown>, script: boolean) {
     const token = typeof args.callToken === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(args.callToken) ? args.callToken : undefined;
     if (!token) return this.execute(op, args, script);

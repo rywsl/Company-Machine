@@ -167,12 +167,17 @@ test("MCP write request IDs cross the unified catalog into legacy and modern too
           ? { ...result, resultType: "complete" } : result }, {
         headers: { "mcp-session-id": "test-write" },
       });
-      if (body.method === "server/discover") return reply({ supportedVersions: ["2026-07-28"], capabilities: { tools: {} } });
-      if (body.method === "initialize") return reply({ protocolVersion: "2025-11-25", capabilities: { tools: {} } });
+      if (body.method === "server/discover") return reply({ supportedVersions: ["2026-07-28"], capabilities: { tools: {}, resources: { subscribe: true }, prompts: {} } });
+      if (body.method === "initialize") return reply({ protocolVersion: "2025-11-25", capabilities: { tools: {}, resources: { subscribe: true }, prompts: {} } });
       if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
       if (body.method === "tools/list") return reply({ tools: [{ name: "draft", description: "write", inputSchema: {
         type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false,
       }, annotations: { readOnlyHint: false } }] });
+      if (body.method === "resources/list") return reply({ resources: [{ uri: "memo://example", name: "example", mimeType: "text/plain" }] });
+      if (body.method === "resources/read") return reply({ contents: [{ uri: body.params.uri, mimeType: "text/plain", text: "hello" }] });
+      if (body.method === "resources/subscribe" || body.method === "resources/unsubscribe") return reply({});
+      if (body.method === "prompts/list") return reply({ prompts: [{ name: "summarize", description: "Summarize", arguments: [{ name: "text", required: true }] }] });
+      if (body.method === "prompts/get") return reply({ description: "Summarize", messages: [{ role: "user", content: { type: "text", text: body.params.arguments.text } }] });
       if (body.method === "tools/call") return reply({ content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } });
       return new Response(null, { status: 404 });
     }});
@@ -182,6 +187,12 @@ test("MCP write request IDs cross the unified catalog into legacy and modern too
       await catalog.open();
       const entry = catalog.describe("editor.draft", "cli");
       await catalog.invoke(entry.id, "cli", { id: "A1" }, entry.revision, "approved-write-1");
+      expect(catalog.resources()).toMatchObject([{ uri: "memo://example", source: "editor" }]);
+      expect(await catalog.readResource("memo://example")).toMatchObject({ contents: [{ text: "hello" }] });
+      expect(catalog.prompts()).toMatchObject([{ name: "summarize", source: "editor" }]);
+      expect(await catalog.getPrompt("summarize", { text: "hello" })).toMatchObject({ messages: [{ content: { text: "hello" } }] });
+      await catalog.subscribeResource("memo://example");
+      await catalog.unsubscribeResource("memo://example");
       const call = calls.find(item => item.method === "tools/call");
       expect(call?.params?._meta?.["mao/requestId"]).toBe("approved-write-1");
       expect(call?.params?._meta?.["mao/apply"]).toBe(true);
@@ -200,7 +211,7 @@ test("Inside MCP processes cancellation notifications while a tool call is pendi
   writeFileSync(join(contract, "mcp2cli.mjs"), readFileSync(join(import.meta.dir, "../src/inside-client.mjs"), "utf8"));
   writeFileSync(join(contract, "machine.mjs"), `
 export async function request(op, args, { signal } = {}) {
-  if (op !== "capability.list" && op !== "capability.describe") {
+  if (op === "slow.internal") {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(resolve, 5000);
       signal?.addEventListener("abort", () => { clearTimeout(timer); reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }, { once: true });
@@ -208,26 +219,42 @@ export async function request(op, args, { signal } = {}) {
   }
   if (op === "capability.list") return [{ id: "slow.read", description: "slow", effect: "read", revision: "r1" }];
   if (op === "capability.describe") return { id: args.id, effect: "read", revision: "r1", inputSchema: { type: "object", properties: {}, additionalProperties: false } };
+  if (op === "capability.resource.list") return [{ uri: "memo://example", name: "example", mimeType: "text/plain" }];
+  if (op === "capability.resource.read") return { contents: [{ uri: args.uri, mimeType: "text/plain", text: "hello" }] };
+  if (op === "capability.resource.subscribe" || op === "capability.resource.unsubscribe") return {};
+  if (op === "capability.prompt.list") return [{ name: "summarize", description: "Summarize", arguments: [{ name: "text", required: true }] }];
+  if (op === "capability.prompt.get") return { description: "Summarize", messages: [{ role: "user", content: { type: "text", text: args.arguments.text } }] };
   return { id: args.id, protocol: "mcp", revision: "r1", status: "returned", data: { content: [{ type: "text", text: "done" }] } };
 }
 `);
   const child = Bun.spawn([process.execPath, join(contract, "mcp2cli.mjs"), "serve"], {
     stdin: "pipe", stdout: "pipe", stderr: "pipe", env: {
       ...process.env,
+      MAO_INSIDE_CHANNEL: "native-test",
       MAO_PERCEPTION_TOOLS: JSON.stringify([{ name: "slow.internal", description: "slow", inputSchema: { type: "object", properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } }]),
     }, windowsHide: true,
   });
   try {
     child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } }) + "\n");
     child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
-    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "slow.internal", arguments: {} } }) + "\n");
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "resources/list", params: {} }) + "\n");
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "memo://example" } }) + "\n");
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 4, method: "prompts/list", params: {} }) + "\n");
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 5, method: "prompts/get", params: { name: "summarize", arguments: { text: "hello" } } }) + "\n");
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 6, method: "resources/subscribe", params: { uri: "memo://example" } }) + "\n");
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 7, method: "resources/unsubscribe", params: { uri: "memo://example" } }) + "\n");
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "slow.internal", arguments: {} } }) + "\n");
     await new Promise(resolve => setTimeout(resolve, 50));
-    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 7 } }) + "\n");
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 8 } }) + "\n");
     child.stdin!.end();
     const output = await new Response(child.stdout).text();
     await child.exited;
     const replies = output.trim().split("\n").map(line => JSON.parse(line));
-    expect(replies.find(item => item.id === 7)).toMatchObject({ error: { code: -32800 } });
+    expect(replies.find(item => item.id === 2)).toMatchObject({ result: { resources: [{ uri: "memo://example" }] } });
+    expect(replies.find(item => item.id === 3)).toMatchObject({ result: { contents: [{ text: "hello" }] } });
+    expect(replies.find(item => item.id === 4)).toMatchObject({ result: { prompts: [{ name: "summarize" }] } });
+    expect(replies.find(item => item.id === 5)).toMatchObject({ result: { messages: [{ content: { text: "hello" } }] } });
+    expect(replies.find(item => item.id === 8)).toMatchObject({ error: { code: -32800 } });
   } finally {
     child.kill();
     await child.exited.catch(() => {});
