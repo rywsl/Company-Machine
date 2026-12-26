@@ -153,6 +153,7 @@ export async function applicationProvider(source:Source,context:Context):Promise
         : await mcp(local);
       const decision=await decide("online");
       check(decision.action==="verify","APPLICATION_POLICY_INVALID");
+      check(next,"APPLICATION_SCHEMA_CHANGED");
       await desktop.operate(original!.sourceGeneration,epoch,()=>identity(next));
       current=next;
       next=undefined;
