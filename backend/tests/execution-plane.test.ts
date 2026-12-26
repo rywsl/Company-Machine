@@ -1054,6 +1054,7 @@ test("an explicitly approved Machine hands sealed work to a second worker when t
     await admin("resource-bindings",{...grant,hostId:primary.hostId,resourceId:"machine:sum",
       checkpoint:{...pure,format:"mao.machine/1"},portability:{...pure,replicas:[{resourceId,version}]}});
     const input={sourceRef,machineId:"sum",callId:"sum",releaseId:"v1",entrypoint:"job.ts",
+      requirements:{memoryMiB:64},
       request:{state:null,caller:{businessSystemId:"business"},input:{first:17,second:9}}};
     await expect(plane.runMachine({...input,machineId:"undelegated",hostId:primary.hostId,callId:"without-grant"}))
       .rejects.toHaveProperty("code","EXECUTION_FENCED");

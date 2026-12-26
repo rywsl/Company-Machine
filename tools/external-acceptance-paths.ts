@@ -40,12 +40,13 @@ export function externalAcceptanceRelativeFiles(root: string): string[] {
 }
 
 /**
- * A marker is meaningful only in the acceptance roots. This catches accidental
- * placement in output copies or unrelated fixtures before any test process is
- * started.
+ * A marker is meaningful only in the source tree. Generated `output/` trees
+ * are intentionally excluded because they can contain thousands of copied
+ * files. Exact repository-relative test selection separately prevents an
+ * output copy from entering the default or external acceptance suite.
  */
 export function misplacedExternalAcceptanceMarkers(root: string): string[] {
-  const scanRoots = ["backend", "frontend", "tests", "tools", "output"]
+  const scanRoots = ["backend", "frontend", "tests", "tools"]
     .map((directory) => join(root, directory));
   const all = scanRoots.flatMap((directory) => listFiles(directory))
     .filter((file) => file.endsWith(".test.ts"))
