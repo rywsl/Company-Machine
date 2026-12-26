@@ -105,6 +105,7 @@ export class InductiveKernel {
     if (!declarations.length) error("MRL-IND-DECL", "inductive declaration group is empty");
     const groupNames = new Set<string>();
     const knownNames = new Set([...this.declarations.keys(), ...declarations.map(item => item.name)]);
+    const recursiveNames = new Set(declarations.map(item => item.name));
     const constructorNames = new Set(this.constructors.keys());
     for (const declaration of declarations) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(declaration.name) || !declaration.constructors.length) {
@@ -127,7 +128,7 @@ export class InductiveKernel {
           }
           fieldNames.add(field.name);
         }
-        this.validateField(field, declaration.name, knownNames);
+        this.validateField(field, declaration.name, knownNames, recursiveNames);
       }
     }
     }
@@ -137,7 +138,12 @@ export class InductiveKernel {
     }
   }
 
-  private validateField(field: InductiveField, owner: string, knownNames = new Set([...this.declarations.keys(), owner])): void {
+  private validateField(
+    field: InductiveField,
+    owner: string,
+    knownNames = new Set([...this.declarations.keys(), owner]),
+    recursiveNames = new Set([owner]),
+  ): void {
     if (!field || typeof field !== "object" || !field.type || typeof field.type !== "object") {
       error("MRL-IND-FIELD", `field of ${owner} has no valid type declaration`);
     }
@@ -147,11 +153,49 @@ export class InductiveKernel {
       this.validateFieldShape(field.type, new Set(), owner, knownNames);
       const inferred = normalizeDependent(inferDependentType(field.type, new Map(), globals));
       if (inferred.kind !== "sort") error("MRL-IND-FIELD", `field of ${owner} is not a type expression`);
+      this.validateStrictPositivity(field.type, new Set(), owner, recursiveNames, 1);
     } catch (cause) {
-      if (cause instanceof MrlKernelError && cause.code === "MRL-IND-FIELD") throw cause;
+      if (cause instanceof MrlKernelError && (cause.code === "MRL-IND-FIELD" || cause.code === "MRL-IND-POSITIVITY")) throw cause;
       const detail = cause instanceof Error ? cause.message : "invalid field type";
       error("MRL-IND-FIELD", `field of ${owner} has an invalid type declaration: ${detail}`);
     }
+  }
+
+  /**
+   * Check the bounded strict-positivity boundary for the declarations being
+   * admitted together. A recursive name may occur in a constructor field, but
+   * never in the domain of a Pi or lambda. This is intentionally a structural
+   * declaration check. It does not implement Lean's full positivity checker for
+   * arbitrary reducible type constructors or higher-order elaborated terms.
+   */
+  private validateStrictPositivity(
+    term: DTerm,
+    bound: Set<string>,
+    owner: string,
+    recursiveNames: Set<string>,
+    polarity: 1 | -1,
+  ): void {
+    if (term.kind === "var") {
+      if (!bound.has(term.name) && recursiveNames.has(term.name) && polarity < 0) {
+        error("MRL-IND-POSITIVITY", `field of ${owner} contains a recursive type in a negative position`);
+      }
+      return;
+    }
+    if (term.kind === "sort") return;
+    if (term.kind === "app") {
+      this.validateStrictPositivity(term.fn, bound, owner, recursiveNames, polarity);
+      this.validateStrictPositivity(term.arg, bound, owner, recursiveNames, polarity);
+      return;
+    }
+    if (term.kind === "ann") {
+      this.validateStrictPositivity(term.term, bound, owner, recursiveNames, polarity);
+      this.validateStrictPositivity(term.type, bound, owner, recursiveNames, polarity);
+      return;
+    }
+    this.validateStrictPositivity(term.paramType, bound, owner, recursiveNames, polarity === 1 ? -1 : 1);
+    const nested = new Set(bound);
+    nested.add(term.param);
+    this.validateStrictPositivity(term.body, nested, owner, recursiveNames, polarity);
   }
 
   private validateFieldShape(term: DTerm, bound: Set<string>, owner: string, knownNames: Set<string>): void {

@@ -1267,6 +1267,7 @@ set until its soundness and elaboration stages are accepted.
 | MRL-IND-DECL | inductive kernel declaration | An inductive declaration is malformed |
 | MRL-IND-DUP | inductive kernel declaration | An inductive or constructor name is duplicated |
 | MRL-IND-FIELD | inductive kernel declaration | An inductive field type is malformed, references an unknown type, or is not universe-valued |
+| MRL-IND-POSITIVITY | inductive kernel declaration | A recursive inductive name occurs in a negative constructor-field position |
 | MRL-IND-UNBOUND | inductive kernel check | An inductive term contains an unbound name |
 | MRL-IND-CONSTRUCTOR | inductive kernel check | A constructor name is unknown |
 | MRL-IND-ARITY | inductive kernel check | A constructor argument count is invalid |

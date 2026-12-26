@@ -133,6 +133,27 @@ test("mutual inductive declarations resolve cross-group fields atomically", () =
   ])).toThrow(/duplicate inductive/);
 });
 
+test("inductive declarations enforce bounded strict positivity", () => {
+  const codeOf = (run: () => unknown): string => {
+    try { run(); } catch (error) { return error instanceof MrlKernelError ? error.code : "unexpected"; }
+    return "none";
+  };
+  expect(codeOf(() => new InductiveKernel([{
+    name: "Positive",
+    constructors: [{ name: "wrap", fields: [{ type: parseDependentTerm("Nat -> Positive") }] }],
+  }]))).toBe("none");
+  expect(codeOf(() => new InductiveKernel([{
+    name: "Negative",
+    constructors: [{ name: "unwrap", fields: [{ type: parseDependentTerm("Negative -> Nat") }] }],
+  }]))).toBe("MRL-IND-POSITIVITY");
+  const atomic = new InductiveKernel();
+  expect(codeOf(() => atomic.addMutual([
+    { name: "MutualPositive", constructors: [{ name: "positive", fields: [{ type: parseDependentTerm("Nat -> MutualNegative") }] }] },
+    { name: "MutualNegative", constructors: [{ name: "negative", fields: [{ type: parseDependentTerm("MutualPositive -> Nat") }] }] },
+  ]))).toBe("MRL-IND-POSITIVITY");
+  expect(atomic.declaration("MutualPositive")).toBeUndefined();
+});
+
 test("match and induction use nested bounded pattern coverage", () => {
   const optionBool: InductiveDeclaration = {
     name: "OptionBool",

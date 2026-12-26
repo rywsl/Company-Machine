@@ -96,9 +96,10 @@ type references, malformed terms and values that are not types fail with
 Stage 7 bounded pattern checker, including optional `subpatterns` for nested
 constructor coverage.
 
-This remains a bounded first-order slice. Dependent motives, mutual recursion,
-nested recursive occurrences, termination proofs, and Lean4's full recursor
-generation remain future work.
+This remains a bounded first-order slice. Dependent motives, nested recursive
+elimination, termination proofs, and Lean4's full recursor generation remain
+future work. Declaration admission now includes the bounded positivity check
+described in Stage 9 below.
 
 ## Stage 6 universe arithmetic slice
 
@@ -152,6 +153,22 @@ generate general recursors, or provide Lean4 dependent eliminator semantics.
 `InductiveKernel.addMutual` registers a mutually recursive group atomically.
 Constructor field types may refer to any declaration in the same group, and
 cross-group constructor applications are type checked after registration. This
-stage only closes declaration and constructor typing. It does not generate
-mutual recursors, infer recursive induction hypotheses for other group members,
-or provide Lean4's positivity and termination checker.
+stage closes declaration, constructor typing, and the bounded positivity
+boundary. It does not generate mutual recursors, infer recursive induction
+hypotheses for other group members, or provide Lean4's complete positivity and
+termination checker.
+
+## Stage 9 bounded strict positivity
+
+`InductiveKernel` rejects a declaration group when a member of that group has
+negative polarity after traversing constructor-field `Pi` or lambda domains.
+Each domain crossing flips polarity, while codomains and application arguments
+retain it. Bound variables are tracked so a shadowing parameter is not mistaken
+for a recursive name. The check is performed before the group is committed, so
+a failed positivity check cannot leave a partially registered declaration.
+
+This is a structural first-order boundary for the current `DTerm` AST. It does
+not unfold aliases, reason about arbitrary type constructors, or prove Lean4's
+full strict-positivity theorem. Nested positive occurrences are admitted for
+declaration typing, while the existing induction surface still exposes only
+direct recursive fields.
