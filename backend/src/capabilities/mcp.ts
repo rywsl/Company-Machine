@@ -64,7 +64,18 @@ export async function mcp(s:Source):Promise<Provider>{
     if(v===MODERN){extra["mcp-method"]=method;if(method==="tools/call")extra["mcp-name"]=params.name}
     const r=await http(s,address(s.url!),"POST",message,extra);
     if(method==="initialize")session=r.headers.get("mcp-session-id")??undefined;
-    if(notify){await r.body?.cancel();return {}}
+    if(notify){
+      if(r.body&&r.headers.get("content-type")?.includes("text/event-stream")) {
+        for await(const line of lines(r.body)) {
+          if(!line.startsWith("data:")) continue;
+          const message=parse(line.slice(5).trimStart());
+          if(["notifications/tools/list_changed","notifications/resources/list_changed","notifications/prompts/list_changed"].includes(message.method)) {
+            stale=true; throw new Fault("STALE_REVISION");
+          }
+        }
+      } else await r.body?.cancel();
+      return {};
+    }
     if(r.body&&r.headers.get("content-type")?.includes("text/event-stream")){
       const data:string[]=[];let total=0;
       for await(const line of lines(r.body)){
