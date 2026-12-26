@@ -34,3 +34,12 @@ dependent typing and proof elaboration remain future stages. Those are
 explicit follow-up stages. The existing rule MRL
 runtime remains the production compatibility path until those stages are
 implemented and proven against the MAO policy corpus.
+
+## Stage 3 dependent-type vertical slice
+
+`backend/mrl/dependent.ts` provides an isolated executable dependent lambda
+calculus slice. It supports `Type0` and `Type1`, dependent `Pi` types,
+annotated `fun` terms, applications, type inference, beta normalization and
+capture-avoiding substitution. The exported `DependentKernel` is intentionally
+small and deterministic. It does not claim complete Lean4 elaboration,
+universes, inductive elimination, tactics or proof automation.

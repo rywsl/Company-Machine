@@ -105,6 +105,7 @@
 | `backend/tests/crossdesk-lifecycle-registration.test.ts` | 同步与异步服务在缺少 `MAO_DESKTOP_MACHINE_ID` 时拒绝启用本机 CrossDesk，验证桌面不会绕过统一 Machine 生命周期监管器 |
 | `backend/tests/mcp2cli-ledger.test.ts` | mcp2cli 持久操作台账、requestId 幂等与冲突、lease claim/renew/expiry、owner/epoch fencing、returned/unknown/reconcile 回执和 MCP/OpenAPI/GraphQL 统一 Catalog bridge |
 | `backend/mrl/kernel.test.ts` | MRL Kernel Stage 1 的模块/import、inductive、typed definition、归约、结构递归边界和 theorem `by rfl` 验证 |
+| `backend/mrl/dependent.test.ts` | MRL Kernel Stage 3 依赖类型 vertical slice 的 Universe、Pi、lambda、应用、beta 归约、捕获避免和拒绝非法项 |
 | `backend/tests/crossdesk-device-registry.test.ts` | CrossDesk 一次性设备引导凭据、平台范围、持久登记、撤销和重启恢复、设备令牌一次性回执、心跳续租、投影租约、确定性冲突仲裁与令牌不泄漏 |
 | `backend/tests/crossdesk-device-lease.test.ts` | 宿主持有注册回执的内存心跳客户端、首个心跳失败阻止 LocalDesktop ready、撤销停止续租、传输重试和桌面停用清理 |
 | `backend/tests/desktop-sharing.test.ts` | 多桌面目录登记与按目标路由、远端桌面只读观看、显式接管、输入和交还、投影 reconcile、坏节点隔离 |
@@ -351,3 +352,4 @@
 \r\n
 
 \r\n
+

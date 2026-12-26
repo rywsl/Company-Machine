@@ -1256,6 +1256,11 @@ set until its soundness and elaboration stages are accepted.
 | `MRL-KERNEL-PROOF` | kernel proof | The declared proof does not establish its proposition |
 | `MRL-KERNEL-TERMINATION` | kernel check | Structural recursion cannot be established |
 | `MRL-KERNEL-UNBOUND` | kernel check | A term contains an unbound name |
+| MRL-DEP-SYNTAX | dependent kernel parse | Dependent-term syntax is invalid |
+| MRL-DEP-FUEL | dependent kernel normalization | Dependent normalization exceeded its bounded fuel |
+| MRL-DEP-TYPE | dependent kernel check | A dependent term has an invalid or mismatched type |
+| MRL-DEP-UNBOUND | dependent kernel check | A dependent term contains an unbound name |
+| MRL-DEP-APPLY | dependent kernel check | An application target is not a Pi type |
 
 阶段：**静态** = 编译期（解析、静态检查、规则程序的装配），**运行期** = 求值期。“警告”不使编译失败，其余都是错误。
 
@@ -1532,3 +1537,4 @@ bun run verify:bun
 | `rules/modules.yaml` | `rules.modules` | 模块与归属、声明错误、宿主事实错误（8.2、8.3） |
 | `rules/errors.yaml` | `rules.errors` | 运行期错误终止求值、守卫位置的影响（8.9） |
 | `factory/*.yaml` | `factory.*` | 工厂 profile：抽取、内核与宪法规则、表达式位置、转换解析（见 factory-profile.md 第 8 章） |
+
