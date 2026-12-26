@@ -209,6 +209,45 @@ test("relay credential rotation advances connection epoch and clears the old wri
   } finally { registry.close(); }
 });
 
+test("CrossDesk desktop control events are durable, queryable and redact secrets",()=>{
+  const root=mkdtempSync(join(tmpdir(),"mao-crossdesk-events-"));
+  const path=join(root,"devices.sqlite");
+  const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const first=new CrossDeskDeviceRegistry(path,clock);
+  try {
+    const registration=first.register(first.issue({clusterId:"cluster-a",expiresAt:"2026-12-26T01:00:00Z"}).token,{platform:"linux",arch:"x64"});
+    const device=registration.device;
+    first.upsertDesktopProjection(device.deviceId,{nodeId:"node-a",machineId:"machine-a",surfaceId:"desktop-a",title:"Linux",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay-secret"});
+    const lease=first.acquireDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"agent-a",kind:"agent"});
+    first.renewDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"agent-a",epoch:lease.lease.epoch,token:lease.token});
+    first.releaseDesktopLease(device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"agent-a",epoch:lease.lease.epoch,token:lease.token});
+    first.removeDesktopProjection(device.deviceId);
+    const events=first.listDesktopEvents({clusterId:"cluster-a"});
+    expect(events.map(event=>event.kind)).toEqual(["device_registered","projection_upserted","lease_acquired","lease_renewed","lease_released","projection_removed"]);
+    expect(JSON.stringify(events)).not.toContain("relay-secret");
+    expect(JSON.stringify(events)).not.toContain(lease.token);
+    first.close();
+    const reopened=new CrossDeskDeviceRegistry(path,clock);
+    try { expect(reopened.listDesktopEvents({deviceId:device.deviceId}).length).toBe(6); }
+    finally { reopened.close(); }
+  } finally { try { first.close(); } catch {} rmSync(root,{recursive:true,force:true,maxRetries:5}); }
+});
+
+test("expired projection and lease cleanup append explicit events",()=>{
+  const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const registry=new CrossDeskDeviceRegistry(":memory:",clock);
+  try {
+    const registration=registry.register(registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-26T01:00:00Z"}).token,{platform:"linux",arch:"x64"});
+    registry.upsertDesktopProjection(registration.device.deviceId,{nodeId:"node-a",machineId:"machine-a",surfaceId:"desktop-a",title:"Linux",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay-secret"});
+    registry.acquireDesktopLease(registration.device.deviceId,{machineId:"machine-a",surfaceId:"desktop-a",holderId:"agent-a",kind:"agent",ttlMs:1_000});
+    clock.advance(31_000);
+    expect(registry.listDesktopRelayRegistrations("cluster-a")).toEqual([]);
+    expect(registry.listDesktopEvents({clusterId:"cluster-a"}).map(event=>event.kind)).toEqual([
+      "device_registered","projection_upserted","lease_acquired","projection_expired","lease_expired",
+    ]);
+  } finally { registry.close(); }
+});
+
 test("reactivating a revoked projection advances connection epoch even when its binding is unchanged",()=>{
   const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
   const registry=new CrossDeskDeviceRegistry(":memory:",clock);
