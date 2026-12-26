@@ -158,9 +158,10 @@ export async function prepareInside(options: Options) {
     const binding = loadBinding(options);
     const revision = bindingDigest(binding, plan);
     await verify(options, revision);
-    const runtimeLease = options.runtime?.acquire ? await options.runtime.acquire(options.runtime.machineId, "inside", undefined, revision) : undefined;
-    const runtimeStarted = runtimeLease ? true : options.runtime ? Boolean(await options.runtime.transition("start")) : false;
     const sources = projection(binding, foremanProjection(plan, options.operator.id), options.native && !options.script);
+    const runtimeKind = sources.some(source => !!source.application) ? "application_mcp" : "inside";
+    const runtimeLease = options.runtime?.acquire ? await options.runtime.acquire(options.runtime.machineId, runtimeKind, undefined, revision) : undefined;
+    const runtimeStarted = runtimeLease ? true : options.runtime ? Boolean(await options.runtime.transition("start")) : false;
     const catalog = await new Catalog(sources,async source=>{
       if (!source.application) return loadSource(source);
       const {applications,store,attempt,operator}=options;

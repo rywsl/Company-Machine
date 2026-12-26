@@ -529,7 +529,8 @@ async function appFixture(synchronous:boolean, windows:boolean|"checkbox"=false,
     application:{mode:"custom",template:"crossdesk_app_mcp",recipeRef:"test",revision:recipe.revision}};
   f.publish();
   const sessions:Array<NonNullable<Awaited<ReturnType<typeof prepareInside>>>>=[];
-  return {counts,desktop,queries:()=>queries,receipt(value:string){receipt=value;},
+  const runtimeKinds:string[]=[];
+  return {counts,desktop,runtimeKinds,queries:()=>queries,receipt(value:string){receipt=value;},
     unknownNextInspection(){unknownAfterEnable=true;},
     async restart(){
       for(const session of sessions)await session.close();
@@ -549,7 +550,14 @@ async function appFixture(synchronous:boolean, windows:boolean|"checkbox"=false,
         revision:preview.revision,unitRunId:attempt.id,attempt:attempt.attempt});
       f.publish();
     },async open(){
-    const session=(await prepareInside({...f.options,applications}))!;
+    const session=(await prepareInside({...f.options,applications,runtime:{
+      machineId:"producer",
+      transition:async()=>({}),
+      acquire:async(_machineId,kind,_releaseId,configurationRef)=>{
+        runtimeKinds.push(kind);
+        return {generation:0,configurationRef:configurationRef!,ready:async()=>{},stop:async()=>{}};
+      },
+    }}))!;
     sessions.push(session);
     return session;
   },setGate(value:AppGate){gate=value;},userOff(){disabled=true;},connect(){online=true;},
@@ -570,6 +578,7 @@ test("managed application MCP reconnects, repairs only reviewed drift and blocks
     try {
       await app.desktop.enable();
       const session=await app.open();
+      expect(app.runtimeKinds).toContain("application_mcp");
       expect(app.counts).toMatchObject({settings:2,inputs:1,probes:3});
       expect(await session.handle("capability.call",inspectApp)).toMatchObject({data:{structuredContent:{document:"doc-A"}}});
       app.transient();
