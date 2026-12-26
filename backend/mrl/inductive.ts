@@ -218,7 +218,7 @@ export class InductiveKernel {
       if (!branchType) branchType = current;
       else if (!dependentEqual(branchType, current)) error("MRL-IND-BRANCH", "inductive branches have different types");
     }
-    if (!branchType) error("MRL-IND-MOTIVE", "induction requires a non-recursive branch to establish its motive");
+    const motive: DTerm = branchType ?? error("MRL-IND-MOTIVE", "induction requires a non-recursive branch to establish its motive");
 
     for (const item of cases) {
       const constructor = declaration.constructors.find(candidate => candidate.name === item.pattern.constructor)!;
@@ -228,12 +228,12 @@ export class InductiveKernel {
       const inductionBinders = item.pattern.inductionBinders ?? [];
       recursiveIndexes.forEach((_, index) => {
         const hypothesisName = inductionBinders[index];
-        if (hypothesisName) branchContext.set(hypothesisName, branchType!);
+        if (hypothesisName) branchContext.set(hypothesisName, motive);
       });
       const current = this.infer(item.body, branchContext);
-      if (!dependentEqual(branchType, current)) error("MRL-IND-BRANCH", "inductive branches have different types");
+      if (!dependentEqual(motive, current)) error("MRL-IND-BRANCH", "inductive branches have different types");
     }
-    return branchType;
+    return motive;
   }
 
   private checkPatternBindings(declaration: InductiveDeclaration, constructor: InductiveConstructor, pattern: InductivePattern, induction: boolean): void {

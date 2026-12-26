@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { parseDependentTerm } from "./dependent";
-import { boolDeclaration, InductiveKernel, natDeclaration, type InductiveTerm } from "./inductive";
+import { boolDeclaration, InductiveKernel, natDeclaration, type InductiveDeclaration, type InductiveTerm } from "./inductive";
 
 const zero: InductiveTerm = { kind: "ctor", name: "zero", args: [] };
 const succ = (value: InductiveTerm): InductiveTerm => ({ kind: "ctor", name: "succ", args: [value] });
@@ -64,7 +64,7 @@ test("induction exposes direct recursive hypotheses and normalizes them", () => 
 });
 
 test("induction rejects an unsupported all-recursive motive", () => {
-  const loopDeclaration = {
+  const loopDeclaration: InductiveDeclaration = {
     name: "Loop",
     constructors: [{ name: "step", fields: [{ name: "next", type: { kind: "var", name: "Loop" } }] }],
   };
