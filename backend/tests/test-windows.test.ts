@@ -44,6 +44,11 @@ test("nested Bun test helpers inherit the hidden-console guard", () => {
     "build",
     "entry.ts",
   ]);
+  expect(testProcessWindowPolicy.withChildWindowGuard([process.execPath, "-e", "console.log(1)"])).toEqual([
+    process.execPath,
+    "-e",
+    "console.log(1)",
+  ]);
 });
 
 test("test sources cannot spawn Node child processes without an explicit hidden-console option", () => {

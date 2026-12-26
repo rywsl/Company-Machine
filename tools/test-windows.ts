@@ -11,6 +11,11 @@ function isBunExecutable(value: unknown): boolean {
 }
 
 function shouldPreloadChildGuard(argv: string[]): boolean {
+  // Inline evaluators are also used by the local supervisor as a control
+  // process. They already set windowsHide themselves, and adding a preload
+  // here changes their startup timing and can make short-lived jobs miss
+  // their deadline.
+  if (argv.includes("-e") || argv.includes("--eval")) return false;
   const command = argv.slice(1).find((value) => !value.startsWith("-"));
   // Bun's package-management and build commands have their own argument
   // parser. A preload placed before these commands is treated as a script
