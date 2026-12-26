@@ -48,6 +48,13 @@ export type DesktopBinding = {
 export type DesktopRuntimeFactory = (binding:DesktopBinding) => import("./perception-runtime").PerceptionRuntime;
 
 type Pipe = { send: DesktopCommand; close(): Promise<void>; exited: Promise<unknown> };
+export type RuntimeLifecycleDetails = {
+  configurationRef?: string;
+  releaseId?: string;
+  incidentId?: string;
+  reason?: string;
+};
+type RuntimeLifecycleHook = (type: "start" | "ready" | "degrade" | "stop" | "stopped", details?: RuntimeLifecycleDetails) => Promise<unknown>;
 
 export function startCrossDesk(executable:string): Pipe {
   const env: Record<string,string> = {};
@@ -157,8 +164,17 @@ export class LocalDesktop {
   private capture?:Promise<DesktopFrame>;
   private until = 0;
   private readonly changeListeners = new Set<()=>void>();
+  private runtimeLifecycleHook?: RuntimeLifecycleHook;
+  private runtimeLifecycleStarted = false;
   constructor(private release: Pick<CrossDeskRelease,"enable"|"disable">,
     private launch = startCrossDesk, private clock: Clock = new SystemClock()) {}
+
+  /** Attach the Machine supervisor after the host has been constructed. The
+   * hook is optional so legacy desktops without a declared runtime lifecycle
+   * retain their existing behavior. */
+  setRuntimeLifecycleHook(hook?: RuntimeLifecycleHook) {
+    this.runtimeLifecycleHook = hook;
+  }
 
   bindRuntime(factory:DesktopRuntimeFactory) {
     return factory(this.applicationBinding());
@@ -303,18 +319,29 @@ export class LocalDesktop {
   }
 
   private async start(generation:string) {
-    const path = await this.release.enable();
-    if (this.generation !== generation) throw unavailable();
-    const pipe = this.pipe = this.launch(path);
-    void pipe.exited.finally(() => { if (this.pipe === pipe) void this.disable(true); });
-    const bound = await pipe.send("bind",{protocol:crossDeskProtocol,human:true,agent:this.agentAllowed});
-    if (this.pipe !== pipe || bound.epoch !== 1) throw unavailable();
-    this.epoch = 1;
-    this.seq = 0;
-    this.mode = "watch";
-    await this.frame();
-    if (this.pipe !== pipe) throw unavailable();
-    this.changed();
+    this.runtimeLifecycleStarted = Boolean(this.runtimeLifecycleHook);
+    try {
+      if (this.runtimeLifecycleHook) await this.runtimeLifecycleHook("start");
+      const path = await this.release.enable();
+      if (this.generation !== generation) throw unavailable();
+      const pipe = this.pipe = this.launch(path);
+      void pipe.exited.finally(() => { if (this.pipe === pipe) void this.disable(true); });
+      const bound = await pipe.send("bind",{protocol:crossDeskProtocol,human:true,agent:this.agentAllowed});
+      if (this.pipe !== pipe || bound.epoch !== 1) throw unavailable();
+      this.epoch = 1;
+      this.seq = 0;
+      this.mode = "watch";
+      await this.frame();
+      if (this.pipe !== pipe) throw unavailable();
+      if (this.runtimeLifecycleStarted && this.runtimeLifecycleHook) await this.runtimeLifecycleHook("ready");
+      this.changed();
+    } catch (error) {
+      if (this.runtimeLifecycleStarted && this.runtimeLifecycleHook) {
+        await this.runtimeLifecycleHook("degrade", { reason: error instanceof Error ? error.message : "CrossDesk startup failed" }).catch(() => undefined);
+      }
+      this.runtimeLifecycleStarted = false;
+      throw error;
+    }
   }
 
   async disable(failed = false) {
@@ -331,6 +358,11 @@ export class LocalDesktop {
     this.release.disable();
     this.changed();
     await pipe?.close();
+    if (this.runtimeLifecycleStarted && this.runtimeLifecycleHook) {
+      await this.runtimeLifecycleHook("stop").catch(() => undefined);
+      await this.runtimeLifecycleHook("stopped").catch(() => undefined);
+    }
+    this.runtimeLifecycleStarted = false;
   }
 
   private serial<T>(work:()=>Promise<T>):Promise<T> {

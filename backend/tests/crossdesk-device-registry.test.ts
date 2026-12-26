@@ -49,7 +49,7 @@ test("device HTTP registration consumes a one-time token without pre-authenticat
     const registered=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/register",{method:"POST",body:JSON.stringify({token:invite.token,platform:"linux",arch:"x64"}),headers:{"content-type":"application/json"}}),registry,false);
     expect(registered.status).toBe(201);
     const registeredBody=await registered.json() as {deviceId:string;authToken:string};
-    expect(registeredBody.authToken).toEqual(expect.any(String));
+    expect(typeof registeredBody.authToken).toBe("string");
     const heartbeat=await handleCrossDeskDeviceApi(new Request("http://localhost/api/v1/crossdesk/devices/heartbeat",{method:"POST",body:JSON.stringify({deviceId:registeredBody.deviceId,authToken:registeredBody.authToken}),headers:{"content-type":"application/json"}}),registry,false);
     expect(heartbeat.status).toBe(200);
     expect(await heartbeat.json()).not.toHaveProperty("authToken");
@@ -99,6 +99,20 @@ test("desktop projections use a renewable lease and deterministic conflict owner
     expect(registry.listDesktopRelayRegistrations("cluster-a").map(item=>item.deviceId)).toEqual([winner.deviceId]);
     clock.advance(31);
     expect(registry.listDesktopRelayRegistrations("cluster-a")).toEqual([]);
+  } finally { registry.close(); }
+});
+
+test("desktop projection lease starts from the registration call even with an older frame timestamp",()=>{
+  const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
+  const registry=new CrossDeskDeviceRegistry(":memory:",clock);
+  try {
+    const registration=registry.register(registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-26T01:00:00Z"}).token,{platform:"linux",arch:"x64"});
+    const projection=registry.upsertDesktopProjection(registration.device.deviceId,{
+      nodeId:"node",machineId:"machine",surfaceId:"desktop",title:"Desktop",platform:"linux",
+      endpoint:"https://node.example.invalid/relay",token:"relay",lastSeen:"2026-12-25T23:00:00Z",
+    });
+    expect(projection.leaseExpiresAt).toBe("2026-12-26T00:00:30.000Z");
+    expect(registry.listDesktopRelayRegistrations("cluster-a")).toHaveLength(1);
   } finally { registry.close(); }
 });
 

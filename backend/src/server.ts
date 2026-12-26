@@ -64,6 +64,7 @@ import { matchVerifiedStructure, type UiExperienceHooks, type UiExperienceMatche
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf, Warehouse } from "./legacy/warehouse";
 import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type BusinessSystem, type Event, type HarnessProfile, type OperatorSignalKind, type OperatorSignalSeverity, type ProjectUpdate, type TalkMessage } from "./models";
 import { isMachineProducerProof } from "./machine-provenance";
+import { configurationTaskRef } from "./machine-lifecycle-contract";
 import type { RuntimeHealth } from "../runtime/podman";
 import { selectedContainerProvider } from "../runtime/selected";
 import { LocalSecretProvider, ProviderError, SqliteStateProvider, type StorageProviders } from "./storage";
@@ -591,6 +592,18 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (!("open" in runtime)) throw new FactoryError("MACHINE_RUNTIME_UNAVAILABLE","当前环境缺少 Machine 容器运行时");
     return runtime as ContainerProvider;
   }});
+  desktop.setRuntimeLifecycleHook(async (type, details) => {
+    const machineId = process.env.MAO_DESKTOP_MACHINE_ID;
+    if (!machineId) return;
+    const lifecycle = await machineWeb.development.get(machineId);
+    const runtime = lifecycle?.state.runtimeLifecycle;
+    if (!runtime || runtime.kind !== "desktop") return;
+    const configurationRef = details?.configurationRef ?? runtime.configurationRef
+      ?? (lifecycle.state.configurationTask && configurationTaskRef(lifecycle.state.configurationTask));
+    if (type === "ready" && !configurationRef) throw new Error("desktop runtime lifecycle has no configuration reference");
+    return machineWeb.development.transitionRuntimeLifecycle(machineId, type,
+      type === "ready" ? { ...details, configurationRef } : details);
+  });
   let provider = runtimeProvider(runtime);
   if (process.env.NODE_ENV !== "test") {
     for (const profile of store.listHarnessProfiles()) {

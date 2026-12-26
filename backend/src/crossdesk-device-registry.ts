@@ -162,7 +162,7 @@ export class CrossDeskDeviceRegistry {
       ON CONFLICT(device_id) DO UPDATE SET cluster_id=excluded.cluster_id,node_id=excluded.node_id,
       machine_id=excluded.machine_id,surface_id=excluded.surface_id,title=excluded.title,platform=excluded.platform,
       endpoint=excluded.endpoint,relay_token=excluded.relay_token,status='active',last_seen=excluded.last_seen,updated_at=excluded.updated_at,lease_expires_at=excluded.lease_expires_at`)
-      .run(device.deviceId,device.clusterId,input.nodeId,input.machineId,input.surfaceId,input.title,input.platform,endpoint.href,input.token,lastSeen,now,new Date(Date.parse(lastSeen)+30_000).toISOString());
+      .run(device.deviceId,device.clusterId,input.nodeId,input.machineId,input.surfaceId,input.title,input.platform,endpoint.href,input.token,lastSeen,now,new Date(this.clock.now().getTime()+30_000).toISOString());
     return this.getDesktopProjection(deviceId)!;
   }
   getDesktopProjection(deviceId:string):CrossDeskDesktopProjection|undefined {

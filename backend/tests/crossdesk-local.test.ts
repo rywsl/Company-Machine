@@ -69,6 +69,45 @@ test("desktop installation is opt-in, coalesced, pinned to the platform and canc
   } finally { release.disable(); await service.stop(true); rmSync(root,{force:true,recursive:true}); }
 });
 
+test("desktop lifecycle hook follows CrossDesk enable and disable", async () => {
+  const events: string[] = [];
+  let closed = 0;
+  const desktop = new LocalDesktop({enable: async () => "signed", disable() {}}, () => ({
+    send: async (op, args) => {
+      if (op === "bind") return {ok:true, epoch:1};
+      if (op === "capture") return {ok:true, epoch:1, width:1, height:1, pixels:"AQIDBA==", frame:1, format:"bgrx32"};
+      throw new Error(`unexpected ${op} ${JSON.stringify(args)}`);
+    },
+    exited: new Promise(() => {}),
+    close: async () => { closed++; },
+  }));
+  desktop.setRuntimeLifecycleHook(async (type) => { events.push(type); });
+  try {
+    await desktop.enable();
+    expect(desktop.status()).toBe("watch");
+    await desktop.disable();
+    expect(events).toEqual(["start", "ready", "stop", "stopped"]);
+    expect(closed).toBe(1);
+  } finally { await desktop.disable(); }
+});
+
+test("desktop lifecycle hook degrades when CrossDesk startup fails", async () => {
+  const events: string[] = [];
+  const desktop = new LocalDesktop({enable: async () => "signed", disable() {}}, () => ({
+    send: async (op) => {
+      if (op === "bind") return {ok:false, epoch:0};
+      throw new Error(`unexpected ${op}`);
+    },
+    exited: new Promise(() => {}),
+    close: async () => {},
+  }));
+  desktop.setRuntimeLifecycleHook(async (type) => { events.push(type); });
+  await expect(desktop.enable()).rejects.toHaveProperty("code", "CROSSDESK_UNAVAILABLE");
+  expect(events).toEqual(["start", "degrade"]);
+  expect(desktop.status()).toBe("failed");
+  await desktop.disable();
+});
+
 test("a desktop-only workbench streams a real frame format, gates input on source confirmation and pauses on viewer loss", async () => {
   const clock = new FakeClock();
   let epoch=1,frame=0,launches=0,closed=0;

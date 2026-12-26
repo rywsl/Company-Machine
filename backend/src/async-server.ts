@@ -61,6 +61,7 @@ import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactor
 import type { AsyncStorageProviders } from "./storage-factory";
 import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type Event, type ForemanEnvelope, type HarnessProfile, type TalkMessage } from "./models";
 import { isMachineProducerProof } from "./machine-provenance";
+import { configurationTaskRef } from "./machine-lifecycle-contract";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness } from "./harness";
 import { harnessConfigurationProfileId, harnessProfileDirectory, operatorBindingRequestFailure, operatorBindingView, operatorConfigurationImpact, operatorConfigurationState, operatorConfigurationTasks, operatorContainerNetwork, operatorProfileImpact, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
 import { modelCredentialEndpoint, operatorCredentialChange, operatorCredentialKey } from "./operator-credential-delegation";
@@ -490,6 +491,19 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   });
   const machineWeb = storePromise.then(store => new MachineWebPlatform({authority:async()=> (await management.start()).ledger,root:asyncRoot,store,blob:storage.blob,
     env:options.env,provider:() => runtime}));
+  desktop.setRuntimeLifecycleHook(async (type, details) => {
+    const web = await machineWeb;
+    const machineId = (options.env ?? process.env).MAO_DESKTOP_MACHINE_ID;
+    if (!machineId) return;
+    const lifecycle = await web.development.get(machineId);
+    const runtime = lifecycle?.state.runtimeLifecycle;
+    if (!runtime || runtime.kind !== "desktop") return;
+    const configurationRef = details?.configurationRef ?? runtime.configurationRef
+      ?? (lifecycle.state.configurationTask && configurationTaskRef(lifecycle.state.configurationTask));
+    if (type === "ready" && !configurationRef) throw new Error("desktop runtime lifecycle has no configuration reference");
+    return web.development.transitionRuntimeLifecycle(machineId, type,
+      type === "ready" ? { ...details, configurationRef } : details);
+  });
   // The legacy repositories share the same provider pool as the business
   // store.  Initialize them after the business schema has completed so that
   // startup never races two independent schema writers on one connection
