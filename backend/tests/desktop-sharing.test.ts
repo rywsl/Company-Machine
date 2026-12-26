@@ -2,6 +2,9 @@ import { expect, test } from "bun:test";
 import { DesktopSharingHub, RemoteDesktop, remoteDesktopHttpCall } from "../src/desktop-sharing";
 import type { BrowserInput } from "../src/managed-browser";
 import type { DesktopControl, DesktopFrame, DesktopTab } from "../src/crossdesk-local";
+import { WorkbenchViewer } from "../src/browser-socket";
+import type { ManagedBrowser } from "../src/managed-browser";
+import type { BrowserAuthorizations } from "../src/browser-authorization";
 
 function fake(id:string):DesktopControl {
   let mode="watch", token:string|undefined, frame=0, listener=()=>{};
@@ -87,4 +90,20 @@ test("hub can register a remote desktop without connecting before it is enabled"
     token:"short-lived",platform:"darwin",title:"macOS"});
   expect(remote.status()).toBe("off");
   expect(hub.list().map(item=>[item.id,item.nodeId,item.machineId])).toEqual([["node-a","A","machine.mac"]]);
+});
+
+test("workbench state publishes all shared desktop tabs while keeping the viewer read-only",async()=>{
+  const hub=new DesktopSharingHub();
+  hub.add({id:"win",desktop:fake("win")});
+  hub.add({id:"mac",desktop:fake("mac")});
+  const states:any[]=[];
+  const chrome={status:()=>({enabled:false,state:"disabled"})} as ManagedBrowser;
+  const viewer=new WorkbenchViewer(chrome,{} as BrowserAuthorizations,async()=>new Response(null,{status:404}),()=>{},
+    {now:()=>new Date(),monotonic:()=>Date.now()/1000} as any,()=>true,undefined,hub);
+  viewer.open({data:{viewer},send(data){if(typeof data==="string")states.push(JSON.parse(data));return 1;},close(){},getBufferedAmount:()=>0});
+  viewer.receive(JSON.stringify({type:"watch",workspace:true}));
+  await new Promise(resolve=>setTimeout(resolve,10));
+  const tabs=states.find(item=>item.type==="state")?.workspace?.tabs;
+  expect(tabs.map((item:any)=>item.id)).toEqual(["win","mac"]);
+  viewer.close();
 });
