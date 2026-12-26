@@ -7,6 +7,7 @@ export type DesktopRegistration = {
   machineId?:string;
   surfaceId?:string;
   platform?:string;
+  endpoint?:string;
   desktop:DesktopControl;
 };
 export type RemoteDesktopRegistration = Omit<DesktopRegistration,"desktop"> & {
@@ -31,7 +32,16 @@ export class DesktopSharingHub implements DesktopControl {
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(registration.id)) throw new Error("桌面登记标识无效");
     if (this.entries.has(registration.id)) throw new Error("桌面登记标识已存在");
     this.entries.set(registration.id,registration);
-    const notify = () => this.changed();
+    const notify = () => {
+      // A clustered target is disposable once its authenticated relay dies.
+      // Remove it from the workbench so an old generation cannot be selected
+      // again. Local desktops remain registered in failed state for retry.
+      if (registration.endpoint && registration.desktop.status() === "failed") {
+        void this.remove(registration.id);
+        return;
+      }
+      this.changed();
+    };
     registration.desktop.onChange(notify);
     this.unsubs.set(registration.id,notify);
     this.selected ??= registration.id;
@@ -132,8 +142,14 @@ export class DesktopSharingHub implements DesktopControl {
   input(account:string,tab:string,token:string,value:BrowserInput,current:()=>Promise<boolean>) {
     return this.select(account,tab).input(account,tab,token,value,current);
   }
-  async enable() { await Promise.all(this.list().map(({desktop})=>desktop.enable())); }
-  async disable(failed?:boolean) { await Promise.all(this.list().map(({desktop})=>desktop.disable(failed))); }
+  // A disconnected peer must not prevent the local desktop or healthy peers
+  // from becoming available in a clustered MAO workbench.
+  async enable() {
+    await Promise.allSettled(this.list().map(({desktop}) => desktop.enable()));
+  }
+  async disable(failed?:boolean) {
+    await Promise.allSettled(this.list().map(({desktop}) => desktop.disable(failed)));
+  }
 }
 
 export type RemoteDesktopCall = (request:Record<string,unknown>)=>Promise<Record<string,unknown>>;
