@@ -8,6 +8,17 @@ export type ClosedLoopProofOptions = {
   decisionRelation?: string;
   responsibilityKeyColumns?: number[];
   decisionKeyColumns?: number[];
+  /**
+   * Optional columns that identify the same business case in each output
+   * relation. The uniqueness columns above only prove that each relation is
+   * internally deterministic and are not assumed to have the same meaning.
+   * Supplying one coverage mapping requires the other and proves exact key
+   * set equality across responsibility and decision rows.
+   */
+  responsibilityCoverageKeyColumns?: number[];
+  decisionCoverageKeyColumns?: number[];
+  /** Require an explicit cross-relation case-key mapping instead of count-only coverage. */
+  requireCoverageKeys?: boolean;
   decisionActionColumn?: number;
   decisionStageColumn?: number;
   decisionDeadlineColumn?: number;
@@ -35,6 +46,26 @@ const keyOf = (row: Row, columns: number[]) => JSON.stringify(columns.map(index 
 const validColumns = (columns: number[]) => Array.isArray(columns) && columns.length > 0
   && columns.every(index => Number.isSafeInteger(index) && index >= 0);
 
+function coverageKeys(rows: Row[], columns: number[], relation: string, add: (code: string, status: ProofObligation["status"], message: string, relation?: string) => void): Set<string> | undefined {
+  if (!validColumns(columns)) {
+    add("MRL-PROOF-COVERAGE-KEY-INVALID", "failed", "coverage key columns must be non-empty non-negative integers", relation);
+    return undefined;
+  }
+  const keys = new Set<string>();
+  for (const row of rows) {
+    if (columns.some(index => index >= row.length)) {
+      add("MRL-PROOF-COVERAGE-KEY-INVALID", "failed", "coverage key column is outside the derived row", relation);
+      return undefined;
+    }
+    const key = keyOf(row, columns);
+    if (keys.has(key)) {
+      add("MRL-PROOF-COVERAGE-KEY-DUPLICATE", "failed", `multiple rows share coverage case key ${key}`, relation);
+    }
+    keys.add(key);
+  }
+  return keys;
+}
+
 /**
  * Run the small, executable proof kernel used for responsibility policies.
  * RuleProgram already proves parsing, typing, ownership and stratification.
@@ -47,6 +78,8 @@ export function proveClosedLoop(program: RuleProgram, facts: Record<string, Row[
   const decisionRelation = options.decisionRelation ?? "candidate";
   const keyColumns = options.responsibilityKeyColumns ?? [2];
   const decisionKeyColumns = options.decisionKeyColumns ?? [1];
+  const responsibilityCoverageKeyColumns = options.responsibilityCoverageKeyColumns;
+  const decisionCoverageKeyColumns = options.decisionCoverageKeyColumns;
   const actionColumn = options.decisionActionColumn ?? 0;
   const stageColumn = options.decisionStageColumn ?? 1;
   const deadlineColumn = options.decisionDeadlineColumn ?? 2;
@@ -61,6 +94,14 @@ export function proveClosedLoop(program: RuleProgram, facts: Record<string, Row[
   // the same JSON key, allowing an ambiguous policy to appear unique.
   if (!validColumns(keyColumns)) add("MRL-PROOF-KEY-INVALID", "failed", "responsibility key columns must be non-empty non-negative integers", responsibilityRelation);
   if (!validColumns(decisionKeyColumns)) add("MRL-PROOF-KEY-INVALID", "failed", "decision key columns must be non-empty non-negative integers", decisionRelation);
+  const hasResponsibilityCoverageKeys = responsibilityCoverageKeyColumns !== undefined;
+  const hasDecisionCoverageKeys = decisionCoverageKeyColumns !== undefined;
+  if (hasResponsibilityCoverageKeys !== hasDecisionCoverageKeys) {
+    add("MRL-PROOF-COVERAGE-KEY-INVALID", "failed", "responsibility and decision coverage key columns must be supplied together", "coverage");
+  }
+  if (options.requireCoverageKeys && !hasResponsibilityCoverageKeys) {
+    add("MRL-PROOF-COVERAGE-KEY-UNVERIFIED", "failed", "an explicit cross-relation coverage key mapping is required", "coverage");
+  }
   for (const [name, index] of [[decisionRelation, actionColumn], [decisionRelation, stageColumn], [decisionRelation, deadlineColumn]] as const) {
     if (!Number.isSafeInteger(index) || index < 0) add("MRL-PROOF-KEY-INVALID", "failed", `${name} decision columns must be non-negative integers`, name);
   }
@@ -142,6 +183,24 @@ export function proveClosedLoop(program: RuleProgram, facts: Record<string, Row[
     }
     if (!options.allowUnbalanced && responsibilities.length !== decisions.length) {
       add("MRL-PROOF-COVERAGE", "failed", `responsibility rows (${responsibilities.length}) and decision rows (${decisions.length}) are not balanced`);
+    }
+    if (hasResponsibilityCoverageKeys && hasDecisionCoverageKeys && responsibilityCoverageKeyColumns && decisionCoverageKeyColumns) {
+      const responsibilityCoverage = coverageKeys(responsibilities, responsibilityCoverageKeyColumns, responsibilityRelation, add);
+      const decisionCoverage = coverageKeys(decisions, decisionCoverageKeyColumns, decisionRelation, add);
+      if (responsibilityCoverage && decisionCoverage) {
+        const missingDecisions = [...responsibilityCoverage].filter(key => !decisionCoverage.has(key));
+        const missingResponsibilities = [...decisionCoverage].filter(key => !responsibilityCoverage.has(key));
+        if (missingDecisions.length || missingResponsibilities.length) {
+          add(
+            "MRL-PROOF-COVERAGE-KEY-MISMATCH",
+            "failed",
+            `responsibility and decision case keys differ (missing decisions: ${missingDecisions.length}, missing responsibilities: ${missingResponsibilities.length})`,
+            "coverage",
+          );
+        } else {
+          add("MRL-PROOF-COVERAGE-KEYS", "proved", `${responsibilityCoverage.size} case key(s) match across responsibility and decision relations`, "coverage");
+        }
+      }
     }
     if (decisions.length && !obligations.some(item => item.status === "failed" && item.relation === decisionRelation)) {
       add("MRL-PROOF-DECISION-COVERAGE", "proved", `${decisions.length} decision row(s) have finite next steps`, decisionRelation);

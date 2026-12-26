@@ -1337,6 +1337,11 @@ set until its soundness and elaboration stages are accepted.
 | MRL-FACT | 运行期 | 宿主提供的事实不符合关系声明 | 关系未声明或不是 `@input`；列数不对；值不能规范化为列类型（包括超出 int64、非有限 float） |
 | MRL-PROOF-EVALUATION | 运行期证明 | 闭环证明求值失败 | 证明所用规则程序超出预算或产生其他求值错误 |
 | MRL-PROOF-KEY-INVALID | 运行期证明 | 闭环证明键或列索引无效 | 责任或决策关系的身份列为空、为负数、超出派生行，或动作、阶段、期限列越界 |
+| MRL-PROOF-COVERAGE-KEY-INVALID | 运行期证明 | 跨关系案件键配置无效 | 责任和决策覆盖键没有成对提供，列为空、为负数或超出对应派生行 |
+| MRL-PROOF-COVERAGE-KEY-UNVERIFIED | 运行期证明 | 跨关系案件覆盖未验证 | 要求显式案件键时没有提供责任与决策两侧的覆盖键映射 |
+| MRL-PROOF-COVERAGE-KEY-DUPLICATE | 运行期证明 | 跨关系案件键重复 | 同一关系中多个责任或决策行使用相同的显式案件键 |
+| MRL-PROOF-COVERAGE-KEY-MISMATCH | 运行期证明 | 跨关系案件键不匹配 | 责任关系和决策关系的案件键集合不同，即使两侧行数相同也失败 |
+| MRL-PROOF-COVERAGE-KEYS | 运行期证明 | 跨关系案件覆盖证明通过 | 显式配置的责任和决策案件键集合完全相同 |
 | MRL-PROOF-WARNINGS | 运行期证明 | 证明前仍有静态警告 | 默认拒绝带有未处理静态警告的证明程序 |
 | MRL-PROOF-RELATION-MISSING | 运行期证明 | 闭环证明缺少必需关系 | 未声明责任关系或下一步决策关系 |
 | MRL-PROOF-OUTPUT-MUTABLE | 运行期证明 | 证明输出关系不是闭合派生关系 | 责任或决策关系不能是 `@input` 或 `@open` |
