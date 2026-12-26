@@ -192,9 +192,23 @@ test("cluster desktop leases expire without allowing a stale token to reacquire"
     const registration=registry.register(registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-26T01:00:00Z"}).token,{platform:"win32",arch:"x64"});
     registry.upsertDesktopProjection(registration.device.deviceId,{nodeId:"node",machineId:"machine",surfaceId:"surface",title:"Desktop",platform:"win32",endpoint:"https://node.example.invalid/relay",token:"relay"});
     const first=registry.acquireDesktopLease(registration.device.deviceId,{machineId:"machine",surfaceId:"surface",holderId:"agent",ttlMs:1_000});
-    clock.advance(1_001);
+    clock.advance(1.001);
     const next=registry.acquireDesktopLease(registration.device.deviceId,{machineId:"machine",surfaceId:"surface",holderId:"human"});
     expect(next.lease.holderId).toBe("human");
     expect(()=>registry.releaseDesktopLease(registration.device.deviceId,{machineId:"machine",surfaceId:"surface",holderId:"agent",epoch:first.lease.epoch,token:first.token})).toThrow("失效");
+  } finally { registry.close(); }
+});
+
+test("cluster desktop leases require an active projection and disappear when the projection is removed",()=>{
+  const registry=new CrossDeskDeviceRegistry(":memory:");
+  try {
+    const registration=registry.register(registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-27T00:00:00Z"}).token,{platform:"linux",arch:"x64"});
+    expect(()=>registry.acquireDesktopLease(registration.device.deviceId,{machineId:"machine",surfaceId:"surface",holderId:"agent"}))
+      .toThrow("投影");
+    registry.upsertDesktopProjection(registration.device.deviceId,{nodeId:"node",machineId:"machine",surfaceId:"surface",title:"Desktop",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay"});
+    const lease=registry.acquireDesktopLease(registration.device.deviceId,{machineId:"machine",surfaceId:"surface",holderId:"agent"});
+    registry.removeDesktopProjection(registration.device.deviceId);
+    expect(()=>registry.renewDesktopLease(registration.device.deviceId,{machineId:"machine",surfaceId:"surface",holderId:"agent",epoch:lease.lease.epoch,token:lease.token}))
+      .toThrow("投影");
   } finally { registry.close(); }
 });
