@@ -1391,7 +1391,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         || foremanMailboxConstitutionInbox(request) !== undefined);
     const principal: AuthPrincipal | undefined = trustedMailbox ? { role: "admin", scoped: false } : authenticateRequest(request);
     const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
-    const crossdeskRegistration = request.method === "POST" && /\/crossdesk\/devices\/register$/.test(url.pathname);
+    // Device bootstrap and authenticated self-projection calls intentionally
+    // bypass the normal MAO Bearer guard. The handler authenticates these
+    // requests with the one-time registration token or the device auth token.
+    const crossdeskRegistration = request.method === "POST" && /\/crossdesk\/devices\/(?:register|heartbeat|projection\/self(?:\/revoke)?)$/.test(url.pathname);
     if (url.pathname.startsWith("/api/") && !publicIngress && !crossdeskRegistration && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
     if (a2aAdminRoute(url.pathname)) return a2aAdmin(request, a2a, !foremanMailboxRequests.has(request) && principal?.role === "admin");
     if (managementPath.test(new URL(request.url).pathname)) return management.admin(request, !foremanMailboxRequests.has(request) && principal?.role === "admin");

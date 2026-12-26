@@ -997,7 +997,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const mailboxRequest = Boolean(mailboxTransaction) || mailboxRequests.delete(request);
         const principal: AuthPrincipal | undefined = mailboxRequest ? { role: "admin", scoped: false } : authenticateRequest(request);
         const publicIngress = method === "POST" && url.pathname.startsWith("/api/async/in/");
-        const crossdeskRegistration = method === "POST" && /\/crossdesk\/devices\/register$/.test(url.pathname);
+        // Device bootstrap and authenticated self-projection calls intentionally
+        // bypass the normal MAO Bearer guard. The handler authenticates these
+        // requests with the one-time registration token or the device auth token.
+        const crossdeskRegistration = method === "POST" && /\/crossdesk\/devices\/(?:register|heartbeat|projection\/self(?:\/revoke)?)$/.test(url.pathname);
         if (method === "GET" && url.pathname === "/healthz") {
           const health = releaseHealth();
           return response(health, health.ok ? 200 : 503);
