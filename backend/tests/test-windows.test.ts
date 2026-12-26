@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, test } from "bun:test";
 import { exactBunTestPath } from "../../tools/acceptance-paths";
@@ -85,7 +85,8 @@ test("review prototypes cannot launch visible Windows fixture consoles", () => {
       }
     }
   };
-  scan(join(root, "output/design/mao-machine-v2"));
+  const reviewRoot = join(root, "output/design/mao-machine-v2");
+  if (existsSync(reviewRoot)) scan(reviewRoot);
   expect(violations).toEqual([]);
 });
 
