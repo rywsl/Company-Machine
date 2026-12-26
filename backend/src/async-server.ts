@@ -3,6 +3,7 @@ import { DesktopSharingHub, type RemoteDesktopRegistration } from "./desktop-sha
 import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 import { crossDeskDeviceApiPath, handleCrossDeskDeviceApi } from "./crossdesk-device-http";
 import { hostRelease } from "./crossdesk-release";
+import { CrossDeskDeviceLease, crossDeskDeviceHeartbeat, type CrossDeskDeviceRegistration } from "./crossdesk-device-lease";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
 import { readOperatorPrograms } from "./operator-program";
@@ -340,6 +341,8 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveR
   /** Refresh interval for the live desktop projection source. */
   desktopProjectionRefreshMs?: number;
   crossdeskDevices?: CrossDeskDeviceRegistry;
+  /** Host-side registration receipt returned by CrossDesk device bootstrap. */
+  crossdeskDeviceRegistration?: CrossDeskDeviceRegistration;
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
   stopArchiveRun?: (runId: string) => Promise<void>;
   dispatchers?: AsyncDispatchers;
@@ -437,6 +440,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const ownsCrossdeskDevices = !options.crossdeskDevices;
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const desktop = new LocalDesktop(hostRelease(asyncRoot,env));
+  if (options.crossdeskDeviceRegistration) {
+    const registration = options.crossdeskDeviceRegistration;
+    desktop.setDeviceLease(new CrossDeskDeviceLease({
+      deviceId: registration.deviceId,
+      authToken: registration.authToken,
+      intervalMs: registration.intervalMs,
+      heartbeat: crossDeskDeviceHeartbeat(registration.endpoint, registration.deviceId, registration.authToken),
+    }));
+  }
   const desktopHub = new DesktopSharingHub();
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);

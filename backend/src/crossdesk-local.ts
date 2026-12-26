@@ -55,6 +55,7 @@ export type RuntimeLifecycleDetails = {
   reason?: string;
 };
 type RuntimeLifecycleHook = (type: "start" | "ready" | "degrade" | "stop" | "stopped", details?: RuntimeLifecycleDetails) => Promise<unknown>;
+type DeviceLease = Pick<import("./crossdesk-device-lease").CrossDeskDeviceLease, "start" | "stop">;
 
 export function startCrossDesk(executable:string): Pipe {
   const env: Record<string,string> = {};
@@ -166,6 +167,7 @@ export class LocalDesktop {
   private readonly changeListeners = new Set<()=>void>();
   private runtimeLifecycleHook?: RuntimeLifecycleHook;
   private runtimeLifecycleStarted = false;
+  private deviceLease?: DeviceLease;
   constructor(private release: Pick<CrossDeskRelease,"enable"|"disable">,
     private launch = startCrossDesk, private clock: Clock = new SystemClock()) {}
 
@@ -174,6 +176,13 @@ export class LocalDesktop {
    * retain their existing behavior. */
   setRuntimeLifecycleHook(hook?: RuntimeLifecycleHook) {
     this.runtimeLifecycleHook = hook;
+  }
+
+  /** Attach a host-held CrossDesk device lease. It follows the desktop
+   * enable/disable lifecycle and is never started while the desktop is off. */
+  setDeviceLease(lease?: DeviceLease) {
+    this.deviceLease?.stop();
+    this.deviceLease = lease;
   }
 
   bindRuntime(factory:DesktopRuntimeFactory) {
@@ -333,6 +342,7 @@ export class LocalDesktop {
       this.mode = "watch";
       await this.frame();
       if (this.pipe !== pipe) throw unavailable();
+      await this.deviceLease?.start();
       if (this.runtimeLifecycleStarted && this.runtimeLifecycleHook) await this.runtimeLifecycleHook("ready");
       this.changed();
     } catch (error) {
@@ -355,6 +365,7 @@ export class LocalDesktop {
     this.connecting = undefined;
     this.capture = undefined;
     clearInterval(this.pulse);
+    this.deviceLease?.stop();
     this.release.disable();
     this.changed();
     await pipe?.close();

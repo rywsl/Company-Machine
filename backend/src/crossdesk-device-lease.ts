@@ -1,0 +1,129 @@
+import { FactoryError } from "./legacy/errors";
+
+export type CrossDeskDeviceHeartbeatResult = { status?: string; [key: string]: unknown };
+export type CrossDeskDeviceRegistration = {
+  endpoint: string;
+  deviceId: string;
+  authToken: string;
+  intervalMs?: number;
+};
+export type CrossDeskDeviceLeaseOptions = {
+  deviceId: string;
+  authToken: string;
+  heartbeat: () => Promise<CrossDeskDeviceHeartbeatResult | unknown>;
+  intervalMs?: number;
+  onError?: (error: unknown) => void;
+};
+
+export function crossDeskDeviceHeartbeat(endpoint: string, deviceId: string, authToken: string,
+  fetcher: typeof fetch = fetch): () => Promise<CrossDeskDeviceHeartbeatResult> {
+  const url = new URL(endpoint);
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
+    || (url.hostname !== "localhost" && url.hostname !== "127.0.0.1" && url.hostname !== "[::1]" && url.protocol !== "https:")) {
+    throw new FactoryError("CROSSDESK_DEVICE_INVALID", "CrossDesk 心跳地址必须为 HTTPS 或本机回环 HTTP");
+  }
+  if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(deviceId) || typeof authToken !== "string" || authToken.length < 16) {
+    throw new FactoryError("CROSSDESK_DEVICE_INVALID", "CrossDesk 心跳凭据无效");
+  }
+  return async () => {
+    const response = await fetcher(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ deviceId, authToken }),
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    });
+    const body = await response.json().catch(() => undefined);
+    if (!response.ok || !body || typeof body !== "object" || Array.isArray(body)) {
+      throw new FactoryError(response.status === 404 || response.status === 409
+        ? "CROSSDESK_DEVICE_NOT_FOUND" : "CROSSDESK_DEVICE_HEARTBEAT_FAILED", "CrossDesk 设备心跳失败");
+    }
+    const result = body as CrossDeskDeviceHeartbeatResult;
+    // The registry contract returns an explicit lifecycle status. A successful
+    // HTTP response without that status is malformed and must not keep a lease
+    // alive by accident.
+    if (result.status !== "active") {
+      throw new FactoryError(result.status === "revoked"
+        ? "CROSSDESK_DEVICE_NOT_FOUND" : "CROSSDESK_DEVICE_HEARTBEAT_FAILED", "CrossDesk 设备心跳状态无效");
+    }
+    return result;
+  };
+}
+
+/**
+ * Keeps a registered CrossDesk device projection alive while the local desktop
+ * runtime is enabled. The registration token remains in the host process and
+ * is never written to the public desktop projection. Transport failures are
+ * retried on the next pulse. A revoked device stops the lease permanently.
+ */
+export class CrossDeskDeviceLease {
+  readonly deviceId: string;
+  private readonly authToken: string;
+  private readonly heartbeat: CrossDeskDeviceLeaseOptions["heartbeat"];
+  private readonly intervalMs: number;
+  private readonly onError?: (error: unknown) => void;
+  private timer?: ReturnType<typeof setInterval>;
+  private running = false;
+  private inFlight = false;
+
+  constructor(options: CrossDeskDeviceLeaseOptions) {
+    if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(options.deviceId)) {
+      throw new FactoryError("CROSSDESK_DEVICE_INVALID", "CrossDesk 设备标识无效");
+    }
+    if (typeof options.authToken !== "string" || options.authToken.length < 16) {
+      throw new FactoryError("CROSSDESK_DEVICE_INVALID", "CrossDesk 设备令牌无效");
+    }
+    if (typeof options.heartbeat !== "function") {
+      throw new FactoryError("CROSSDESK_DEVICE_INVALID", "CrossDesk 心跳传输不可用");
+    }
+    const intervalMs = options.intervalMs ?? 10_000;
+    if (!Number.isFinite(intervalMs) || intervalMs < 1_000 || intervalMs > 25_000) {
+      throw new FactoryError("CROSSDESK_DEVICE_INVALID", "CrossDesk 心跳间隔无效");
+    }
+    this.deviceId = options.deviceId;
+    this.authToken = options.authToken;
+    this.heartbeat = options.heartbeat;
+    this.intervalMs = Math.trunc(intervalMs);
+    this.onError = options.onError;
+  }
+
+  active() { return this.running; }
+
+  async start(): Promise<void> {
+    if (this.running) return;
+    this.running = true;
+    await this.heartbeatNow(true);
+    if (!this.running) return;
+    this.timer = setInterval(() => { void this.heartbeatNow(); }, this.intervalMs);
+    (this.timer as ReturnType<typeof setInterval> & { unref?: () => void }).unref?.();
+  }
+
+  stop(): void {
+    this.running = false;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
+  /** Public for deterministic host and acceptance tests. */
+  async heartbeatNow(initial = false): Promise<void> {
+    if (!this.running || this.inFlight) return;
+    this.inFlight = true;
+    try {
+      const result = await this.heartbeat();
+      if (result && typeof result === "object" && "status" in result
+        && (result as CrossDeskDeviceHeartbeatResult).status !== "active") {
+        this.stop();
+        throw new FactoryError("CROSSDESK_DEVICE_NOT_FOUND", "CrossDesk 设备不存在或已撤销");
+      }
+    } catch (error) {
+      if (error instanceof FactoryError && error.code === "CROSSDESK_DEVICE_NOT_FOUND") this.stop();
+      this.onError?.(error);
+      if (initial) {
+        this.stop();
+        throw error;
+      }
+    } finally {
+      this.inFlight = false;
+    }
+  }
+}

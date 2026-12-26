@@ -3,6 +3,7 @@ import { DesktopSharingHub, type RemoteDesktopRegistration } from "./desktop-sha
 import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 import { crossDeskDeviceApiPath, handleCrossDeskDeviceApi } from "./crossdesk-device-http";
 import { hostRelease } from "./crossdesk-release";
+import { CrossDeskDeviceLease, crossDeskDeviceHeartbeat, type CrossDeskDeviceRegistration } from "./crossdesk-device-lease";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
 import { recoverLocalRepairs } from "./machine-supervision";
@@ -486,6 +487,8 @@ interface BackendAppOptions {
   /** Refresh interval for the live desktop projection source. */
   desktopProjectionRefreshMs?: number;
   crossdeskDevices?: CrossDeskDeviceRegistry;
+  /** Host-side registration receipt returned by CrossDesk device bootstrap. */
+  crossdeskDeviceRegistration?: CrossDeskDeviceRegistration;
   dbPath?: string;
   legacyPath?: string;
   runtime?: RuntimeProbe | ContainerProvider;
@@ -550,6 +553,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     ownsDatabase:true,database:async()=>managementDatabase(unfencedStore),notify:id=>dispatchForemanIfConfigured(id)
   });
   const desktop = new LocalDesktop(hostRelease(storageRoot,process.env));
+  if (options.crossdeskDeviceRegistration) {
+    const registration = options.crossdeskDeviceRegistration;
+    desktop.setDeviceLease(new CrossDeskDeviceLease({
+      deviceId: registration.deviceId,
+      authToken: registration.authToken,
+      intervalMs: registration.intervalMs,
+      heartbeat: crossDeskDeviceHeartbeat(registration.endpoint, registration.deviceId, registration.authToken),
+    }));
+  }
   const desktopHub = new DesktopSharingHub();
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);

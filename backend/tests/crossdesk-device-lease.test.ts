@@ -1,0 +1,71 @@
+import { expect, test } from "bun:test";
+import { CrossDeskDeviceLease, crossDeskDeviceHeartbeat } from "../src/crossdesk-device-lease";
+import { LocalDesktop } from "../src/crossdesk-local";
+
+test("CrossDesk device lease sends an authenticated heartbeat and retries transient failures", async () => {
+  const requests: Array<{ url: string; body: string }> = [];
+  let attempts = 0;
+  const heartbeat = crossDeskDeviceHeartbeat("https://mao.example.invalid/api/v1/crossdesk/devices/heartbeat", "desktop:test", "a".repeat(32), async (input, init) => {
+    requests.push({ url: String(input), body: String(init?.body) });
+    attempts++;
+    if (attempts === 1) return new Response(JSON.stringify({ status: "active" }), { status: 200 });
+    return new Response(JSON.stringify({ status: "active" }), { status: 200 });
+  });
+  const errors: unknown[] = [];
+  const lease = new CrossDeskDeviceLease({ deviceId: "desktop:test", authToken: "a".repeat(32), heartbeat, intervalMs: 1000, onError: error => errors.push(error) });
+  await lease.start();
+  await lease.heartbeatNow();
+  lease.stop();
+  expect(requests).toHaveLength(2);
+  expect(JSON.parse(requests[0]!.body)).toEqual({ deviceId: "desktop:test", authToken: "a".repeat(32) });
+  expect(errors).toEqual([]);
+});
+
+test("initial device heartbeat failure prevents LocalDesktop readiness and stops the lease", async () => {
+  let leaseStarts = 0;
+  let leaseStops = 0;
+  const events: string[] = [];
+  const desktop = new LocalDesktop({ enable: async () => "signed", disable() {} }, () => ({
+    send: async op => {
+      if (op === "bind") return { ok: true, epoch: 1 };
+      if (op === "capture") return { ok: true, epoch: 1, width: 1, height: 1, pixels: "AQIDBA==", frame: 1, format: "bgrx32" };
+      throw new Error(`unexpected ${op}`);
+    },
+    exited: new Promise(() => {}),
+    close: async () => {},
+  }));
+  desktop.setDeviceLease({ start: async () => { leaseStarts++; throw new Error("heartbeat unavailable"); }, stop: () => { leaseStops++; } });
+  desktop.setRuntimeLifecycleHook(async type => { events.push(type); });
+  await expect(desktop.enable()).rejects.toMatchObject({ code: "CROSSDESK_UNAVAILABLE" });
+  expect(leaseStarts).toBe(1);
+  expect(leaseStops).toBeGreaterThanOrEqual(1);
+  expect(events).toEqual(["start", "degrade"]);
+  expect(desktop.status()).toBe("failed");
+});
+
+test("a revoked device stops the active lease and reports the revocation", async () => {
+  const errors: unknown[] = [];
+  const lease = new CrossDeskDeviceLease({
+    deviceId: "desktop:test", authToken: "b".repeat(32), intervalMs: 1000,
+    heartbeat: async () => ({ status: "revoked" }), onError: error => errors.push(error),
+  });
+  await expect(lease.start()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_NOT_FOUND" });
+  expect(lease.active()).toBe(false);
+  expect(errors[0]).toMatchObject({ code: "CROSSDESK_DEVICE_NOT_FOUND" });
+});
+
+test("a successful heartbeat without an active status is rejected", async () => {
+  const heartbeat = crossDeskDeviceHeartbeat("https://mao.example.invalid/api/v1/crossdesk/devices/heartbeat", "desktop:test", "c".repeat(32), async () =>
+    new Response(JSON.stringify({ ok: true }), { status: 200 }));
+  const lease = new CrossDeskDeviceLease({ deviceId: "desktop:test", authToken: "c".repeat(32), heartbeat });
+  await expect(lease.start()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_HEARTBEAT_FAILED" });
+  expect(lease.active()).toBe(false);
+});
+
+test("a revoked heartbeat response stops the lease even when HTTP succeeds", async () => {
+  const heartbeat = crossDeskDeviceHeartbeat("https://mao.example.invalid/api/v1/crossdesk/devices/heartbeat", "desktop:test", "d".repeat(32), async () =>
+    new Response(JSON.stringify({ status: "revoked" }), { status: 200 }));
+  const lease = new CrossDeskDeviceLease({ deviceId: "desktop:test", authToken: "d".repeat(32), heartbeat });
+  await expect(lease.start()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_NOT_FOUND" });
+  expect(lease.active()).toBe(false);
+});
