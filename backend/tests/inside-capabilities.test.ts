@@ -583,7 +583,10 @@ test("external application loop records CrossDesk configuration, MCP production,
       expect(await resumed.handle("capability.call",inspectApp)).toMatchObject({data:{structuredContent:{document:"doc-A"}}});
       const lifecycle=await app.lifecycle();
       const signals=lifecycle.map(item=>item.signal).filter((value): value is string=>typeof value === "string");
-      expect(signals).toEqual(expect.arrayContaining(["online","offline","managed_off","verified"]));
+       expect(signals.includes("online")).toBe(true);
+       expect(signals.includes("offline")).toBe(true);
+       expect(signals.includes("managed_off")).toBe(true);
+       expect(signals.includes("verified")).toBe(true);
       expect(lifecycle.some(item=>item.mode === "configure")).toBe(true);
       expect(lifecycle.some(item=>item.mode === "operate")).toBe(true);
       expect((await app.changes()).every(item=>item.status === "confirmed")).toBe(true);

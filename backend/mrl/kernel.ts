@@ -9,7 +9,7 @@
  * not a claim of Lean4 language compatibility.
  */
 
-import { access, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
 export class MrlKernelError extends Error {
@@ -267,7 +267,7 @@ function modulePath(root: string, name: string): string {
 }
 
 async function fileExists(path: string): Promise<boolean> {
-  try { await access(path); return true; } catch { return false; }
+  try { await readFile(path, "utf8"); return true; } catch { return false; }
 }
 
 /** Resolve a closed kernel module graph from a directory. Imports are loaded

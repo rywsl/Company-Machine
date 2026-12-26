@@ -167,7 +167,7 @@ export function dependentEqual(left: DTerm, right: DTerm): boolean {
 function typeLevel(term: DTerm, context: DependentContext, globals: DependentGlobals): 0 | 1 {
   const inferred = inferDependentType(term, context, globals);
   const normalized = normalizeDependent(inferred);
-  if (normalized.kind !== "sort") depError("MRL-DEP-TYPE", "expected a universe-valued type");
+  if (normalized.kind !== "sort") return depError("MRL-DEP-TYPE", "expected a universe-valued type");
   return normalized.level;
 }
 
@@ -178,7 +178,7 @@ export function inferDependentType(term: DTerm, context: DependentContext = new 
   }
   if (term.kind === "var") {
     const found = context.get(term.name) ?? globals.get(term.name);
-    if (!found) depError("MRL-DEP-UNBOUND", `unbound name ${term.name}`);
+    if (!found) return depError("MRL-DEP-UNBOUND", `unbound name ${term.name}`);
     return found;
   }
   if (term.kind === "ann") {
@@ -197,7 +197,7 @@ export function inferDependentType(term: DTerm, context: DependentContext = new 
     return { kind: "pi", param: term.param, paramType: term.paramType, body: bodyType };
   }
   const fnType = normalizeDependent(inferDependentType(term.fn, context, globals));
-  if (fnType.kind !== "pi") depError("MRL-DEP-APPLY", "application target is not a Pi type");
+  if (fnType.kind !== "pi") return depError("MRL-DEP-APPLY", "application target is not a Pi type");
   checkDependentTerm(term.arg, fnType.paramType, context, globals);
   return substituteDependent(fnType.body, fnType.param, term.arg);
 }

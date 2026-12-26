@@ -41,7 +41,7 @@ async function one<T>(db: Database, sql: string, ...params: unknown[]): Promise<
   return promise((db.query<T>(sql) as unknown as Statement<T>).get(...params));
 }
 async function run(db: Database, sql: string, ...params: unknown[]): Promise<number> {
-  return changed((db.query(sql) as unknown as Statement).run(...params));
+  return changed((db.query(sql) as unknown as Statement<unknown>).run(...params));
 }
 
 export async function ensureMcp2CliLedgerSchema(db: Database): Promise<void> {
