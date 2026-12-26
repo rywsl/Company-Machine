@@ -66,23 +66,31 @@ export class Catalog{
     });
   }
   resources(surface?:Surface):Resource[] {
-    return this.active.flatMap(({source,provider}) => (source.surfaces?.resources === surface || surface === undefined && source.surfaces?.resources !== undefined)
+    return this.active.flatMap(({source,provider}) => ((surface === undefined
+      ? source.surfaces === undefined || source.surfaces?.resources !== undefined
+      : source.surfaces?.resources === surface))
       ? (provider.resources??[]).map(resource => ({...resource,source:source.id})) : []);
   }
   prompts(surface?:Surface):Prompt[] {
-    return this.active.flatMap(({source,provider}) => (source.surfaces?.prompts === surface || surface === undefined && source.surfaces?.prompts !== undefined)
+    return this.active.flatMap(({source,provider}) => ((surface === undefined
+      ? source.surfaces === undefined || source.surfaces?.prompts !== undefined
+      : source.surfaces?.prompts === surface))
       ? (provider.prompts??[]).map(prompt => ({...prompt,source:source.id})) : []);
   }
   private resourceProvider(uri:string,surface?:Surface) {
     const matches=this.active.filter(({source,provider}) =>
-      (surface === undefined || source.surfaces?.resources === surface) &&
+      (surface === undefined
+        ? source.surfaces === undefined || source.surfaces?.resources !== undefined
+        : source.surfaces?.resources === surface) &&
       provider.resources?.some(resource => resource.uri===uri));
     check(matches.length===1,"RESOURCE_NOT_FOUND");
     return matches[0].provider;
   }
   private promptProvider(name:string,surface?:Surface) {
     const matches=this.active.filter(({source,provider}) =>
-      (surface === undefined || source.surfaces?.prompts === surface) &&
+      (surface === undefined
+        ? source.surfaces === undefined || source.surfaces?.prompts !== undefined
+        : source.surfaces?.prompts === surface) &&
       provider.prompts?.some(prompt => prompt.name===name));
     check(matches.length===1,"PROMPT_NOT_FOUND");
     return matches[0].provider;
