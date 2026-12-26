@@ -222,6 +222,22 @@ test("reactivating a revoked projection advances connection epoch even when its 
   } finally { registry.close(); }
 });
 
+test("changing a projection Machine or surface removes leases from the old coordinates",()=>{
+  const registry=new CrossDeskDeviceRegistry(":memory:");
+  try {
+    const registration=registry.register(registry.issue({clusterId:"cluster-a",expiresAt:"2026-12-27T00:00:00Z"}).token,{platform:"linux",arch:"x64"});
+    const oldProjection={nodeId:"node-a",machineId:"machine-old",surfaceId:"desktop-old",title:"Desktop",platform:"linux",endpoint:"https://node.example.invalid/relay",token:"relay-a"};
+    registry.upsertDesktopProjection(registration.device.deviceId,oldProjection);
+    const oldLease=registry.acquireDesktopLease(registration.device.deviceId,{machineId:"machine-old",surfaceId:"desktop-old",holderId:"operator-a",kind:"human"});
+    const nextProjection={...oldProjection,machineId:"machine-new",surfaceId:"desktop-new"};
+    expect(registry.upsertDesktopProjection(registration.device.deviceId,nextProjection).connectionEpoch).toBe(2);
+    expect(()=>registry.renewDesktopLease(registration.device.deviceId,{machineId:"machine-old",surfaceId:"desktop-old",holderId:"operator-a",epoch:oldLease.lease.epoch,token:oldLease.token}))
+      .toThrow("投影");
+    expect(registry.acquireDesktopLease(registration.device.deviceId,{machineId:"machine-new",surfaceId:"desktop-new",holderId:"operator-b",kind:"human"}).lease.holderId)
+      .toBe("operator-b");
+  } finally { registry.close(); }
+});
+
 test("cluster desktop leases expire without allowing a stale token to reacquire",()=>{
   const clock=new FakeClock(new Date("2026-12-26T00:00:00Z"));
   const registry=new CrossDeskDeviceRegistry(":memory:",clock);

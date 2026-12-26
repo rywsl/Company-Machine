@@ -200,8 +200,10 @@ export class CrossDeskDeviceRegistry {
     const connectionEpoch = existing && (existing.status!=="active" || existing.endpoint!==endpoint.href || existing.relay_token!==input.token || existing.node_id!==input.nodeId || existing.machine_id!==input.machineId || existing.surface_id!==input.surfaceId)
       ? existing.connection_epoch + 1 : existing?.connection_epoch ?? 1;
     if (existing && connectionEpoch!==existing.connection_epoch) {
-      this.db.query("DELETE FROM crossdesk_desktop_leases WHERE cluster_id=? AND machine_id=? AND surface_id=?")
-        .run(device.clusterId,input.machineId,input.surfaceId);
+      // A device owns one projection row, but its previous Machine/surface
+      // coordinates may differ from the new binding. Clear leases by device so
+      // a stale lease cannot survive under the old coordinates.
+      this.db.query("DELETE FROM crossdesk_desktop_leases WHERE device_id=?").run(deviceId);
     }
     this.db.query(`INSERT INTO crossdesk_desktop_projections
       (device_id,cluster_id,node_id,machine_id,surface_id,title,platform,endpoint,relay_token,status,last_seen,updated_at,lease_expires_at,connection_epoch)
