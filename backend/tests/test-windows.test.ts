@@ -12,6 +12,8 @@ test("Windows test processes hide console windows including CrossDesk fixtures",
     expect(testProcessWindowPolicy.hideUnlessVisibleFixture(["D:/fixtures/CROSSDESK-WINDOW.exe"], "win32")).toBe(true);
     expect(testProcessWindowPolicy.hideUnlessVisibleFixture({ cmd: ["bun", "test"], windowsHide: false }, "win32")).toBe(true);
     expect(testProcessWindowPolicy.withHiddenConsole({ windowsHide: false }, "win32")).toEqual({ windowsHide: true });
+    expect(() => testProcessWindowPolicy.rejectVisibleConsole({ windowsHide: false }, "win32")).toThrow("windowsHide=true");
+    expect(() => testProcessWindowPolicy.rejectVisibleConsole({ windowsHide: true }, "win32")).not.toThrow();
     expect(testProcessWindowPolicy.withHiddenConsole(undefined, "linux")).toBeUndefined();
   } finally {
     if (original === undefined) delete process.env.MAO_CROSSDESK_TEST_WINDOW;

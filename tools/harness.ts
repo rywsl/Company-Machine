@@ -77,6 +77,8 @@ async function runAcceptanceShard(files: string[], report: string, json: boolean
   const args = [
     process.execPath,
     "test",
+    "--preload",
+    join(root, "tools/test-windows.ts"),
     // Leave room for concurrent archive and restore I/O. Explicit test timeouts still take precedence.
     "--timeout=15000",
     "--reporter=junit",
@@ -182,7 +184,7 @@ async function main(): Promise<number> {
   }
   if (command === "verify") {
     // A bare test path is a name filter and may also match old release copies.
-    run("工具与代码策略回归", [process.execPath, "test", "./tools/"]);
+    run("工具与代码策略回归", [process.execPath, "test", "--preload", join(root, "tools/test-windows.ts"), "./tools/"]);
     const { mrl, unwitnessedRules } = verifyMrl(spec);
     reportProblems([
       ...mrl.failures.map(({ name, reason }) => name + " " + reason),
@@ -192,7 +194,7 @@ async function main(): Promise<number> {
     const count = Object.values(mrl.passed).reduce((sum, value) => sum + value, 0);
     console.error(`✔ MRL 一致性（${count} 项，${spec.diagnosticRules.length} 条内核诊断规则有触发证据）`);
     checkBackendTypes(json);
-    run("Web 回归", [process.execPath, "test", "./frontend/tests/"]);
+    run("Web 回归", [process.execPath, "test", "--preload", join(root, "tools/test-windows.ts"), "./frontend/tests/"]);
     run("Web TypeScript", [process.execPath, "--bun", "run", "--cwd", "frontend", "check"]);
     run("Web 发布构建", [process.execPath, "--bun", "run", "--cwd", "frontend", "build"], json);
     console.error("✔ 后端与 Web TypeScript");

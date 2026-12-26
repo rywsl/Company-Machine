@@ -100,7 +100,7 @@ export class MachineWebPlatform {
       this.restoreRetries.delete(id);
       await this.drainPrior(record);
       if (record.state.webIntent?.desired === "stopped") {
-        const lifecycle = (await this.development.get(id))?.state.runtimeLifecycle;
+        const lifecycle = record.state.runtimeLifecycle;
         if (lifecycle?.kind === "web") {
           if (["ready", "degraded", "blocked", "starting"].includes(lifecycle.status)) {
             await this.development.transitionRuntimeLifecycle(id, "stop").catch(() => undefined);
@@ -164,11 +164,11 @@ export class MachineWebPlatform {
       const record = await this.development.get(id);
       if (!record) throw new FactoryError("MACHINE_UNAVAILABLE", "Machine 已停用");
       if (candidate && record.state.webIntent?.desired==="stopped") throw new FactoryError("MACHINE_STOPPED","实例已人工停止");
+      const lifecycle = record.state.runtimeLifecycle;
       const key = candidate && keyFor(candidate);
       const reuse = old && key === old.key && await old.instance.alive();
       if (old && key === old.key && !reuse) await old.instance.close();
       if (candidate && !reuse) {
-        const lifecycle = (await this.development.get(id))?.state.runtimeLifecycle;
         if (lifecycle?.kind === "web") {
           if (lifecycle.status === "retired") throw new FactoryError("MACHINE_CONFIGURATION_INVALID", "Machine 运行生命周期已退役");
           if (["ready", "degraded", "blocked"].includes(lifecycle.status)) {
@@ -204,7 +204,7 @@ export class MachineWebPlatform {
         complete = true;
         prepared.discard();
         try {
-          if (created && (await this.development.get(id))?.state.runtimeLifecycle?.kind === "web") {
+          if (created && lifecycle?.kind === "web") {
             await this.development.transitionRuntimeLifecycle(id, "stop").catch(() => undefined);
             await this.development.transitionRuntimeLifecycle(id, "stopped").catch(() => undefined);
           }
@@ -225,7 +225,7 @@ export class MachineWebPlatform {
       }};
     } catch (error) {
       try {
-        if (created && (await this.development.get(id))?.state.runtimeLifecycle?.kind === "web") {
+        if (created && lifecycle?.kind === "web") {
           await this.development.transitionRuntimeLifecycle(id, "degrade", { reason: error instanceof Error ? error.message : "Machine 启动失败" }).catch(() => undefined);
         }
         await created?.close();

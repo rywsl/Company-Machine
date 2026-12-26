@@ -11,6 +11,12 @@ function withHiddenConsole(options: TestProcessOptions | undefined, platform = p
   return platform === "win32" ? { ...options, windowsHide: true } : options;
 }
 
+function rejectVisibleConsole(options: TestProcessOptions | undefined, platform = process.platform): void {
+  if (platform === "win32" && options?.windowsHide === false) {
+    throw new Error("Windows test processes must set windowsHide=true");
+  }
+}
+
 function unhiddenChildProcessCalls(source: string): string[] {
   const imports = /import\s*\{([^}]+)\}\s*from\s*["'](?:node:)?child_process["']/g;
   const violations: string[] = [];
@@ -58,6 +64,7 @@ function unhiddenCrossDeskFixtureCalls(source: string): string[] {
 const spawn = Bun.spawn.bind(Bun) as (...args: unknown[]) => ReturnType<typeof Bun.spawn>;
 Bun.spawn = ((command: TestCommand, options?: TestProcessOptions) => {
   if (!hideUnlessVisibleFixture(command)) return spawn(command, options);
+  rejectVisibleConsole(Array.isArray(command) ? options : command, "win32");
   if (Array.isArray(command)) return spawn(command, withHiddenConsole(options));
   return spawn({ ...command, windowsHide: true });
 }) as typeof Bun.spawn;
@@ -65,10 +72,11 @@ Bun.spawn = ((command: TestCommand, options?: TestProcessOptions) => {
 const spawnSync = Bun.spawnSync.bind(Bun) as (...args: unknown[]) => ReturnType<typeof Bun.spawnSync>;
 Bun.spawnSync = ((command: TestCommand, options?: TestProcessOptions) => {
   if (!hideUnlessVisibleFixture(command)) return spawnSync(command, options);
+  rejectVisibleConsole(Array.isArray(command) ? options : command, "win32");
   if (Array.isArray(command)) return spawnSync(command, withHiddenConsole(options));
   return spawnSync({ ...command, windowsHide: true });
 }) as typeof Bun.spawnSync;
 
 export const testProcessWindowPolicy = {
-  hideUnlessVisibleFixture, withHiddenConsole, unhiddenChildProcessCalls, unhiddenCrossDeskFixtureCalls,
+  hideUnlessVisibleFixture, withHiddenConsole, rejectVisibleConsole, unhiddenChildProcessCalls, unhiddenCrossDeskFixtureCalls,
 };
