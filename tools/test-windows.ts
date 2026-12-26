@@ -1,9 +1,9 @@
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
 type TestProcessOptions = { windowsHide?: boolean; [key: string]: unknown };
 type TestCommand = string[] | { cmd: string[]; windowsHide?: boolean; [key: string]: unknown };
 
-const testWindowGuardPath = fileURLToPath(import.meta.url);
+const testWindowGuardPath = join(import.meta.dir, "test-windows.ts");
 
 function isBunExecutable(value: unknown): boolean {
   if (typeof value !== "string") return false;
