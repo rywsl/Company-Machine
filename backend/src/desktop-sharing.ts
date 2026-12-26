@@ -114,6 +114,20 @@ export class DesktopSharingHub implements DesktopControl {
     return this.syncRemotes(registrations);
   }
 
+  /**
+   * Remove every remote projection when its authenticated source cannot be
+   * read. Keeping an old target selectable after the source disappears would
+   * allow a stale relay to remain visible or receive a late write request.
+   * Local and statically configured peers are intentionally preserved.
+   */
+  clearProjectedRemotes():string[] {
+    const removed:string[]=[];
+    for (const id of [...this.projected]) {
+      if (this.remove(id)) removed.push(id);
+    }
+    return removed;
+  }
+
   list() { return [...this.entries.values()]; }
   tabs():DesktopTab[] { return this.list().flatMap(({desktop}) => desktop.tab() ? [desktop.tab()!] : []); }
 

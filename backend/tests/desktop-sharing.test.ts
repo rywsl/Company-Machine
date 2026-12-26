@@ -123,6 +123,17 @@ test("hub reconciles trusted desktop projections without removing the local desk
   expect(hub.list().map(item=>item.id)).toEqual(["local"]);
 });
 
+test("hub clears projected desktops when the authenticated cluster source is unavailable",async()=>{
+  const hub=new DesktopSharingHub();
+  hub.add({id:"local",desktop:fake("local")});
+  expect(hub.clearProjectedRemotes()).toEqual([]);
+  const synced=hub.syncRemotes([{id:"remote",nodeId:"N",machineId:"machine.remote",surfaceId:"desktop.remote",endpoint:"https://node.example.invalid/relay",token:"secret",platform:"linux"}]);
+  expect(synced.added).toEqual(["remote"]);
+  expect(hub.clearProjectedRemotes()).toEqual(["remote"]);
+  expect(hub.list().map(item=>item.id)).toEqual(["local"]);
+  expect(hub.tabs().map(item=>item.id)).toEqual(["local"]);
+});
+
 test("hub isolates invalid projection entries while applying healthy entries",()=>{
   const hub=new DesktopSharingHub();
   hub.add({id:"local",desktop:fake("local")});

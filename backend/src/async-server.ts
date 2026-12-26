@@ -459,7 +459,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   if (desktopProjectionSource) {
     const syncDesktopProjections = async () => {
       try { desktopHub.syncRemotes(await desktopProjectionSource()); }
-      catch { /* A stale or unavailable projection source must not take down healthy desktops. */ }
+      catch { desktopHub.clearProjectedRemotes(); /* Never leave stale clustered targets selectable. */ }
     };
     void syncDesktopProjections();
     desktopProjectionTimer = setInterval(() => { void syncDesktopProjections(); },
