@@ -13,3 +13,4 @@ export * from "./dependent";
 export * from "./inductive";
 export * from "./proof-terms";
 export * from "./implicit";
+export * from "./universe";
