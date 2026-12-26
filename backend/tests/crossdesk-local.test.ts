@@ -10,6 +10,7 @@ import { LocalDesktop, desktopPlatformTitle, type DesktopCommand } from "../src/
 import { WorkbenchViewer } from "../src/browser-socket";
 import type { ManagedBrowser } from "../src/managed-browser";
 import type { BrowserAuthorizations } from "../src/browser-authorization";
+import type { Provider } from "../src/capabilities/common";
 
 const wait = (ms:number) => new Promise(resolve => setTimeout(resolve,ms));
 
@@ -120,6 +121,47 @@ test("desktop lifecycle hook degrades when CrossDesk startup fails", async () =>
   expect(events).toEqual(["start", "degrade"]);
   expect(desktop.status()).toBe("failed");
   await desktop.disable();
+});
+
+test("CrossDesk host parent provider callback keeps catalog and call fenced by revision and generation", async () => {
+  let parentProvider: ((request:Record<string,unknown>) => Promise<Record<string,unknown>>) | undefined;
+  let epoch = 1;
+  const desktop = new LocalDesktop({enable:async()=>"signed",disable(){}}, () => ({
+    send: async (op) => {
+      if (op === "bind") return {ok:true,epoch:1};
+      if (op === "capture") return {ok:true,epoch,width:1,height:1,pixels:"AQIDBA==",frame:1,format:"bgrx32"};
+      return {ok:true,epoch};
+    },
+    setApplicationProvider(handler) { parentProvider = handler; },
+    exited: new Promise(() => {}),
+    close: async () => {},
+  }));
+  desktop.setRuntimeLifecycleHook(async () => {});
+  const provider:Provider = {actions:[{
+    name:"probe", description:"probe", input:{type:"object",properties:{}},
+    binding:{readOnly:true}, invoke:async () => ({structuredContent:{ok:true}}),
+  }, {
+    name:"write", description:"write", input:{type:"object",properties:{value:{type:"string"}}},
+    binding:{readOnly:false}, invoke:async input => ({structuredContent:{value:input.value}}),
+  }]};
+  try {
+    await desktop.enable();
+    expect(parentProvider).toBeDefined();
+    const binding = desktop.applicationBinding();
+    const target = binding.source()!;
+    binding.registerApplicationProvider!("demo.app", provider, "r1", target.sourceGeneration);
+    await expect(parentProvider!({type:"application_provider.request",requestId:"catalog-1",op:"application.catalog",applicationId:"demo.app"}))
+      .resolves.toMatchObject({applicationId:"demo.app",revision:"r1",generation:target.sourceGeneration});
+    await expect(parentProvider!({type:"application_provider.request",requestId:"call-1",op:"application.call",applicationId:"demo.app",tool:"write",input:{value:"ok"},applicationRevision:"r1",applicationGeneration:target.sourceGeneration}))
+      .resolves.toMatchObject({result:{structuredContent:{value:"ok"}}});
+    await expect(parentProvider!({type:"application_provider.request",requestId:"stale",op:"application.call",applicationId:"demo.app",tool:"write",input:{value:"x"},applicationRevision:"old",applicationGeneration:target.sourceGeneration}))
+      .rejects.toMatchObject({code:"CROSSDESK_APPLICATION_CALL_FAILED"});
+    await expect(parentProvider!({type:"application_provider.request",requestId:"unknown",op:"application.call",applicationId:"demo.app",tool:"missing",input:{},applicationRevision:"r1",applicationGeneration:target.sourceGeneration}))
+      .rejects.toMatchObject({code:"CROSSDESK_APPLICATION_CALL_FAILED"});
+    await desktop.disable();
+    await expect(parentProvider!({type:"application_provider.request",requestId:"closed",op:"application.catalog",applicationId:"demo.app"}))
+      .rejects.toMatchObject({code:"CROSSDESK_APPLICATION_PROVIDER_UNAVAILABLE"});
+  } finally { await desktop.disable(); }
 });
 
 test("a desktop-only workbench streams a real frame format, gates input on source confirmation and pauses on viewer loss", async () => {

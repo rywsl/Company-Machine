@@ -3,6 +3,7 @@ import { FactoryError } from "./legacy/errors";
 import { crossDeskProtocol, type CrossDeskRelease } from "./crossdesk-release";
 import type { BrowserInput } from "./managed-browser";
 import { CrossDeskApplicationCatalog } from "./crossdesk-application-catalog";
+import type { Action, Obj, Provider } from "./capabilities/common";
 
 const unavailable = () => new FactoryError("CROSSDESK_UNAVAILABLE", "此桌面连接已失效或未获授权");
 const accountId = "::mao-desktop";
@@ -48,10 +49,18 @@ export type DesktopBinding = {
   }>;
   /** Optional host-owned application MCP discovery over the CrossDesk pipe. */
   applicationCatalog?: CrossDeskApplicationCatalog;
+  registerApplicationProvider?: (applicationId:string, provider:Provider, revision:string, generation?:string)=>void;
 };
 export type DesktopRuntimeFactory = (binding:DesktopBinding) => import("./perception-runtime").PerceptionRuntime;
 
-type Pipe = { send: DesktopCommand; close(): Promise<void>; exited: Promise<unknown> };
+type ApplicationProviderRequest = (request: Record<string, unknown>) => Promise<Record<string, unknown>>;
+type Pipe = {
+  send: DesktopCommand;
+  close(): Promise<void>;
+  exited: Promise<unknown>;
+  /** Install the parent-side provider callback before the host is bound. */
+  setApplicationProvider?(handler: ApplicationProviderRequest): void;
+};
 export type RuntimeLifecycleDetails = {
   configurationRef?: string;
   releaseId?: string;
@@ -71,6 +80,17 @@ export function startCrossDesk(executable:string): Pipe {
   const target = randomUuid();
   let closed = false;
   let pending = Buffer.alloc(0);
+  let applicationProvider: ApplicationProviderRequest | undefined;
+  let writes: Promise<void> = Promise.resolve();
+  const write = async (message: Record<string, unknown>) => {
+    const next = writes.then(async () => {
+      if (closed) throw unavailable();
+      child.stdin!.write(JSON.stringify(message) + "\n");
+      await child.stdin!.flush();
+    });
+    writes = next.catch(() => undefined);
+    await next;
+  };
   async function receive() {
     const limit = 96 * 1024 * 1024;
     for (;;) {
@@ -79,8 +99,29 @@ export function startCrossDesk(executable:string): Pipe {
         const line = pending.subarray(0, end);
         pending = pending.subarray(end + 1);
         if (!line.length) continue;
-        try { return JSON.parse(line.toString("utf8")) as Reply; }
-        catch { throw unavailable(); }
+        let message: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(line.toString("utf8"));
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid message");
+          message = parsed as Record<string, unknown>;
+        } catch { throw unavailable(); }
+        if (message.type === "application_provider.request") {
+          const requestId = message.requestId;
+          try {
+            if (typeof requestId !== "string" || !requestId || requestId.length > 128 || /[\r\n]/.test(requestId)
+              || !applicationProvider) throw new FactoryError("CROSSDESK_APPLICATION_PROVIDER_UNAVAILABLE", "CrossDesk 应用 provider 不可用");
+            const result = await applicationProvider(message);
+            await write({type:"application_provider.response",requestId,ok:true,
+              ...(result.result !== undefined ? {result:result.result} : result)});
+          } catch (error) {
+            const code = error instanceof FactoryError ? error.code : "CROSSDESK_APPLICATION_PROVIDER_UNAVAILABLE";
+            const messageText = error instanceof FactoryError ? error.message : "CrossDesk 应用 provider 不可用";
+            if (typeof requestId === "string" && requestId.length <= 128 && !/[\r\n]/.test(requestId))
+              await write({type:"application_provider.response",requestId,ok:false,error:code,message:messageText});
+          }
+          continue;
+        }
+        return message as Reply;
       }
       if (pending.length > limit) throw unavailable();
       const part = await reader.read();
@@ -97,12 +138,11 @@ export function startCrossDesk(executable:string): Pipe {
       try { await child.exited; } finally { clearTimeout(timer); }
     } else await child.exited;
   }
-  return {close,exited:child.exited, async send(op, args) {
+  return {close,exited:child.exited,setApplicationProvider(handler) { applicationProvider = handler; }, async send(op, args) {
     if (closed) throw unavailable();
     const timer = setTimeout(() => { void close(); }, op === "bind" ? 120000 : 4000);
     try {
-      child.stdin!.write(JSON.stringify({...args,session,target,op}) + "\n");
-      await child.stdin!.flush();
+      await write({...args,session,target,op});
       const result = await receive();
       if (closed || !result.ok || !Number.isSafeInteger(result.epoch)) throw unavailable();
       return result;
@@ -172,6 +212,7 @@ export class LocalDesktop {
   private runtimeLifecycleHook?: RuntimeLifecycleHook;
   private runtimeLifecycleStarted = false;
   private deviceLease?: DeviceLease;
+  private readonly applicationProviders = new Map<string,{provider:Provider;revision:string;generation:string}>();
   readonly applicationCatalog = new CrossDeskApplicationCatalog(async (op, args) => this.serial(async () => {
     if (this.mode !== "watch" || this.handoff || this.token || this.agent) throw unavailable();
     return await this.send(op, args) as unknown as Record<string, unknown>;
@@ -189,6 +230,67 @@ export class LocalDesktop {
   setDeviceLease(lease?: DeviceLease) {
     this.deviceLease?.stop();
     this.deviceLease = lease;
+  }
+
+  /** Register a trusted in-process provider for the host application MCP bridge.
+   * The provider is reached through the same CrossDesk catalog and keeps the
+   * application revision and desktop generation as hard call fences. */
+  registerApplicationProvider(applicationId:string, provider:Provider, revision:string, generation=this.generation) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(applicationId) || !revision || revision.length>256 || /[\r\n]/.test(revision)
+      || !generation || generation.length>256 || /[\r\n]/.test(generation) || !provider || !Array.isArray(provider.actions)
+      || provider.actions.length>256) throw new FactoryError("CROSSDESK_APPLICATION_CATALOG_INVALID", "CrossDesk 应用 provider 无效");
+    const names=new Set<string>();
+    for (const action of provider.actions) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(action.name) || names.has(action.name)
+        || !action.input || typeof action.input!=="object" || Array.isArray(action.input))
+        throw new FactoryError("CROSSDESK_APPLICATION_CATALOG_INVALID", "CrossDesk 应用工具目录无效");
+      names.add(action.name);
+    }
+    this.applicationProviders.set(applicationId,{provider,revision,generation});
+  }
+
+  clearApplicationProvider(applicationId:string) { this.applicationProviders.delete(applicationId); }
+
+  private async applicationProviderRequest(request:Record<string,unknown>) {
+    const op = request.op;
+    const applicationId = request.applicationId;
+    if ((op !== "application.catalog" && op !== "application.call") || typeof applicationId !== "string")
+      throw new FactoryError("CROSSDESK_APPLICATION_PROVIDER_INVALID", "CrossDesk 应用 provider 请求无效");
+    const local = this.applicationProviders.get(applicationId);
+    if (!local || local.generation !== this.generation || this.mode !== "watch" || this.handoff || this.token || this.agent)
+      throw new FactoryError("CROSSDESK_APPLICATION_PROVIDER_UNAVAILABLE", "CrossDesk 应用 provider 不可用");
+    if (op === "application.catalog") return this.localApplicationCatalog(applicationId, local);
+    if (typeof request.tool !== "string" || !request.input || typeof request.input !== "object" || Array.isArray(request.input)
+      || request.applicationRevision !== local.revision || request.applicationGeneration !== local.generation)
+      throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用调用代次或修订无效");
+    const action = local.provider.actions.find(item => item.name === request.tool);
+    if (!action) throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用工具未登记");
+    const result = await action.invoke(request.input as Obj,
+      typeof request.requestId === "string" ? request.requestId : undefined,
+      {revision:local.revision,sourceGeneration:local.generation});
+    const serialized = JSON.stringify(result);
+    if (serialized === undefined || serialized.length > 256 * 1024)
+      throw new FactoryError("CROSSDESK_APPLICATION_CALL_FAILED", "CrossDesk 应用结果超出限制");
+    return {result};
+  }
+
+  private localApplicationCatalog(applicationId:string, local:{provider:Provider;revision:string;generation:string}) {
+    return {
+      applicationId,
+      revision:local.revision,
+      generation:local.generation,
+      tools:local.provider.actions.map((action:Action)=>({
+        name:action.name,
+        description:action.description,
+        inputSchema:action.input,
+        ...(action.binding && typeof action.binding === "object" && !Array.isArray(action.binding)
+          && (action.binding as Record<string,unknown>).readOnly===true ? {effect:"read" as const} : {effect:"write" as const}),
+        ...(action.binding && typeof action.binding === "object" && !Array.isArray(action.binding)
+          ? {binding:action.binding} : {}),
+      })),
+      ...(local.provider.resources && {resources:local.provider.resources}),
+      ...(local.provider.prompts && {prompts:local.provider.prompts}),
+    };
   }
 
   bindRuntime(factory:DesktopRuntimeFactory) {
@@ -232,6 +334,7 @@ export class LocalDesktop {
         return result;
       }),
       applicationCatalog:this.applicationCatalog,
+      registerApplicationProvider:(applicationId,provider,revision,generation)=>this.registerApplicationProvider(applicationId,provider,revision,generation),
     };
   }
 
@@ -343,6 +446,7 @@ export class LocalDesktop {
       const path = await this.release.enable();
       if (this.generation !== generation) throw unavailable();
       const pipe = this.pipe = this.launch(path);
+      pipe.setApplicationProvider?.((request) => this.applicationProviderRequest(request));
       void pipe.exited.finally(() => { if (this.pipe === pipe) void this.disable(true); });
       const bound = await pipe.send("bind",{protocol:crossDeskProtocol,human:true,agent:this.agentAllowed});
       if (this.pipe !== pipe || bound.epoch !== 1) throw unavailable();
@@ -373,6 +477,7 @@ export class LocalDesktop {
     this.last = undefined;
     this.connecting = undefined;
     this.capture = undefined;
+    this.applicationProviders.clear();
     clearInterval(this.pulse);
     this.deviceLease?.stop();
     this.release.disable();
