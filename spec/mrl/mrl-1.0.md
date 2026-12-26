@@ -1284,6 +1284,7 @@ set until its soundness and elaboration stages are accepted.
 | MRL-PROOF-RFL | proof elaborator | `rfl` does not establish a definitionally equal equality |
 | MRL-PROOF-APPLY | proof elaborator | A proof application target is not a Pi type |
 | MRL-PROOF-EQREC | proof elaborator | An `Eq.rec` term has an invalid equality or motive |
+| MRL-PROOF-SYNTAX | proof-term bridge parse | Explicit proof-term bridge text is malformed |
 | MRL-ELAB-UNIFY | implicit elaborator | Implicit parameter constraints are cyclic or cannot be unified |
 | MRL-ELAB-TYPE | implicit elaborator | An explicit, implicit, or instance argument has an incompatible type |
 | MRL-ELAB-DECL | implicit elaborator | A declaration, parameter, or class name is invalid |

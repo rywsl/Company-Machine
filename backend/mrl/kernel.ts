@@ -11,7 +11,8 @@
 
 import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { elaborateTheorem, type ElaboratedProof, type ProofTheorem } from "./proof-terms";
+import { elaborateTheorem, parseProofTerm, type ElaboratedProof, type ProofTheorem } from "./proof-terms";
+import { parseDependentTerm } from "./dependent";
 import type { DependentContext, DependentGlobals } from "./dependent";
 import { MrlKernelError } from "./errors";
 export { MrlKernelError } from "./errors";
@@ -187,6 +188,16 @@ export class MrlKernel {
     globals?: DependentGlobals,
   ): ElaboratedProof {
     return elaborateTheorem(theorem, context, globals);
+  }
+  /** Check explicit proof-term text through the dependent proof slice. */
+  checkDependentTheoremSource(
+    name: string,
+    propositionSource: string,
+    proofSource: string,
+    context?: DependentContext,
+    globals?: DependentGlobals,
+  ): ElaboratedProof {
+    return this.checkDependentTheorem({ name, proposition: parseDependentTerm(propositionSource), proof: parseProofTerm(proofSource) }, context, globals);
   }
   normalize(term: Term, fuel = 1000): Term {
     if (fuel <= 0) throw new MrlKernelError("MRL-KERNEL-FUEL", "normalization fuel exhausted");

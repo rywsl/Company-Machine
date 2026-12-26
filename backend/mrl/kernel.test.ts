@@ -27,6 +27,16 @@ test("MRL kernel exposes an opt-in dependent proof bridge", () => {
   expect(() => kernel.checkDependentTheorem({ name: "bad", proposition: parseDependentTerm("Eq Nat zero true"), proof: { kind: "rfl" } })).toThrow(/rfl/);
 });
 
+test("MRL kernel checks explicit proof-term source through the bridge", () => {
+  const kernel = new MrlKernel();
+  const result = kernel.checkDependentTheoremSource("zero_refl", "Eq Nat zero zero", "rfl");
+  expect(result.proof.kind).toBe("rfl");
+  const proposition = "Pi (p:Eq Nat zero zero) -> Eq Nat zero zero";
+  const lambda = kernel.checkDependentTheoremSource("identity_proof", proposition, "fun (p:Eq Nat zero zero) => p");
+  expect(lambda.proof.kind).toBe("lam");
+  expect(() => kernel.checkDependentTheoremSource("bad", "Eq Nat zero zero", "fun (p:Eq Nat zero zero) => missing")).toThrow(/unbound proof variable/);
+});
+
 test("MRL kernel normalizes definitions and checks rfl theorems", () => {
   const module = parseKernelModule(`module Eq.
 def identity (n : Nat) : Nat := n

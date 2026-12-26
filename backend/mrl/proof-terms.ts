@@ -30,6 +30,60 @@ export type ProofTerm =
 export type ProofTheorem = { name: string; proposition: DTerm; proof: ProofTerm };
 export type ElaboratedProof = { name: string; proposition: DTerm; proof: ProofTerm; proofType: DTerm };
 
+const proofTokens = (source: string): string[] => source
+  .replace(/--.*$/gm, "")
+  .match(/=>|[A-Za-z_][A-Za-z0-9_.]*|[():,]/g) ?? [];
+
+class ProofParser {
+  private index = 0;
+  constructor(private readonly tokens: string[]) {}
+  private peek(): string | undefined { return this.tokens[this.index]; }
+  private take(expected?: string): string {
+    const token = this.tokens[this.index++];
+    if (!token || expected && token !== expected) proofError("MRL-PROOF-SYNTAX", `expected ${expected ?? "token"}`);
+    return token;
+  }
+  parse(): ProofTerm {
+    const result = this.parseApplication();
+    if (this.peek()) proofError("MRL-PROOF-SYNTAX", `unexpected token ${this.peek()}`);
+    return result;
+  }
+  private parseApplication(): ProofTerm {
+    let result = this.parseAtom();
+    while (this.peek() && !["=>", ")", ","].includes(this.peek()!)) {
+      result = { kind: "app", fn: result, arg: this.parseAtom() };
+    }
+    return result;
+  }
+  private parseAtom(): ProofTerm {
+    if (this.peek() === "fun") return this.parseLambda();
+    if (this.peek() === "(") { this.take("("); const result = this.parseApplication(); this.take(")"); return result; }
+    const name = this.take();
+    if (name === "rfl") return { kind: "rfl" };
+    return { kind: "var", name };
+  }
+  private parseLambda(): ProofTerm {
+    this.take("fun"); this.take("(");
+    const param = this.take(); this.take(":");
+    const typeTokens: string[] = [];
+    let depth = 0;
+    while (this.peek() && (depth > 0 || this.peek() !== ")")) {
+      const token = this.take();
+      if (token === "(") depth += 1;
+      if (token === ")") depth -= 1;
+      typeTokens.push(token);
+    }
+    this.take(")"); this.take("=>");
+    if (!typeTokens.length) proofError("MRL-PROOF-SYNTAX", "lambda parameter type is empty");
+    return { kind: "lam", param, paramType: parseDependentTerm(typeTokens.join(" ")), body: this.parseApplication() };
+  }
+}
+
+export function parseProofTerm(source: string): ProofTerm {
+  if (!source.trim()) proofError("MRL-PROOF-SYNTAX", "empty proof term");
+  return new ProofParser(proofTokens(source)).parse();
+}
+
 const proofError = (code: string, message: string): never => {
   throw new MrlKernelError(code, message);
 };

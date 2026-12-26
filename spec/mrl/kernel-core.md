@@ -74,6 +74,9 @@ opt-in bridge to this proof-term checker. The bridge accepts the dependent AST
 directly and returns the elaborated proof record. It does not translate legacy
 `KernelModule` terms, merge the two environments, or imply that theorem
 admission through the legacy `by rfl` surface has become dependent elaboration.
+`MrlKernel.checkDependentTheoremSource` adds a deliberately small text surface
+for `rfl`, proof variables, lambda terms and applications. Its syntax is only a
+bridge convenience and is not the legacy MRL parser or a complete Lean parser.
 
 ## Stage 5 inductive data and eliminator vertical slice
 
