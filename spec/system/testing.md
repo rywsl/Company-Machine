@@ -316,6 +316,7 @@
 | `backend/mrl/mrl.test.ts` | MRL 求值、宏和关系查询 |
 | `backend/mrl/rules.test.ts` | MRL 规则解析、连接、守卫、否定和派生步骤预算 |
 | `backend/mrl/proof.test.ts` | MRL 责任人、下一步决策和有限期限的闭环证明 |
+| `backend/mrl/machine-v2-design.test.ts` | 对 `output/design/mao-machine-v2` 的 default/custom 生命周期、脚本作者责任和有限下一步执行组合证明 |
 | `tests/fakes/fakes.test.ts` | Bun validator、官方转录形状和模型上游夹具 |
 
 ### 7.2 独立验证
