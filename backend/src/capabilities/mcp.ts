@@ -16,7 +16,7 @@ export async function mcp(s:Source):Promise<Provider>{
         HOME:home,USERPROFILE:home,TEMP:home,TMP:home,TMPDIR:home,
         ...(process.env.SystemRoot?{SystemRoot:process.env.SystemRoot}:{}),
         ...(process.env.PATH?{PATH:process.env.PATH}:{}),
-      }});
+      },...(process.platform === "win32" ? {windowsHide:true} : {})});
     } catch(error) { rmSync(home,{recursive:true,force:true}); throw error; }
   }
   const io=child?lines(child.stdout):undefined;
