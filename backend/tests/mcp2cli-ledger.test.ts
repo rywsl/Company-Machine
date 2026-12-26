@@ -89,6 +89,20 @@ test("Catalog bridge replays durable returns and blocks unknown effects", async 
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("Catalog bridge rejects request identity conflicts before returned replay", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    const bridge = new Mcp2CliCatalogBridge(ledger, "catalog-worker");
+    const input = { requestId: "req-replay-conflict", sourceId: "orders", actionId: "orders.draft", surface: "cli" as const, revision: "rev-1", input: { id: "A" } };
+    await bridge.call(input, async () => ({ status: "draft" }));
+    await expect(bridge.call({ ...input, input: { id: "B" } }, async () => ({ status: "wrong" })))
+      .rejects.toMatchObject({ code: "MCP2CLI_REQUEST_CONFLICT" });
+    await expect(bridge.call({ ...input, revision: "rev-2" }, async () => ({ status: "wrong" })))
+      .rejects.toMatchObject({ code: "MCP2CLI_REQUEST_CONFLICT" });
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
 
 test("claim contention returns a classified lease conflict and preserves one active winner", async () => {
   const { root, db } = open();

@@ -395,6 +395,10 @@ export class Mcp2CliCatalogBridge {
 
   async call<T>(input: Omit<Mcp2CliCatalogCall, "owner" | "leaseSeconds"> & { owner?: string; leaseSeconds?: number }, invoke: () => Promise<T>): Promise<{ receipt: OperationReceipt; value: T; replayed: boolean }> {
     const owner = input.owner ?? this.defaultOwner;
+    // Bind request identity before any replay shortcut. This keeps returned
+    // receipts idempotent while still rejecting a reused requestId whose
+    // source, action, surface, revision, or input differs from the original.
+    await this.ledger.begin(input);
     const existing = await this.ledger.get(input.requestId);
     if (existing?.state === "returned") {
       const receipt = await this.ledger.receipt(input.requestId);

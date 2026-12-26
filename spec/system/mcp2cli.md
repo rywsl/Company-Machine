@@ -21,6 +21,7 @@
 ## 5. 行为
 
 1. 同一 requestId 只能绑定同一输入、surface 和 revision。冲突拒绝。
+   `CatalogBridge.call` 即使在已有 returned 回执的 replay 路径，也必须先执行同样的绑定检查，不能用旧回执静默接受不同输入或 revision。
 2. 并发 claim 只有一个执行者可以进入 leased 状态，竞争失败返回可分类的租约错误。
 3. claim 在发现当前租约已过期时，会在同一事务中将旧租约标记为 expired、将仍处于 leased 的操作转为 unknown 并记录 expired 事件，然后按新的 epoch 建立租约。这样即使周期性 expire 尚未运行，也不会留下隐藏的旧租约阻塞。状态事件顺序为 created、claimed、expired、claimed。
 4. invoke 失败会进入 unknown 并保留恢复边界。结果产生但回执提交失败时返回 `MCP2CLI_COMMIT_FAILED`，不得伪装成传输失败。
