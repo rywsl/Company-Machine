@@ -154,8 +154,17 @@ export class MachineDevelopment {
     const now = this.store.timestamp();
     const totalDeadline = new Date(Date.parse(now) + 24 * 60 * 60 * 1000).toISOString();
     let current = (await this.get(machineId))?.state.runtimeLifecycle;
-    if (current && current.kind !== "local" && current.status !== "retired") {
+    if (current && current.kind !== "local" && !["inside", "application_mcp"].includes(current.kind) && current.status !== "retired") {
       machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 已绑定其他运行能力生命周期");
+    }
+    // A task may expose an authored local entrypoint and Inside/application MCP
+    // at the same time.  Those adapters share the already-ready Machine
+    // generation.  The local call receives a non-owning lease so it cannot
+    // stop the capability runtime when its one-shot invocation returns.
+    if (current && ["inside", "application_mcp"].includes(current.kind) && current.status !== "retired") {
+      if (current.status !== "ready") machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 的共享能力运行时尚未就绪");
+      const generation = current.generation;
+      return { generation, stop: async () => undefined };
     }
     if (current && current.status !== "retired" && (current.configurationRef !== configurationRef || current.releaseId !== releaseId)) {
       await this.transitionRuntimeLifecycle(machineId, "retire", { reason: "local_source_changed" });
@@ -211,6 +220,96 @@ export class MachineDevelopment {
         }
         const stopped = (await this.get(machineId))?.state.runtimeLifecycle;
         if (stopped?.kind === "local" && stopped.generation === generation && stopped.status === "stopping") {
+          await this.transitionRuntimeLifecycle(machineId, "stopped");
+        }
+      },
+    };
+  }
+
+  /** Acquire the durable lifecycle for a non-Web Machine capability.  Inside
+   * and application adapters must not silently run when the Machine has no
+   * lifecycle row or when another capability owns the active generation. */
+  async acquireCapabilityRuntime(machineId: string, kind: MachineCapabilityKind, releaseId?: string, configurationRefOverride?: string): Promise<{
+    generation: number;
+    configurationRef: string;
+    ready: () => Promise<void>;
+    stop: () => Promise<void>;
+  }> {
+    if (kind === "local" || kind === "web" || kind === "desktop") {
+      machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "该能力必须使用专用 Machine 运行时入口");
+    }
+    const unit = await this.store.getBusinessUnit(machineId);
+    if (!unit || unit.kind !== "machine" || unit.status === "archived") {
+      machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "Machine 未登记生命周期记录");
+    }
+    const supervisor: MachineActor = { role: "foreman", id: "machine-supervisor", businessSystemId: unit.businessSystemId, projectId: unit.projectId };
+    let record = await this.get(machineId);
+    if (!record) {
+      if (!authoredMachineDefinition(unit)) machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "Machine 缺少可信 authoredMachineDefinition");
+      await this.execute("machine.dev.create", { systemId: unit.businessSystemId, machineId, name: unit.name }, supervisor);
+      record = await this.get(machineId);
+    }
+    if (!record) machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "Machine 生命周期迁移失败");
+    const configurationRef = configurationRefOverride ?? (record.state.configurationTask && record.state.configurationTask.status !== "retired"
+      ? configurationTaskRef(record.state.configurationTask)
+      : capabilityRuntimeConfigurationRef(machineId, kind));
+    let current = (await this.get(machineId))?.state.runtimeLifecycle;
+    if (current && current.kind !== kind && current.status !== "retired") {
+      machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", `Machine 已绑定 ${current.kind} 运行能力生命周期`);
+    }
+    if (current && current.status !== "retired" && (current.configurationRef !== configurationRef || current.releaseId !== releaseId)) {
+      await this.transitionRuntimeLifecycle(machineId, "retire", { reason: `${kind}_source_changed` });
+      current = (await this.get(machineId))?.state.runtimeLifecycle;
+    }
+    if (!current || current.status === "retired") {
+      const runtimeId = `${kind}-${digestBytes(canonicalBytes(["mao.machine-capability-runtime/1", machineId, kind, configurationRef])).slice(7, 39)}`;
+      await this.execute("machine.runtime.create", {
+        systemId: unit.businessSystemId, machineId, runtimeId, kind,
+        context: `business:${unit.businessSystemId}`, totalDeadline: new Date(Date.parse(this.store.timestamp()) + 24 * 60 * 60 * 1000).toISOString(),
+        configurationRef, ...(releaseId && { releaseId }),
+      }, supervisor);
+    }
+    current = (await this.get(machineId))?.state.runtimeLifecycle;
+    if (!current || current.kind !== kind) machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "Machine 能力生命周期迁移失败");
+    if (["ready", "degraded", "blocked"].includes(current.status)) {
+      await this.transitionRuntimeLifecycle(machineId, "stop");
+      current = (await this.get(machineId))?.state.runtimeLifecycle;
+    } else if (current.status === "starting") {
+      await this.transitionRuntimeLifecycle(machineId, "degrade", { reason: `${kind}_runtime_recovered` });
+      await this.transitionRuntimeLifecycle(machineId, "stop");
+      current = (await this.get(machineId))?.state.runtimeLifecycle;
+    }
+    if (current?.status === "stopping") {
+      await this.transitionRuntimeLifecycle(machineId, "stopped");
+      current = (await this.get(machineId))?.state.runtimeLifecycle;
+    }
+    if (current?.status === "declared" || current?.status === "stopped") await this.transitionRuntimeLifecycle(machineId, "start");
+    current = (await this.get(machineId))?.state.runtimeLifecycle;
+    if (!current || current.kind !== kind || current.status !== "starting") machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "Machine 能力无法进入启动状态");
+    const generation = current.generation;
+    let ready = false, released = false;
+    return {
+      generation, configurationRef,
+      ready: async () => {
+        if (released || ready) return;
+        const latest = (await this.get(machineId))?.state.runtimeLifecycle;
+        if (!latest || latest.kind !== kind || latest.generation !== generation || latest.status !== "starting") {
+          machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "Machine 能力启动代次已失效");
+        }
+        await this.transitionRuntimeLifecycle(machineId, "ready", { configurationRef, releaseId });
+        ready = true;
+      },
+      stop: async () => {
+        if (released) return;
+        released = true;
+        const latest = (await this.get(machineId))?.state.runtimeLifecycle;
+        if (!latest || latest.kind !== kind || latest.generation !== generation) return;
+        if (["ready", "degraded", "blocked", "starting"].includes(latest.status)) {
+          if (latest.status === "starting") await this.transitionRuntimeLifecycle(machineId, "degrade", { reason: `${kind}_runtime_released` });
+          await this.transitionRuntimeLifecycle(machineId, "stop");
+        }
+        const stopped = (await this.get(machineId))?.state.runtimeLifecycle;
+        if (stopped?.kind === kind && stopped.generation === generation && stopped.status === "stopping") {
           await this.transitionRuntimeLifecycle(machineId, "stopped");
         }
       },
@@ -923,6 +1022,10 @@ function localRuntimeConfigurationRef(sourceRef: string): string {
   return /^sha256:[0-9a-f]{64}$/.test(raw)
     ? raw
     : digestBytes(canonicalBytes(["mao.machine-local-configuration/1", sourceRef]));
+}
+
+function capabilityRuntimeConfigurationRef(machineId: string, kind: MachineCapabilityKind): string {
+  return digestBytes(canonicalBytes(["mao.machine-capability-configuration/1", machineId, kind]));
 }
 
 function detail(value: unknown, max: number, error: string, multiline = false) {

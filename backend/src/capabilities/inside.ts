@@ -19,7 +19,9 @@ type Options = {
   synchronous: boolean; native: boolean; script?: boolean; applications?:ApplicationHost; active: () => Promise<boolean> | boolean;
   runtime?: { machineId: string; transition: (type: import("../machine-lifecycle-contract").MachineRuntimeLifecycleEvent["type"], details?: {
     configurationRef?: string; releaseId?: string; incidentId?: string; reason?: string;
-  }) => Promise<unknown> };
+  }) => Promise<unknown>; acquire?: (machineId: string, kind: "inside" | "application_mcp", releaseId?: string, configurationRef?: string) => Promise<{
+    ready: () => Promise<void>; stop: () => Promise<void>; generation: number; configurationRef: string;
+  }> };
 };
 type Permit = { id: string; operation: string; unitRunId: string; attempt: number; inputDigest: string; revision: string };
 type Binding = { machineId: string; machineRef: string; operatorId: string; businessSystemId: string; sources: Source[]; approvals?: Permit[] };
@@ -156,7 +158,8 @@ export async function prepareInside(options: Options) {
     const binding = loadBinding(options);
     const revision = bindingDigest(binding, plan);
     await verify(options, revision);
-    const runtimeStarted = options.runtime ? Boolean(await options.runtime.transition("start")) : false;
+    const runtimeLease = options.runtime?.acquire ? await options.runtime.acquire(options.runtime.machineId, "inside", undefined, revision) : undefined;
+    const runtimeStarted = runtimeLease ? true : options.runtime ? Boolean(await options.runtime.transition("start")) : false;
     const sources = projection(binding, foremanProjection(plan, options.operator.id), options.native && !options.script);
     const catalog = await new Catalog(sources,async source=>{
       if (!source.application) return loadSource(source);
@@ -200,11 +203,13 @@ export async function prepareInside(options: Options) {
     }).open();
     try {
       await verify(options, revision);
-      if (runtimeStarted) await options.runtime!.transition("ready", { configurationRef: revision });
-      return new InsideSession(options, revision, catalog, runtimeStarted);
+      if (runtimeLease) await runtimeLease.ready();
+      else if (runtimeStarted) await options.runtime!.transition("ready", { configurationRef: revision });
+      return new InsideSession(options, revision, catalog, runtimeStarted, runtimeLease);
     } catch (error) {
       await catalog.close();
-      if (runtimeStarted) await options.runtime!.transition("degrade", { reason: error instanceof Error ? error.message : "Inside capability startup failed" }).catch(() => undefined);
+      if (runtimeLease) await runtimeLease.stop().catch(() => undefined);
+      else if (runtimeStarted) await options.runtime!.transition("degrade", { reason: error instanceof Error ? error.message : "Inside capability startup failed" }).catch(() => undefined);
       throw error;
     }
   } catch (error) { throw safeError(error); }
@@ -215,7 +220,8 @@ export class InsideSession {
   private closed = false;
   private tail = Promise.resolve();
   private readonly activeCalls = new Map<string, ActiveCall>();
-  constructor(private options: Options, readonly revision: string, private catalog: Catalog, private runtimeStarted = false) {}
+  constructor(private options: Options, readonly revision: string, private catalog: Catalog, private runtimeStarted = false,
+    private runtimeLease?: { ready: () => Promise<void>; stop: () => Promise<void>; generation: number; configurationRef: string }) {}
 
   summary() {
     return { revision:this.revision, native:this.catalog.list("native").map(t => t.id), cli:this.catalog.list("cli").map(t => t.id),
@@ -371,7 +377,9 @@ export class InsideSession {
     this.closed = true;
     await this.tail;
     await this.catalog.close();
-    if (this.runtimeStarted && this.options.runtime) {
+    if (this.runtimeLease) {
+      await this.runtimeLease.stop().catch(() => undefined);
+    } else if (this.runtimeStarted && this.options.runtime) {
       await this.options.runtime.transition("stop").catch(() => undefined);
       await this.options.runtime.transition("stopped").catch(() => undefined);
     }

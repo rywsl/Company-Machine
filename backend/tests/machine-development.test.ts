@@ -599,6 +599,45 @@ test("local authored Machines migrate into a fenced runtime lifecycle and stop o
   }
 });
 
+test("capability runtimes migrate legacy Machines, fence generations and keep kinds isolated", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-capability-runtime-lifecycle-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  try {
+    const system = store.createBusinessSystem({ name: "Capability runtime" });
+    const foreman: MachineActor = { role: "foreman", id: "foreman-capability", businessSystemId: system.id };
+    const service = new MachineDevelopment({ root, store, blob });
+    const created = await service.execute("machine.dev.create", { systemId: system.id, name: "Capability Machine" }, foreman) as MachineDevelopmentRecord;
+
+    const inside = await service.acquireCapabilityRuntime(created.machineId, "inside", "release-inside");
+    expect(inside.configurationRef).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect((await service.get(created.machineId))?.state.runtimeLifecycle).toMatchObject({
+      kind: "inside", status: "starting", generation: 0,
+    });
+    await inside.ready();
+    expect((await service.get(created.machineId))?.state.runtimeLifecycle).toMatchObject({
+      kind: "inside", status: "ready", generation: 0, releaseId: "release-inside",
+    });
+    await inside.stop();
+    expect((await service.get(created.machineId))?.state.runtimeLifecycle).toMatchObject({ kind: "inside", status: "stopped", generation: 0 });
+
+    const stale = await service.acquireCapabilityRuntime(created.machineId, "inside", "release-inside");
+    const next = await service.acquireCapabilityRuntime(created.machineId, "inside", "release-inside");
+    expect(next.generation).toBe(stale.generation + 1);
+    await expect(stale.ready()).rejects.toMatchObject({ code: "MACHINE_DEVELOPMENT_CONFLICT" });
+    await next.ready();
+    await next.stop();
+    expect((await service.get(created.machineId))?.state.runtimeLifecycle).toMatchObject({ kind: "inside", status: "stopped", generation: next.generation });
+
+    await expect(service.acquireCapabilityRuntime(created.machineId, "application_mcp")).rejects.toMatchObject({
+      code: "MACHINE_RUNTIME_LIFECYCLE_REQUIRED",
+    });
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 test("Operator edits to Foreman-owned paths create a request that Foreman can merge", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-machine-code-request-"));
   const store = new SqliteStore(":memory:", ":memory:");

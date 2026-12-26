@@ -381,7 +381,8 @@ export class OperatorCoordinator {
       inside = taskContext.inside = await prepareInside({ applications:this.options.applications, synchronous:true, root:this.options.factoryRoot,store:this.options.store,operator:unit,
         attempt:claimed,primaryMachineId:assignment.primaryMachineId,native:false,script:true,
         ...(this.options.machineDevelopment && assignment.primaryMachineId && { runtime: { machineId: assignment.primaryMachineId,
-          transition: (type, details) => this.options.machineDevelopment!.transitionRuntimeLifecycle(assignment.primaryMachineId!, type, details) } }),
+          transition: (type, details) => this.options.machineDevelopment!.transitionRuntimeLifecycle(assignment.primaryMachineId!, type, details),
+          acquire: (machineId, kind, releaseId, configurationRef) => this.options.machineDevelopment!.acquireCapabilityRuntime(machineId, kind, releaseId, configurationRef) } }),
         active:()=>!this.closed && !this.cancelledRuns.has(runId) && this.options.store.ownsRunningUnitRun(unitRun.id,owner.token)});
       if (this.closed || this.cancelledRuns.has(runId)) return;
       const paths = new Map(staged?.files.map(({ artifactId, position, localPath }) => [`${artifactId}:${position}`, localPath]));
@@ -731,7 +732,8 @@ export class OperatorCoordinator {
       inside = taskContext.inside = await prepareInside({ applications:this.options.applications, synchronous: true, root: this.options.factoryRoot, store: this.options.store, operator: unit,
         attempt: claimed, primaryMachineId: assigned.primaryMachineId, native: !!(useAcp && !remote && operatorMailbox && platformContractRoot),
         ...(this.options.machineDevelopment && assigned.primaryMachineId && { runtime: { machineId: assigned.primaryMachineId,
-          transition: (type, details) => this.options.machineDevelopment!.transitionRuntimeLifecycle(assigned.primaryMachineId!, type, details) } }),
+          transition: (type, details) => this.options.machineDevelopment!.transitionRuntimeLifecycle(assigned.primaryMachineId!, type, details),
+          acquire: (machineId, kind, releaseId, configurationRef) => this.options.machineDevelopment!.acquireCapabilityRuntime(machineId, kind, releaseId, configurationRef) } }),
         active: () => !this.closed && !this.cancelledRuns.has(runId) && this.options.store.ownsRunningUnitRun(unitRun.id, owner.token) });
       const assignment = { ...assigned, ...(inside && { capabilities: inside.summary() }) };
       const productionTask = program?.agentTask(assignment) ?? { ...assignment, program: undefined, execution: undefined };

@@ -85,6 +85,8 @@ Web Machine 的厂长使用 `machine.policy.validate` 读取基线和候选检�
 
 Web、桌面、Inside、应用 MCP、本机原生应用和其他本机 Machine 能力共用运行时生命周期合同。每个能力记录 `kind`、责任人、generation、配置引用、可选 release 和证据。启动、就绪、降级、阻塞、停止、退役和责任交接都必须核对当前 generation、责任人和截止时间。存在活动 `configurationTask` 时，`machine.runtime.create` 在省略 `configurationRef` 时自动绑定该任务的 `configurationTaskRef`，显式提供的摘要必须一致。`ready` 只在配置引用经过摘要校验且不改变已有摘要时成立，旧 generation 不能恢复或写入新实例。
 
+Inside 和应用 MCP 通过统一的 capability runtime acquire 入口取得这条生命周期。历史 Machine 若没有 `machine_development` 记录，只有在业务单元仍带可信 `authoredMachineDefinition` 时才允许显式迁移。acquire 会先建立 `starting` 记录，适配器完成 Catalog 或应用连接后调用 `ready`，并把本次 Inside/MCP binding revision 作为 `configurationRef` 固定下来，失败和关闭调用 `stop` 并最终写入 `stopped`。同一 Machine 的活动 generation 只能绑定一个 capability kind，`inside`、`application_mcp` 等能力不能借用另一个 kind 的记录。一个任务可以在已就绪的 `inside` 或 `application_mcp` generation 上调用 authored 本机入口，本机调用只取得非拥有型 lease，不能提前停止能力运行时。并发恢复时旧 lease 的 `ready` 和 `stop` 都必须经过 generation fencing，不能改变替代运行时。
+
 | 操作 | 参数或结果 |
 |---|---|
 | `list`、`status` | 列出可见应用，查看申请、批准、发布历史和错误 |
@@ -181,6 +183,7 @@ Git 客户端操作在临时裸仓库内运行，按 SQL 引用快照和已核�
 - 验收：`backend/tests/machine-lifecycle-contract.test.ts#runtime ready keeps an existing configuration digest stable`
 
 - 验收：`backend/tests/machine-development.test.ts#local authored Machines migrate into a fenced runtime lifecycle and stop on release`
+- 验收：`backend/tests/machine-development.test.ts#capability runtimes migrate legacy Machines, fence generations and keep kinds isolated`
 
 - 验收：`backend/tests/machine-web-runtime.test.ts#Web Machine manual stops survive controller restart and stale requests cannot restart the replacement`
 
