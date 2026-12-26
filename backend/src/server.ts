@@ -585,10 +585,21 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       ? () => crossdeskDevices.listDesktopRelayRegistrations(options.desktopProjectionClusterId!)
       : undefined);
   let desktopProjectionTimer: ReturnType<typeof setInterval> | undefined;
+  let desktopProjectionSyncGeneration = 0;
   if (desktopProjectionSource) {
     const syncDesktopProjections = async () => {
-      try { desktopHub.syncRemotes(await desktopProjectionSource()); }
-      catch { desktopHub.clearProjectedRemotes(); /* Never leave stale clustered targets selectable. */ }
+      const generation = ++desktopProjectionSyncGeneration;
+      try {
+        const registrations = await desktopProjectionSource();
+        // A slow source read must not replay an older directory after a newer
+        // refresh has already applied a token, epoch, or revocation update.
+        if (generation !== desktopProjectionSyncGeneration) return;
+        desktopHub.syncRemotes(registrations);
+      }
+      catch {
+        if (generation === desktopProjectionSyncGeneration) desktopHub.clearProjectedRemotes();
+        /* Never leave stale clustered targets selectable on the current read. */
+      }
     };
     void syncDesktopProjections();
     desktopProjectionTimer = setInterval(() => { void syncDesktopProjections(); },
