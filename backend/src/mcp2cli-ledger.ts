@@ -217,12 +217,13 @@ export class Mcp2CliLedger {
 
   private async beginTx(input: OperationInput, db: Database): Promise<Mcp2CliOperationRow> {
     const requestId = identifier(input.requestId, "requestId"), sourceId = identifier(input.sourceId, "sourceId"), machineId = identifier(input.machineId ?? input.sourceId, "machineId");
+    const sourceGeneration = input.sourceGeneration === undefined ? undefined : identifier(input.sourceGeneration, "sourceGeneration");
     const actionId = identifier(input.actionId, "actionId"), revision = identifier(input.revision, "revision");
     const at = this.now(input.now), inputDigest = digest(input.input);
-    await this.authorize("machine", { requestId, sourceId, machineId, ...(input.sourceGeneration && { sourceGeneration: input.sourceGeneration }), actionId, surface: input.surface, revision, inputDigest, principalId: machineId });
+    await this.authorize("machine", { requestId, sourceId, machineId, ...(sourceGeneration && { sourceGeneration }), actionId, surface: input.surface, revision, inputDigest, principalId: machineId });
     const existing = await this.operation(requestId, db);
     if (existing) {
-      if (input.sourceGeneration && existing.source_generation && existing.source_generation !== input.sourceGeneration) {
+      if ((existing.source_generation ?? null) !== (sourceGeneration ?? null) && (existing.source_generation !== null || sourceGeneration !== undefined)) {
         throw new FactoryError("MCP2CLI_SOURCE_CHANGED", "外部应用实例已经变化，必须重新核验状态", { requestId });
       }
       if (existing.input_digest !== inputDigest || existing.source_id !== sourceId || (existing.machine_id || existing.source_id) !== machineId || existing.action_id !== actionId || existing.surface !== input.surface || existing.revision !== revision) {
@@ -231,8 +232,8 @@ export class Mcp2CliLedger {
       return existing;
     }
     await run(db, "INSERT INTO mcp2cli_operations(request_id,source_id,machine_id,source_generation,action_id,surface,revision,input_digest,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-      requestId, sourceId, machineId, input.sourceGeneration ?? null, actionId, input.surface, revision, inputDigest, "pending", at, at);
-    await this.event(requestId, "created", { sourceId, machineId, sourceGeneration: input.sourceGeneration ?? null, actionId, surface: input.surface, revision, inputDigest }, at, db);
+      requestId, sourceId, machineId, sourceGeneration ?? null, actionId, input.surface, revision, inputDigest, "pending", at, at);
+    await this.event(requestId, "created", { sourceId, machineId, sourceGeneration: sourceGeneration ?? null, actionId, surface: input.surface, revision, inputDigest }, at, db);
     return (await this.operation(requestId, db))!;
   }
 
@@ -340,7 +341,7 @@ export class Mcp2CliLedger {
       const evidence = outcome.evidence;
       if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) throw new FactoryError("MCP2CLI_EVIDENCE_INVALID", "对账证据必须是对象", { requestId });
       const expectedMachineId = op.machine_id || op.source_id;
-      if (evidence.sourceId !== op.source_id || evidence.machineId !== expectedMachineId || evidence.actionId !== op.action_id || evidence.revision !== op.revision || evidence.inputDigest !== op.input_digest || (op.source_generation && evidence.sourceGeneration !== op.source_generation)) {
+      if (evidence.sourceId !== op.source_id || evidence.machineId !== expectedMachineId || evidence.actionId !== op.action_id || evidence.revision !== op.revision || evidence.inputDigest !== op.input_digest || (evidence.sourceGeneration ?? null) !== (op.source_generation ?? null)) {
         throw new FactoryError("MCP2CLI_EVIDENCE_MISMATCH", "对账证据未绑定当前 source、machine、action、revision 和输入摘要", { requestId });
       }
       if (evidence.observedAt) this.now(evidence.observedAt);

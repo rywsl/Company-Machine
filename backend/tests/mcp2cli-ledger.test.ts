@@ -220,3 +220,20 @@ test("mcp2cli invokes independent machine, operator, and foreman authorization c
     })).rejects.toMatchObject({ code: "MCP2CLI_EVIDENCE_MISMATCH" });
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("source generation fencing rejects omitted and extra generations on replay and reconcile", async () => {
+  const db = new ManagedDatabase(":memory:", { create: true });
+  const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+  await ledger.begin({ requestId: "generation-bound", sourceId: "app", sourceGeneration: "v1", actionId: "orders.read", surface: "cli", revision: "r1", input: { id: "A" } });
+  await expect(ledger.begin({ requestId: "generation-bound", sourceId: "app", actionId: "orders.read", surface: "cli", revision: "r1", input: { id: "A" } })).rejects.toMatchObject({ code: "MCP2CLI_SOURCE_CHANGED" });
+  await expect(ledger.begin({ requestId: "generation-bound", sourceId: "app", sourceGeneration: "v2", actionId: "orders.read", surface: "cli", revision: "r1", input: { id: "A" } })).rejects.toMatchObject({ code: "MCP2CLI_SOURCE_CHANGED" });
+
+  await ledger.begin({ requestId: "generation-free", sourceId: "app", actionId: "orders.read", surface: "cli", revision: "r1", input: { id: "B" } });
+  const lease = await ledger.claim("generation-free", "operator-1");
+  await ledger.unknown(lease.leaseId, "operator-1", "TRANSPORT_ERROR");
+  const operation = await ledger.get("generation-free");
+  await expect(ledger.reconcile("generation-free", {
+    state: "failed", errorCode: "SOURCE_RESTARTED", reconcilerId: "foreman-1", reconciliationId: "generation-free-reconcile",
+    evidence: { sourceId: "app", machineId: "app", sourceGeneration: "v1", actionId: "orders.read", revision: "r1", inputDigest: operation!.input_digest },
+  })).rejects.toMatchObject({ code: "MCP2CLI_EVIDENCE_MISMATCH" });
+});
