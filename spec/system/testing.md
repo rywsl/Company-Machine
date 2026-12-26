@@ -105,7 +105,7 @@
 | `backend/tests/secret-validator.test.ts` | 两个入口按领取与失败代次重试厂长消息，项目密钥首次提交的多入口竞争、撤销、回滚、Vault 回读、验证摘要、失败重开与成功后请求可用 |
 | `backend/tests/crossdesk-local.test.ts` | 桌面组件按需获取、签名和缓存、工作台交接、旧代次拒绝。Windows 可选 MAO_CROSSDESK_TEST_HOST 和 MAO_CROSSDESK_TEST_WINDOW 运行 fork 实际 IPC 验收。再指定 MAO_MCU_TEST_MODULE、MAO_MCU_TEST_LIBRARY 和 MAO_MCU_TEST_ORT 验证模型、控件和单次获准输入。MAO_CROSSDESK_PREFLIGHT_HOST 指向发行构建，验证离线体检。设置 MAO_CROSSDESK_CANDIDATE_MANIFEST 后用临时测试签名验证本地候选的完整安装 |
 | `backend/tests/crossdesk-lifecycle-registration.test.ts` | 同步与异步服务在缺少 `MAO_DESKTOP_MACHINE_ID` 时拒绝启用本机 CrossDesk，验证桌面不会绕过统一 Machine 生命周期监管器 |
-| `backend/tests/external-app-process.test.ts` | 独立外部应用进程的 CrossDesk 配置、应用故障、CrossDesk 修复、MCP 恢复、丢失客户端回执后的 effect evidence/reconcile |
+| `backend/tests/external-app-process.test.ts` | 独立外部应用进程的 CrossDesk 配置、应用故障、CrossDesk 修复、MCP 恢复、丢失客户端回执后的 effect evidence/reconcile，以及进程重启后 generation 变化、旧回执阻断和新实例空状态对账 |
 | `backend/tests/mcp2cli-ledger.test.ts` | mcp2cli 持久台账的 requestId 与 surface 幂等、并发 claim、late-claim 过期租约回收、server clock skew 拒绝、事务状态转换、事件 counter、schema version、provisional recovery、对账证据身份和 MCP/OpenAPI/GraphQL 统一 Catalog bridge |
 | `backend/mrl/kernel.test.ts` | MRL Kernel Stage 1 的模块/import、inductive、typed definition、归约、结构递归边界、函数签名应用类型检查、theorem equality 类型检查和 `by decide` Bool 边界验证 |
 | `backend/mrl/dependent.test.ts` | MRL Kernel Stage 3 依赖类型 vertical slice 的 Universe、Pi、lambda、应用、beta 归约、捕获避免和拒绝非法项 |

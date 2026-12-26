@@ -4,6 +4,7 @@ export {};
 // acceptance. It owns its state and communicates only through JSON-RPC stdio.
 type RpcRequest = { id?: string | number; method?: string; params?: Record<string, unknown> };
 const state = { configured: false, healthy: true, effects: 0, lastId: "" };
+const generation = process.env.MAO_EXTERNAL_APP_GENERATION ?? "fixture-v1";
 const write = (id: RpcRequest["id"], result: unknown) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
 const error = (id: RpcRequest["id"], code: number, message: string) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\n");
 
@@ -42,7 +43,7 @@ for await (const chunk of (Bun as unknown as { stdin: Blob }).stdin.stream()) {
     continue;
   }
   if (name === "application.state") {
-    write(request.id, { content: [{ type: "text", text: "state" }], structuredContent: { ...state } });
+    write(request.id, { content: [{ type: "text", text: "state" }], structuredContent: { ...state, generation } });
     continue;
   }
   if (name === "orders.draft") {

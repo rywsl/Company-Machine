@@ -12,7 +12,7 @@
 
 ## 3. 接口
 
-`begin` 建立幂等台账，`claim` 取得带 owner 和 epoch 的租约，`renew` 续租，`returned` 写入成功回执，`unknown` 保留效果未知状态，`reconcile` 依据外部证据完成对账。`CatalogBridge.call` 在已有成功回执时只回放，不重复调用，未知效果必须先对账。
+`begin` 建立幂等台账，`claim` 取得带 owner 和 epoch 的租约，`renew` 续租，`returned` 写入成功回执，`unknown` 保留效果未知状态，`reconcile` 依据外部证据完成对账。`CatalogBridge.call` 在已有成功回执时只回放，不重复调用，未知效果必须先对账。外部应用实例可用 `sourceGeneration` 标识，进程重启或配置代次变化时必须先以新 generation 获取状态证据，旧 generation 的 returned 回执不能直接证明新实例有效。
 
 ## 4. 数据格式
 
@@ -28,6 +28,7 @@
 5. 过期租约进入 unknown。重复执行未知效果前必须先 reconcile。late-claim 只关闭租约边界并重新领取，不会自动重放外部效果，旧执行者的回执仍会因 epoch/lease fencing 被拒绝。
 6. 显式传入的操作时间必须处于服务端时钟的允许偏差内，默认最大偏差为 5 分钟。超出窗口返回 `MCP2CLI_CLOCK_SKEW`，防止客户端时钟漂移伪造租约有效期或事件顺序。服务端自动时间仍由 ledger clock 提供。
 7. 本阶段已验证 request 幂等、租约 fencing、状态转换事务、事件顺序、对账人和证据摘要绑定、时钟偏差拒绝，以及独立外部应用进程的 CrossDesk 配置到应用 MCP 闭环和丢回复后的 evidence/reconcile。
+8. 独立外部应用重启后，generation 变化会阻止旧 requestId 的成功回放。新实例状态为空或不可用时，操作必须进入 unknown 并通过 evidence/reconcile 形成 failed 或 returned 的明确结论。
 
 ## 6. 错误
 

@@ -5,7 +5,7 @@ import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 type Database = StateDatabase | AsyncStateDatabase;
 type Statement<T> = { get(...params: any[]): T | null | Promise<T | null>; all(...params: any[]): T[] | Promise<T[]>; run(...params: any[]): { changes?: number } | Promise<{ changes?: number }> };
 export type Mcp2CliOperationRow = {
-  request_id: string; source_id: string; action_id: string; surface: string; revision: string;
+  request_id: string; source_id: string; source_generation: string | null; action_id: string; surface: string; revision: string;
   input_digest: string; state: LedgerState; lease_id: string | null; lease_epoch: number;
   result_json: string | null; receipt_json: string | null; error_code: string | null;
   reconciliation_id: string | null; reconciler_id: string | null; evidence_digest: string | null; reconciliation_digest: string | null;
@@ -17,10 +17,10 @@ type EventRow = { event_id: string; request_id: string; kind: string; body: stri
 export type LedgerState = "pending" | "leased" | "returned" | "unknown" | "failed";
 export type LeaseStatus = "active" | "released" | "expired" | "revoked";
 export type OperationInput = {
-  requestId: string; sourceId: string; actionId: string; surface: "native" | "cli"; revision: string; input: unknown; now?: string;
+  requestId: string; sourceId: string; sourceGeneration?: string; actionId: string; surface: "native" | "cli"; revision: string; input: unknown; now?: string;
 };
 export type OperationReceipt = {
-  requestId: string; sourceId: string; actionId: string; surface: "native" | "cli"; revision: string;
+  requestId: string; sourceId: string; sourceGeneration?: string; actionId: string; surface: "native" | "cli"; revision: string;
   inputDigest: string; state: "returned" | "failed"; result?: unknown; errorCode?: string; reconciled?: boolean;
   reconciliationId?: string; reconcilerId?: string; evidenceDigest?: string; at: string;
 };
@@ -71,6 +71,7 @@ export async function ensureMcp2CliLedgerSchema(db: Database): Promise<void> {
     CREATE TABLE IF NOT EXISTS mcp2cli_operations (
       request_id VARCHAR(192) PRIMARY KEY,
       source_id VARCHAR(192) NOT NULL,
+      source_generation VARCHAR(192),
       action_id VARCHAR(192) NOT NULL,
       surface VARCHAR(16) NOT NULL,
       revision VARCHAR(255) NOT NULL,
@@ -125,6 +126,7 @@ export async function ensureMcp2CliLedgerSchema(db: Database): Promise<void> {
   // boundary. Existing rows are backfilled on first read by their timestamp.
   try { await promise(db.exec("ALTER TABLE mcp2cli_events ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0")); } catch (error) { if (!/duplicate|already exists|exists/i.test(String(error))) throw error; }
   for (const statement of [
+    "ALTER TABLE mcp2cli_operations ADD COLUMN source_generation VARCHAR(192)",
     "ALTER TABLE mcp2cli_operations ADD COLUMN reconciliation_id VARCHAR(192)",
     "ALTER TABLE mcp2cli_operations ADD COLUMN reconciler_id VARCHAR(192)",
     "ALTER TABLE mcp2cli_operations ADD COLUMN evidence_digest VARCHAR(255)",
@@ -195,14 +197,17 @@ export class Mcp2CliLedger {
     const at = this.now(input.now), inputDigest = digest(input.input);
     const existing = await this.operation(requestId, db);
     if (existing) {
+      if (input.sourceGeneration && existing.source_generation && existing.source_generation !== input.sourceGeneration) {
+        throw new FactoryError("MCP2CLI_SOURCE_CHANGED", "外部应用实例已经变化，必须重新核验状态", { requestId });
+      }
       if (existing.input_digest !== inputDigest || existing.source_id !== sourceId || existing.action_id !== actionId || existing.surface !== input.surface || existing.revision !== revision) {
         throw new FactoryError("MCP2CLI_REQUEST_CONFLICT", "请求标识已经绑定到不同输入", { requestId });
       }
       return existing;
     }
-    await run(db, "INSERT INTO mcp2cli_operations(request_id,source_id,action_id,surface,revision,input_digest,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?, ?,?)",
-      requestId, sourceId, actionId, input.surface, revision, inputDigest, "pending", at, at);
-    await this.event(requestId, "created", { sourceId, actionId, surface: input.surface, revision, inputDigest }, at, db);
+    await run(db, "INSERT INTO mcp2cli_operations(request_id,source_id,source_generation,action_id,surface,revision,input_digest,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+      requestId, sourceId, input.sourceGeneration ?? null, actionId, input.surface, revision, inputDigest, "pending", at, at);
+    await this.event(requestId, "created", { sourceId, sourceGeneration: input.sourceGeneration ?? null, actionId, surface: input.surface, revision, inputDigest }, at, db);
     return (await this.operation(requestId, db))!;
   }
 
@@ -279,7 +284,7 @@ export class Mcp2CliLedger {
       if (!lease || lease.status !== "active" || Date.parse(lease.expires_at) <= Date.parse(at)) throw new FactoryError("MCP2CLI_LEASE_EXPIRED", "租约已失效", { leaseId });
       if (lease.owner !== owner) throw new FactoryError("MCP2CLI_LEASE_OWNER", "租约所有者不匹配", { leaseId });
       const op = await this.operation(lease.request_id, tx); if (!op || op.lease_epoch !== lease.epoch) throw new FactoryError("MCP2CLI_LEASE_CONFLICT", "操作代次不匹配");
-      const receipt: OperationReceipt = { requestId: op.request_id, sourceId: op.source_id, actionId: op.action_id, surface: op.surface as "native" | "cli", revision: op.revision, inputDigest: op.input_digest, state: "returned", result, ...(reconciled && { reconciled: true }), at };
+      const receipt: OperationReceipt = { requestId: op.request_id, sourceId: op.source_id, ...(op.source_generation && { sourceGeneration: op.source_generation }), actionId: op.action_id, surface: op.surface as "native" | "cli", revision: op.revision, inputDigest: op.input_digest, state: "returned", result, ...(reconciled && { reconciled: true }), at };
       await run(tx, "UPDATE mcp2cli_operations SET state='returned',result_json=?,receipt_json=?,lease_id=NULL,updated_at=? WHERE request_id=? AND lease_epoch=?", json(result), json(receipt), at, op.request_id, lease.epoch);
       await run(tx, "UPDATE mcp2cli_leases SET status='released',heartbeat_at=? WHERE lease_id=? AND status='active'", at, leaseId);
       await this.event(op.request_id, reconciled ? "reconciled" : "returned", receipt, at, tx);
@@ -316,7 +321,7 @@ export class Mcp2CliLedger {
         }
         throw new FactoryError("MCP2CLI_RECONCILE_CONFLICT", "对账标识已经绑定到不同结果", { requestId, reconciliationId });
       }
-      const receipt: OperationReceipt = { requestId: op.request_id, sourceId: op.source_id, actionId: op.action_id, surface: op.surface as "native" | "cli", revision: op.revision, inputDigest: op.input_digest, state, ...(state === "returned" ? { result: outcome.result } : { errorCode: errorCode ?? "EFFECT_FAILED" }), reconciled: true, reconciliationId, reconcilerId, evidenceDigest, at };
+      const receipt: OperationReceipt = { requestId: op.request_id, sourceId: op.source_id, ...(op.source_generation && { sourceGeneration: op.source_generation }), actionId: op.action_id, surface: op.surface as "native" | "cli", revision: op.revision, inputDigest: op.input_digest, state, ...(state === "returned" ? { result: outcome.result } : { errorCode: errorCode ?? "EFFECT_FAILED" }), reconciled: true, reconciliationId, reconcilerId, evidenceDigest, at };
       await run(tx, "UPDATE mcp2cli_operations SET state=?,result_json=?,receipt_json=?,error_code=?,reconciliation_id=?,reconciler_id=?,evidence_digest=?,reconciliation_digest=?,updated_at=? WHERE request_id=? AND state='unknown'", state, state === "returned" ? json(outcome.result) : null, json(receipt), errorCode ?? null, reconciliationId, reconcilerId, evidenceDigest, reconciliationDigest, at, requestId);
       await this.event(requestId, "reconciled", { receipt, evidenceDigest, reconciliationId, reconcilerId }, at, tx);
       return receipt;

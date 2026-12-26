@@ -6,9 +6,10 @@ import { ManagedDatabase } from "../src/sqlite";
 import { Mcp2CliLedger, executeMcp2CliOperation } from "../src/mcp2cli-ledger";
 
 type Reply = { id?: string | number; result?: any; error?: { code: number; message: string } };
-function startFixture() {
+function startFixture(generation = "fixture-v1") {
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "external-app-mcp-stdio.ts")], {
     stdin: "pipe", stdout: "pipe", stderr: "pipe", ...(process.platform === "win32" ? { windowsHide: true } : {}),
+    env: { ...process.env, MAO_EXTERNAL_APP_GENERATION: generation },
   });
   const reader = child.stdout!.getReader();
   let buffer = "";
@@ -52,7 +53,7 @@ test("independent external app process closes CrossDesk to MCP and reconciles a 
     expect(first.receipt.state).toBe("returned");
 
     const production = await executeMcp2CliOperation(ledger, {
-      requestId: "external-process-order-1", sourceId: "external-app", actionId: "orders.draft",
+      requestId: "external-process-order-1", sourceId: "external-app", sourceGeneration: "fixture-v1", actionId: "orders.draft",
       surface: "native", revision: "fixture-v1", input: { id: "A-1" }, owner: "operator-1",
     }, async () => (await fixture.call("tools/call", { name: "orders.draft", arguments: { id: "A-1" } })).result.structuredContent);
     expect(production.value).toMatchObject({ id: "A-1", effect: 1 });
@@ -61,7 +62,7 @@ test("independent external app process closes CrossDesk to MCP and reconciles a 
     expect(failed.result.structuredContent).toMatchObject({ healthy: false });
     const failedRequestId = "external-process-order-failed";
     await expect(executeMcp2CliOperation(ledger, {
-      requestId: failedRequestId, sourceId: "external-app", actionId: "orders.draft",
+      requestId: failedRequestId, sourceId: "external-app", sourceGeneration: "fixture-v1", actionId: "orders.draft",
       surface: "native", revision: "fixture-v1", input: { id: "A-failed" }, owner: "operator-1",
     }, async () => {
       const reply = await fixture.call("tools/call", { name: "orders.draft", arguments: { id: "A-failed" } });
@@ -77,7 +78,7 @@ test("independent external app process closes CrossDesk to MCP and reconciles a 
     expect(repaired.value).toMatchObject({ configured: true, mode: "crossdesk" });
 
     const resumed = await executeMcp2CliOperation(ledger, {
-      requestId: "external-process-order-2", sourceId: "external-app", actionId: "orders.draft",
+      requestId: "external-process-order-2", sourceId: "external-app", sourceGeneration: "fixture-v1", actionId: "orders.draft",
       surface: "native", revision: "fixture-v1", input: { id: "A-2" }, owner: "operator-1",
     }, async () => (await fixture.call("tools/call", { name: "orders.draft", arguments: { id: "A-2" } })).result.structuredContent);
     expect(resumed.value).toMatchObject({ id: "A-2", effect: 2 });
@@ -85,7 +86,7 @@ test("independent external app process closes CrossDesk to MCP and reconciles a 
     // The effect is committed by the independent application, then the reply
     // is lost. The control plane records unknown and reconciles from state.
     const lostRequestId = "external-process-order-3";
-    await ledger.begin({ requestId: lostRequestId, sourceId: "external-app", actionId: "orders.draft", surface: "native", revision: "fixture-v1", input: { id: "A-2" } });
+    await ledger.begin({ requestId: lostRequestId, sourceId: "external-app", sourceGeneration: "fixture-v1", actionId: "orders.draft", surface: "native", revision: "fixture-v1", input: { id: "A-2" } });
     const lease = await ledger.claim(lostRequestId, "operator-1", 30, "2026-12-26T12:00:01.000Z");
     fixture.send("tools/call", { name: "orders.draft", arguments: { id: "A-2", dropReply: true } });
     await new Promise(resolve => setTimeout(resolve, 80));
@@ -110,7 +111,7 @@ test("independent external app process closes CrossDesk to MCP and reconciles a 
     expect((await ledger.get(lostRequestId))?.state).toBe("returned");
 
     const resumedAgain = await executeMcp2CliOperation(ledger, {
-      requestId: "external-process-order-4", sourceId: "external-app", actionId: "orders.draft",
+      requestId: "external-process-order-4", sourceId: "external-app", sourceGeneration: "fixture-v1", actionId: "orders.draft",
       surface: "native", revision: "fixture-v1", input: { id: "A-4" }, owner: "operator-1",
     }, async () => (await fixture.call("tools/call", { name: "orders.draft", arguments: { id: "A-4" } })).result.structuredContent);
     expect(resumedAgain.value).toMatchObject({ id: "A-4", effect: 4 });
@@ -118,4 +119,51 @@ test("independent external app process closes CrossDesk to MCP and reconciles a 
   } finally {
     await fixture.stop(); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   }
+});
+
+test("external app restart changes source generation and blocks stale receipt replay", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-external-app-restart-"));
+  const db = new ManagedDatabase(join(root, "ledger.db"), { create: true });
+  let fixture = startFixture("fixture-v1");
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    expect((await fixture.call("initialize", { protocolVersion: "2025-11-25" })).result.protocolVersion).toBe("2025-11-25");
+    fixture.send("notifications/initialized");
+    await fixture.call("tools/call", { name: "crossdesk.configure", arguments: {} });
+    const requestId = "external-restart-order-1";
+    const first = await executeMcp2CliOperation(ledger, {
+      requestId, sourceId: "external-app", sourceGeneration: "fixture-v1", actionId: "orders.draft",
+      surface: "native", revision: "fixture-v1", input: { id: "R-1" }, owner: "operator-1",
+    }, async () => (await fixture.call("tools/call", { name: "orders.draft", arguments: { id: "R-1" } })).result.structuredContent);
+    expect(first.value).toMatchObject({ id: "R-1", effect: 1 });
+    await fixture.stop();
+    fixture = startFixture("fixture-v2");
+    expect((await fixture.call("initialize", { protocolVersion: "2025-11-25" })).result.protocolVersion).toBe("2025-11-25");
+    fixture.send("notifications/initialized");
+    const state = await fixture.call("tools/call", { name: "application.state", arguments: {} });
+    expect(state.result.structuredContent).toMatchObject({ effects: 0, configured: false, generation: "fixture-v2" });
+    await expect(executeMcp2CliOperation(ledger, {
+      requestId, sourceId: "external-app", sourceGeneration: "fixture-v2", actionId: "orders.draft",
+      surface: "native", revision: "fixture-v1", input: { id: "R-1" }, owner: "operator-1",
+    }, async () => (await fixture.call("tools/call", { name: "orders.draft", arguments: { id: "R-1" } })).result.structuredContent))
+      .rejects.toMatchObject({ code: "MCP2CLI_SOURCE_CHANGED" });
+    const unknownId = "external-restart-order-unknown";
+    await ledger.begin({ requestId: unknownId, sourceId: "external-app", sourceGeneration: "fixture-v2", actionId: "orders.draft", surface: "native", revision: "fixture-v1", input: { id: "R-2" } });
+    await expect(executeMcp2CliOperation(ledger, {
+      requestId: unknownId, sourceId: "external-app", sourceGeneration: "fixture-v2", actionId: "orders.draft",
+      surface: "native", revision: "fixture-v1", input: { id: "R-2" }, owner: "operator-1",
+    }, async () => {
+      const reply = await fixture.call("tools/call", { name: "orders.draft", arguments: { id: "R-2" } });
+      if (reply.error) throw new Error(reply.error.message);
+      return reply.result.structuredContent;
+    })).rejects.toThrow("application MCP unavailable");
+    expect((await ledger.get(unknownId))?.state).toBe("unknown");
+    const evidence = (await fixture.call("tools/call", { name: "application.state", arguments: {} })).result.structuredContent;
+    expect(evidence).toMatchObject({ effects: 0, generation: "fixture-v2" });
+    const reconciled = await ledger.reconcile(unknownId, {
+      state: "failed", errorCode: "SOURCE_RESTARTED_EMPTY", evidence,
+      reconciliationId: "external-restart-reconcile-1", reconcilerId: "foreman-1",
+    }, "2026-12-26T12:00:03.000Z");
+    expect(reconciled.state).toBe("failed");
+  } finally { await fixture.stop(); db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
 });
