@@ -74,10 +74,34 @@ function assertRepresentativePaths(program: ReturnType<typeof buildRuleProgram>)
   }
 }
 
+/**
+ * The responsibility language has a deliberately finite control domain.  The
+ * compiler must prove that every supported author, context state, phase and
+ * assessed action yields exactly one boundary and one accountable owner.  A
+ * few hand-picked examples are insufficient because a policy can accidentally
+ * omit an entire phase while still passing those examples.
+ */
+function assertCompleteControlDomain(program: ReturnType<typeof buildRuleProgram>): void {
+  const actions = ["retry", "verify", "retry_script", "verify_repair", "publish", "unknown"];
+  for (const role of roles) for (const contextState of contextStates) for (const phase of phases) for (const assessed of actions) {
+    const frame: ResponsibilityFrame = {
+      release: "release-domain", entry: "main.ts", origin: "origin-domain",
+      authored: { role, actor: role === "foreman" ? "foreman-domain" : `${role}-author`, context: `${role}-context` },
+      contextState, businessForeman: { actor: "foreman-domain", context: "business-domain" }, phase, assessed,
+    };
+    try {
+      rowsFor(program, frame);
+    } catch (error) {
+      throw new Error(`SCRIPT_RESPONSIBILITY_INCOMPLETE_DOMAIN:${role}:${contextState}:${phase}:${assessed}`, { cause: error });
+    }
+  }
+}
+
 export function compileScriptResponsibility(text: string) {
   const program = buildRuleProgram([{ name: "machine/responsibility.mrl", source: text }]);
   if (program.warnings.length) throw new Error("SCRIPT_RESPONSIBILITY_INCOMPLETE");
   assertRepresentativePaths(program);
+  assertCompleteControlDomain(program);
   const revision = digestBytes(canonicalBytes(["mao.script-responsibility/1", text.replaceAll("\r\n", "\n")]));
   return {
     revision,

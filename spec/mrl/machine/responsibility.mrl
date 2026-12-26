@@ -30,4 +30,6 @@ responsibility(R, A, C, "script") :- boundary("inside", _), author(R, A, C), pha
 responsibility(R, A, C, M) :- boundary("exit", _), author(R, A, C), context_state(M), usable(M), phase("initial").
 responsibility("foreman", F, K, "escalate") :- boundary("exit", _), author("operator", _, _), business_foreman(F, K), context_state("unavailable"), phase("initial").
 responsibility("foreman", F, K, "foreman_inbox") :- boundary("exit", _), author("foreman", F, _), business_foreman(F, K), context_state("unavailable"), phase("initial").
-responsibility("foreman", F, K, "contain") :- boundary("exit", _), business_foreman(F, K), phase("contain").
+// Once a frame enters containment, the business Foreman owns the case even
+// when the assessed action itself would otherwise be an inside action.
+responsibility("foreman", F, K, "contain") :- business_foreman(F, K), phase("contain").

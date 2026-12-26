@@ -68,6 +68,12 @@ test("script responsibility routes authored, unavailable and Foreman-owned paths
     .toThrow("SCRIPT_RESPONSIBILITY_INVALID_FRAME");
 });
 
+test("script responsibility compilation rejects a policy that omits an entire phase", () => {
+  const text = readFileSync("spec/mrl/machine/responsibility.mrl", "utf8");
+  const missingContain = text.replace(/responsibility\("foreman", F, K, "contain"\)[^\n]*\n/, "");
+  expect(() => compileScriptResponsibility(missingContain)).toThrow("SCRIPT_RESPONSIBILITY_INCOMPLETE_DOMAIN");
+});
+
 import { compileResidentPolicy } from "../src/machine-lifecycle";
 
 test("resident startup and stop rules match the Lean table and a stopped restart fails kernel checking", {timeout:60_000}, async()=>{
