@@ -243,7 +243,7 @@ export class DesktopSharingHub implements DesktopControl {
         (request.connectionEpoch!==undefined && Number(request.connectionEpoch)!==(registration.connectionEpoch??1))) throw new Error("桌面连接代次无效");
     if (op==="capture") {
       const frame=await desktop.frame();
-      return {generation:frame.generation,width:frame.width,height:frame.height,frame:frame.frame,pixels:Buffer.from(frame.pixels).toString("base64")};
+      return {generation:frame.generation,connectionEpoch:registration.connectionEpoch??1,width:frame.width,height:frame.height,frame:frame.frame,pixels:Buffer.from(frame.pixels).toString("base64")};
     }
     if (op==="application.catalog" || op==="application.call") {
       const catalog = desktop.applicationCatalog;
@@ -407,7 +407,8 @@ export class RemoteDesktop implements DesktopControl {
     const width=Number(result.width),height=Number(result.height),frame=Number(result.frame);
     if (result.generation !== this.generation || (result.connectionEpoch!==undefined && Number(result.connectionEpoch)!==this.connectionEpoch)
       || !Number.isSafeInteger(width)||!Number.isSafeInteger(height)||!Number.isSafeInteger(frame)
-      || width<1||height<1||frame<1||width>RemoteDesktop.maxDesktopDimension||height>RemoteDesktop.maxDesktopDimension
+      || width<1||height<1||frame<1||this.frameCache && frame<this.frameCache.frame
+      || width>RemoteDesktop.maxDesktopDimension||height>RemoteDesktop.maxDesktopDimension
       || width*height>RemoteDesktop.maxDesktopPixels||typeof result.pixels!=="string") {
       return this.unavailable(new Error("远端桌面画面代次或尺寸无效"));
     }

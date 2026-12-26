@@ -323,6 +323,22 @@ test("remote desktop requires the source connection epoch to remain stable", asy
   expect(remote.status()).toBe("failed");
 });
 
+test("remote desktop retires a watched tab when a relay replays an older frame", async () => {
+  let frame = 1;
+  const remote = new RemoteDesktop(async request => {
+    if (request.op === "bind") return { generation: "g", connectionEpoch: 4 };
+    return { generation: "g", connectionEpoch: 4, width: 1, height: 1, frame,
+      pixels: Buffer.from([1, 2, 3, 0]).toString("base64") };
+  }, { accountId: "::mao-desktop", surfaceId: "desktop.win", title: "Windows", platform: "win32" });
+  await remote.enable();
+  frame = 2;
+  await expect(remote.frame()).resolves.toMatchObject({ frame: 2 });
+  frame = 1;
+  await expect(remote.frame()).rejects.toThrow("代次或尺寸");
+  expect(remote.status()).toBe("failed");
+  expect(remote.tab()).toBeUndefined();
+});
+
 test("remote desktop retires a watched tab when a later frame is stale or oversized", async () => {
   let stale = false;
   const remote = new RemoteDesktop(async request => {
