@@ -160,8 +160,36 @@ export function normalizeDependent(term: DTerm, fuel = 1000): DTerm {
   return term;
 }
 
+/** Definitional equality includes alpha-equivalence of bound variables. */
+function alphaEqual(left: DTerm, right: DTerm, leftToRight = new Map<string, string>(), rightToLeft = new Map<string, string>()): boolean {
+  if (left.kind !== right.kind) return false;
+  if (left.kind === "var" && right.kind === "var") {
+    const mapped = leftToRight.get(left.name);
+    const reverse = rightToLeft.get(right.name);
+    return mapped !== undefined || reverse !== undefined
+      ? mapped === right.name && reverse === left.name
+      : left.name === right.name;
+  }
+  if (left.kind === "sort" && right.kind === "sort") return left.level === right.level;
+  if (left.kind === "app" && right.kind === "app") {
+    return alphaEqual(left.fn, right.fn, leftToRight, rightToLeft)
+      && alphaEqual(left.arg, right.arg, leftToRight, rightToLeft);
+  }
+  if (left.kind === "ann" && right.kind === "ann") {
+    return alphaEqual(left.term, right.term, leftToRight, rightToLeft)
+      && alphaEqual(left.type, right.type, leftToRight, rightToLeft);
+  }
+  if ((left.kind === "pi" || left.kind === "lam") && (right.kind === "pi" || right.kind === "lam")) {
+    if (!alphaEqual(left.paramType, right.paramType, leftToRight, rightToLeft)) return false;
+    const nextLeftToRight = new Map(leftToRight); const nextRightToLeft = new Map(rightToLeft);
+    nextLeftToRight.set(left.param, right.param); nextRightToLeft.set(right.param, left.param);
+    return alphaEqual(left.body, right.body, nextLeftToRight, nextRightToLeft);
+  }
+  return false;
+}
+
 export function dependentEqual(left: DTerm, right: DTerm): boolean {
-  return JSON.stringify(normalizeDependent(left)) === JSON.stringify(normalizeDependent(right));
+  return alphaEqual(normalizeDependent(left), normalizeDependent(right));
 }
 
 function typeLevel(term: DTerm, context: DependentContext, globals: DependentGlobals): number {

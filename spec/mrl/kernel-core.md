@@ -57,6 +57,9 @@ intentionally small and deterministic. It does not claim complete Lean4
 universe constraints, elaboration, inductive elimination, tactics or proof
 automation.
 
+Definitional equality is alpha-aware for `Pi` and `fun` binders. Bound source
+names may differ without changing a term, while free names remain nominal.
+
 ## Stage 4 proof-term elaborator vertical slice
 
 `backend/mrl/proof-terms.ts` checks an explicit proof-term AST against the

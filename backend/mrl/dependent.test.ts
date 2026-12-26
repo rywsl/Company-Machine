@@ -46,3 +46,9 @@ test("dependent kernel avoids capture during beta reduction", () => {
   const normalized = kernel.normalize(term);
   expect(normalized).toEqual({ kind: "lam", param: "y_1", paramType: { kind: "var", name: "Nat" }, body: { kind: "var", name: "y" } });
 });
+
+test("dependent definitional equality is alpha-equivalent for binders but keeps free names nominal", () => {
+  expect(dependentEqual(parseDependentTerm("Pi (x:Nat) -> x"), parseDependentTerm("Pi (y:Nat) -> y"))).toBe(true);
+  expect(dependentEqual(parseDependentTerm("fun (x:Nat) => x"), parseDependentTerm("fun (y:Nat) => y"))).toBe(true);
+  expect(dependentEqual(parseDependentTerm("fun (x:Nat) => y"), parseDependentTerm("fun (z:Nat) => x"))).toBe(false);
+});
