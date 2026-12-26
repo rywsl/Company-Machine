@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { CrossDeskDeviceLease, crossDeskDeviceHeartbeat } from "../src/crossdesk-device-lease";
+import { CrossDeskDeviceBootstrapLease, CrossDeskDeviceLease, crossDeskDeviceHeartbeat, registerCrossDeskDevice } from "../src/crossdesk-device-lease";
 import { LocalDesktop } from "../src/crossdesk-local";
 
 test("CrossDesk device lease sends an authenticated heartbeat and retries transient failures", async () => {
@@ -68,4 +68,45 @@ test("a revoked heartbeat response stops the lease even when HTTP succeeds", asy
   const lease = new CrossDeskDeviceLease({ deviceId: "desktop:test", authToken: "d".repeat(32), heartbeat });
   await expect(lease.start()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_NOT_FOUND" });
   expect(lease.active()).toBe(false);
+});
+
+test("CrossDesk bootstrap registers on first enable and keeps the resulting device lease", async () => {
+  const requests: Request[] = [];
+  const fetcher = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    requests.push(request);
+    if (request.url.endsWith("/register")) return Response.json({ deviceId: "desktop:boot", authToken: "z".repeat(32), endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/heartbeat" }, { status: 201 });
+    return Response.json({ status: "active" });
+  };
+  await expect(registerCrossDeskDevice({ endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/register", token: "invite-token-123456", platform: "win32", arch: "x64" }, fetcher)).resolves.toMatchObject({ deviceId: "desktop:boot" });
+  const lease = new CrossDeskDeviceBootstrapLease({ endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/register", token: "invite-token-123456", platform: "win32", arch: "x64" }, fetcher);
+  await lease.start();
+  lease.stop();
+  expect(requests.filter(request => request.url.endsWith("/register"))).toHaveLength(2);
+});
+
+test("CrossDesk bootstrap rejects malformed registration responses without starting a lease", async () => {
+  const lease = new CrossDeskDeviceBootstrapLease({
+    endpoint: "https://mao.example.invalid/api/v1/crossdesk/devices/register",
+    token: "invite-token-123456",
+    platform: "win32",
+    arch: "x64",
+  }, async () => Response.json({ deviceId: "desktop:boot" }, { status: 201 }));
+  await expect(lease.start()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_REGISTRATION_FAILED" });
+  lease.stop();
+});
+
+test("CrossDesk bootstrap rejects invalid endpoint and token before network access", async () => {
+  let calls = 0;
+  const fetcher = async () => {
+    calls++;
+    return Response.json({});
+  };
+  await expect(new CrossDeskDeviceBootstrapLease({
+    endpoint: "http://remote.example.invalid/api/v1/crossdesk/devices/register",
+    token: "short",
+    platform: "win32",
+    arch: "x64",
+  }, fetcher).start()).rejects.toMatchObject({ code: "CROSSDESK_DEVICE_INVALID" });
+  expect(calls).toBe(0);
 });

@@ -203,10 +203,12 @@ export class CrossDeskRelease {
   }
 }
 
-export function hostRelease(root: string, env: NodeJS.ProcessEnv) {
+export function hostRelease(root: string, env: NodeJS.ProcessEnv, configured?: { publicKey: string; manifest: string; requireChannel?: boolean }) {
   return new CrossDeskRelease(() => {
-    if (!env.MAO_CROSSDESK_PUBLIC_KEY || !env.MAO_CROSSDESK_MANIFEST) throw invalid();
-    return { key:readFileSync(env.MAO_CROSSDESK_PUBLIC_KEY,"utf8"), manifest:env.MAO_CROSSDESK_MANIFEST,
-      cache:join(root,"crossdesk","releases"),requireChannel:true };
+    const keyPath = configured?.publicKey ?? env.MAO_CROSSDESK_PUBLIC_KEY;
+    const manifest = configured?.manifest ?? env.MAO_CROSSDESK_MANIFEST;
+    if (!keyPath || !manifest) throw invalid();
+    return { key: configured ? keyPath : readFileSync(keyPath,"utf8"), manifest,
+      cache:join(root,"crossdesk","releases"),requireChannel:configured?.requireChannel ?? true };
   });
 }

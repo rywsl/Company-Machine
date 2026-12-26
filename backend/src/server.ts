@@ -3,7 +3,7 @@ import { DesktopSharingHub, type RemoteDesktopRegistration } from "./desktop-sha
 import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 import { crossDeskDeviceApiPath, handleCrossDeskDeviceApi } from "./crossdesk-device-http";
 import { hostRelease } from "./crossdesk-release";
-import { CrossDeskDeviceLease, crossDeskDeviceHeartbeat, type CrossDeskDeviceRegistration } from "./crossdesk-device-lease";
+import { CrossDeskDeviceBootstrapLease, CrossDeskDeviceLease, crossDeskDeviceHeartbeat, type CrossDeskDeviceBootstrap, type CrossDeskDeviceRegistration } from "./crossdesk-device-lease";
 import { crossDeskProjectionSource, type CrossDeskProjectionPeer } from "./crossdesk-device-source";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
@@ -492,6 +492,8 @@ interface BackendAppOptions {
   crossdeskDevices?: CrossDeskDeviceRegistry;
   /** Host-side registration receipt returned by CrossDesk device bootstrap. */
   crossdeskDeviceRegistration?: CrossDeskDeviceRegistration;
+  crossdeskDeviceBootstrap?: CrossDeskDeviceBootstrap;
+  crossdeskRelease?: { publicKey: string; manifest: string; requireChannel?: boolean };
   dbPath?: string;
   legacyPath?: string;
   runtime?: RuntimeProbe | ContainerProvider;
@@ -555,7 +557,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const management = new ManagementPlane({releaseStore:async()=>store,root:storageRoot,blob:storage.blob,secret:storage.secret,env:process.env,
     ownsDatabase:true,database:async()=>managementDatabase(unfencedStore),notify:id=>dispatchForemanIfConfigured(id)
   });
-  const desktop = new LocalDesktop(hostRelease(storageRoot,process.env));
+  const desktop = new LocalDesktop(hostRelease(storageRoot,process.env,options.crossdeskRelease));
   if (options.crossdeskDeviceRegistration) {
     const registration = options.crossdeskDeviceRegistration;
     desktop.setDeviceLease(new CrossDeskDeviceLease({
@@ -565,7 +567,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       heartbeat: crossDeskDeviceHeartbeat(registration.endpoint, registration.deviceId, registration.authToken),
     }));
   }
-  const desktopHub = new DesktopSharingHub();
+  else if (options.crossdeskDeviceBootstrap) desktop.setDeviceLease(new CrossDeskDeviceBootstrapLease(options.crossdeskDeviceBootstrap));
+  const desktopHub = new DesktopSharingHub({ registry: crossdeskDevices });
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
   const desktopProjectionSource = options.desktopProjectionSource ?? (options.desktopProjectionPeer

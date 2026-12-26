@@ -3,7 +3,7 @@ import { DesktopSharingHub, type RemoteDesktopRegistration } from "./desktop-sha
 import { CrossDeskDeviceRegistry } from "./crossdesk-device-registry";
 import { crossDeskDeviceApiPath, handleCrossDeskDeviceApi } from "./crossdesk-device-http";
 import { hostRelease } from "./crossdesk-release";
-import { CrossDeskDeviceLease, crossDeskDeviceHeartbeat, type CrossDeskDeviceRegistration } from "./crossdesk-device-lease";
+import { CrossDeskDeviceBootstrapLease, CrossDeskDeviceLease, crossDeskDeviceHeartbeat, type CrossDeskDeviceBootstrap, type CrossDeskDeviceRegistration } from "./crossdesk-device-lease";
 import { crossDeskProjectionSource, type CrossDeskProjectionPeer } from "./crossdesk-device-source";
 import { A2ARegistry } from "./a2a-directory";
 import { a2aAdmin, a2aAdminRoute, a2aPublic, a2aPublicRoute } from "./a2a-http";
@@ -346,6 +346,8 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveR
   crossdeskDevices?: CrossDeskDeviceRegistry;
   /** Host-side registration receipt returned by CrossDesk device bootstrap. */
   crossdeskDeviceRegistration?: CrossDeskDeviceRegistration;
+  crossdeskDeviceBootstrap?: CrossDeskDeviceBootstrap;
+  crossdeskRelease?: { publicKey: string; manifest: string; requireChannel?: boolean };
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
   stopArchiveRun?: (runId: string) => Promise<void>;
   dispatchers?: AsyncDispatchers;
@@ -442,7 +444,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const crossdeskDevices = options.crossdeskDevices ?? new CrossDeskDeviceRegistry(join(asyncRoot,"crossdesk","devices.sqlite"));
   const ownsCrossdeskDevices = !options.crossdeskDevices;
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
-  const desktop = new LocalDesktop(hostRelease(asyncRoot,env));
+  const desktop = new LocalDesktop(hostRelease(asyncRoot,env,options.crossdeskRelease));
   if (options.crossdeskDeviceRegistration) {
     const registration = options.crossdeskDeviceRegistration;
     desktop.setDeviceLease(new CrossDeskDeviceLease({
@@ -452,7 +454,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       heartbeat: crossDeskDeviceHeartbeat(registration.endpoint, registration.deviceId, registration.authToken),
     }));
   }
-  const desktopHub = new DesktopSharingHub();
+  else if (options.crossdeskDeviceBootstrap) desktop.setDeviceLease(new CrossDeskDeviceBootstrapLease(options.crossdeskDeviceBootstrap));
+  const desktopHub = new DesktopSharingHub({ registry: crossdeskDevices });
   desktopHub.add({id:"local",desktop});
   for (const peer of options.desktopPeers ?? []) desktopHub.addRemote(peer);
   const desktopProjectionSource = options.desktopProjectionSource ?? (options.desktopProjectionPeer

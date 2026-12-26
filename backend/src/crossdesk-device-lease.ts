@@ -7,6 +7,13 @@ export type CrossDeskDeviceRegistration = {
   authToken: string;
   intervalMs?: number;
 };
+export type CrossDeskDeviceBootstrap = {
+  endpoint: string;
+  token: string;
+  platform: string;
+  arch: string;
+  intervalMs?: number;
+};
 export type CrossDeskDeviceLeaseOptions = {
   deviceId: string;
   authToken: string;
@@ -48,6 +55,45 @@ export function crossDeskDeviceHeartbeat(endpoint: string, deviceId: string, aut
     }
     return result;
   };
+}
+
+export async function registerCrossDeskDevice(input: CrossDeskDeviceBootstrap, fetcher: typeof fetch = fetch): Promise<CrossDeskDeviceRegistration> {
+  const url = new URL(input.endpoint);
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
+    || (url.hostname !== "localhost" && url.hostname !== "127.0.0.1" && url.hostname !== "[::1]" && url.protocol !== "https:")) {
+    throw new FactoryError("CROSSDESK_DEVICE_INVALID", "CrossDesk 注册地址必须为 HTTPS 或本机回环 HTTP");
+  }
+  if (!url.pathname.endsWith("/crossdesk/devices/register") || typeof input.token !== "string" || input.token.length < 16
+    || !/^[A-Za-z0-9_.:-]{1,64}$/.test(input.platform) || !/^[A-Za-z0-9_.:-]{1,64}$/.test(input.arch)) {
+    throw new FactoryError("CROSSDESK_DEVICE_INVALID", "CrossDesk 注册配置无效");
+  }
+  const response = await fetcher(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ token: input.token, platform: input.platform, arch: input.arch }), redirect: "error", signal: AbortSignal.timeout(10_000) });
+  const body = await response.json().catch(() => undefined);
+  if (!response.ok || !body || typeof body !== "object" || Array.isArray(body)
+    || typeof (body as any).deviceId !== "string" || typeof (body as any).authToken !== "string" || typeof (body as any).endpoint !== "string") {
+    throw new FactoryError("CROSSDESK_DEVICE_REGISTRATION_FAILED", "CrossDesk 设备注册失败");
+  }
+  return { deviceId: body.deviceId, authToken: body.authToken, endpoint: body.endpoint, ...(input.intervalMs !== undefined && { intervalMs: input.intervalMs }) };
+}
+
+export class CrossDeskDeviceBootstrapLease {
+  private current?:CrossDeskDeviceLease;
+  constructor(
+    private readonly bootstrap: CrossDeskDeviceBootstrap,
+    private readonly fetcher: typeof fetch = fetch,
+  ) {}
+  async start() {
+    if (!this.current) {
+      const registration = await registerCrossDeskDevice(this.bootstrap, this.fetcher);
+      this.current = new CrossDeskDeviceLease({ deviceId: registration.deviceId, authToken: registration.authToken,
+        intervalMs: registration.intervalMs,
+        heartbeat: crossDeskDeviceHeartbeat(registration.endpoint, registration.deviceId, registration.authToken, this.fetcher),
+      });
+    }
+    await this.current.start();
+  }
+  stop() { this.current?.stop(); }
 }
 
 /**
