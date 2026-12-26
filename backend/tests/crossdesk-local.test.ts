@@ -158,6 +158,9 @@ test("CrossDesk host parent provider callback keeps catalog and call fenced by r
       .rejects.toMatchObject({code:"CROSSDESK_APPLICATION_CALL_FAILED"});
     await expect(parentProvider!({type:"application_provider.request",requestId:"unknown",op:"application.call",applicationId:"demo.app",tool:"missing",input:{},applicationRevision:"r1",applicationGeneration:target.sourceGeneration}))
       .rejects.toMatchObject({code:"CROSSDESK_APPLICATION_CALL_FAILED"});
+    binding.clearApplicationProvider!("demo.app");
+    await expect(parentProvider!({type:"application_provider.request",requestId:"cleared",op:"application.catalog",applicationId:"demo.app"}))
+      .rejects.toMatchObject({code:"CROSSDESK_APPLICATION_PROVIDER_UNAVAILABLE"});
     await desktop.disable();
     await expect(parentProvider!({type:"application_provider.request",requestId:"closed",op:"application.catalog",applicationId:"demo.app"}))
       .rejects.toMatchObject({code:"CROSSDESK_APPLICATION_PROVIDER_UNAVAILABLE"});

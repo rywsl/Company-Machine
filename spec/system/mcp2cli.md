@@ -38,6 +38,7 @@
 15. 台账可分别注入 machine、operator 和 foreman 授权回调。`begin` 先检查 machine，`claim` 检查 operator 或 foreman，`reconcile` 默认检查 foreman。回调返回 `false` 时返回 `MCP2CLI_AUTHZ_DENIED`，不会创建或推进状态。
 16. 受控主机的 application MCP 目录通过 CrossDesk pipe 的 `application.catalog` 和 `application.call` 发现与调用。集群 relay 只转发已登记桌面、匹配当前 desktop generation 和 connection epoch 的请求，catalog 仅返回受限的 tools、resources、prompts，调用必须携带 application revision 和 generation。该路径不接受任意 URL、TCP 端口或未登记桌面。
 17. 本机 MAO 不在 Bun 进程内绕过 CrossDesk host。host 发现未随 bind manifest 固化的受管应用时，发送受限的 `application_provider.request`，父端只从当前桌面 generation 登记的 reviewed provider 返回 catalog 或一次工具结果，再以 `application_provider.response` 回写。父端复核 application、tool、revision、generation、接管状态和结果大小，host 收到异常或未登记应用时 fail closed。该回调只用于同一 CrossDesk pipe，不开放 URL、TCP、shell 或任意子进程。
+18. application provider 的登记和资源生命周期必须成对结束。应用重连、CrossDesk 握手失败、代次变化、会话关闭或 host 撤销时，先撤销 host 端登记，再关闭 provider 实例。清理错误不得覆盖原始故障，同一 provider 不得重复关闭。
 
 ## 6. 错误
 

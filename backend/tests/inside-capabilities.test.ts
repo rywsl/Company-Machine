@@ -442,9 +442,10 @@ test("Foreman MRL can independently route resource and prompt surfaces", () => {
   });
 });
 
-import { applicationContract, type ApplicationRecipe } from "../src/capabilities/application";
+import { applicationContract, applicationProvider, type ApplicationRecipe } from "../src/capabilities/application";
 import { LocalDesktop,startCrossDesk } from "../src/crossdesk-local";
 import type { AppGate } from "../src/capabilities/application-policy";
+import type { Provider } from "../src/capabilities/common";
 
 import {canonicalBytes,digestBytes} from "../src/legacy/foundation";
 
@@ -572,6 +573,36 @@ async function appFixture(synchronous:boolean, windows:boolean|"checkbox"=false,
 }
 
 const inspectApp={surface:"cli",id:"inside.history",input:{id:"current"}};
+
+test("application provider closes a registered CrossDesk bridge when handshake fails", async()=>{
+  let closeCount=0;
+  let registered:Provider|undefined;
+  let cleared:string|undefined;
+  const action={name:"identity",description:"identity",input:{type:"object",properties:{id:{type:"string"}},required:["id"],additionalProperties:false},
+    binding:{readOnly:true},invoke:async()=>{throw new Fault("IDENTITY_FAILED");}};
+  const bridge:Provider={actions:[action],close:async()=>{closeCount++;}};
+  const recipe:ApplicationRecipe={revision:"sha256:"+"d".repeat(64),contract:applicationContract([action]),
+    identity:{name:"identity",input:{id:"current"},expected:{document:"doc-A"}},authorize:async()=>"approved",
+    inspect:async()=>"enabled",enable:{type:"enable_checkbox",box:[0,0,1,1]},provider:async()=>bridge};
+  const state={surfaceId:"surface",sourceGeneration:"generation",controlDomain:"desktop",authorityEpoch:1};
+  const proxy:Provider={actions:[{...action,invoke:async()=>{throw new Fault("IDENTITY_FAILED");}}]};
+  const desktop={
+    source:()=>state,
+    observe:async()=>({input:{width:1,height:1,rgb:new Uint8Array([0,0,0])},sourceSequence:1,sourceGeneration:state.sourceGeneration,independent:true,elements:[]}),
+    open:async()=>({read:async()=>({input:{width:1,height:1,rgb:new Uint8Array([0,0,0])},sourceSequence:1,sourceGeneration:state.sourceGeneration,independent:true,elements:[]}),dispatch:async()=>true,close:async()=>{}}),
+    operate:async(_generation:string,_epoch:number,work:()=>Promise<unknown>)=>work(),
+    registerApplicationProvider:(id:string,provider:Provider)=>{registered=provider; expect(id).toBe("identity");},
+    clearApplicationProvider:(id:string)=>{cleared=id;},
+    applicationCatalog:{provider:async(id:string)=>{expect(id).toBe("identity");expect(registered).toBe(bridge);return proxy;},discover:async()=>{throw new Error("unused");},callTool:async()=>({})},
+  };
+  const source={id:"app",machine:"desktop",protocol:"mcp" as const,allow:{identity:{effect:"read" as const,surface:"cli" as const}},
+    application:{mode:"custom" as const,template:"crossdesk_app_mcp" as const,recipeRef:"test",revision:recipe.revision}};
+  await expect(applicationProvider(source,{host:{desktop:desktop as any,resolve:()=>recipe},scope:{businessSystemId:"business",operatorId:"operator",machineId:"machine",unitRunId:"run",attempt:1},
+    remaining:2,pendingChanges:[],confirmPending:async()=>0,reserve:async()=>async()=>{},active:async()=>{},record:async()=>{}})).rejects.toMatchObject({code:"IDENTITY_FAILED"});
+  expect(cleared).toBe("identity");
+  expect(closeCount).toBe(1);
+});
+
 test("managed application MCP reconnects, repairs only reviewed drift and blocks after human takeover",{timeout:30_000},async()=>{
   for(const synchronous of [true,false]){
     const app=await appFixture(synchronous);

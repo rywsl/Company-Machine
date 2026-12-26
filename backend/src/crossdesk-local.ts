@@ -50,6 +50,7 @@ export type DesktopBinding = {
   /** Optional host-owned application MCP discovery over the CrossDesk pipe. */
   applicationCatalog?: CrossDeskApplicationCatalog;
   registerApplicationProvider?: (applicationId:string, provider:Provider, revision:string, generation?:string)=>void;
+  clearApplicationProvider?: (applicationId:string)=>void;
 };
 export type DesktopRuntimeFactory = (binding:DesktopBinding) => import("./perception-runtime").PerceptionRuntime;
 
@@ -335,6 +336,7 @@ export class LocalDesktop {
       }),
       applicationCatalog:this.applicationCatalog,
       registerApplicationProvider:(applicationId,provider,revision,generation)=>this.registerApplicationProvider(applicationId,provider,revision,generation),
+      clearApplicationProvider:(applicationId)=>this.clearApplicationProvider(applicationId),
     };
   }
 

@@ -69,6 +69,24 @@ export async function applicationProvider(source:Source,context:Context):Promise
   let epoch=original.authorityEpoch;
   let current:Provider|undefined;
   let closed=false;
+  let registeredCrossdeskApplicationId:string|undefined;
+  let registeredBridge:Provider|undefined;
+  const closedProviders=new WeakSet<object>();
+  const closeProvider=async(provider?:Provider)=>{
+    if (!provider || closedProviders.has(provider)) return;
+    closedProviders.add(provider);
+    try { await provider.close?.(); } catch { /* cleanup must not mask the primary failure */ }
+  };
+  const clearRegisteredProvider=async()=>{
+    const bridge=registeredBridge;
+    const applicationId=registeredCrossdeskApplicationId;
+    registeredBridge=undefined;
+    registeredCrossdeskApplicationId=undefined;
+    if (applicationId && host.desktop.clearApplicationProvider) {
+      host.desktop.clearApplicationProvider(applicationId);
+    }
+    await closeProvider(bridge);
+  };
   // Persist the slot before input. A lost setting receipt blocks further configuration.
   let remaining=context.remaining;
   let pendingChanges=[...context.pendingChanges];
@@ -118,19 +136,32 @@ export async function applicationProvider(source:Source,context:Context):Promise
     check(await gate("operate")==="approved","APPLICATION_HELD");
     const crossdeskApplicationId = recipe!.crossdeskApplicationId
       ?? (!source.url && !source.argv && source.application ? recipe!.identity.name : undefined);
-    if (crossdeskApplicationId && host.desktop.applicationCatalog && host.desktop.registerApplicationProvider) {
-      const bridge = recipe!.provider ? await recipe!.provider() : source.url || source.argv ? await mcp(local) : undefined;
-      if (bridge) host.desktop.registerApplicationProvider(crossdeskApplicationId, bridge, recipe!.revision, original!.sourceGeneration);
-    }
-    const next=crossdeskApplicationId && host.desktop.applicationCatalog
-      ? await host.desktop.applicationCatalog.provider(crossdeskApplicationId)
-      : await mcp(local);
+    let bridge:Provider|undefined;
+    let next:Provider|undefined;
     try {
+      await clearRegisteredProvider();
+      if (crossdeskApplicationId && host.desktop.applicationCatalog && host.desktop.registerApplicationProvider) {
+        bridge = recipe!.provider ? await recipe!.provider() : source.url || source.argv ? await mcp(local) : undefined;
+        if (bridge) {
+          host.desktop.registerApplicationProvider(crossdeskApplicationId, bridge, recipe!.revision, original!.sourceGeneration);
+          registeredCrossdeskApplicationId=crossdeskApplicationId;
+          registeredBridge=bridge;
+        }
+      }
+      next=crossdeskApplicationId && host.desktop.applicationCatalog
+        ? await host.desktop.applicationCatalog.provider(crossdeskApplicationId)
+        : await mcp(local);
       const decision=await decide("online");
       check(decision.action==="verify","APPLICATION_POLICY_INVALID");
       await desktop.operate(original!.sourceGeneration,epoch,()=>identity(next));
       current=next;
-    } catch (error) {await next.close?.();throw error;}
+      next=undefined;
+    } catch (error) {
+      await closeProvider(next);
+      if (bridge !== registeredBridge) await closeProvider(bridge);
+      await clearRegisteredProvider();
+      throw error;
+    }
   }
   async function reconcilePending() {
     if (!pendingChanges.length) return;
@@ -190,7 +221,8 @@ export async function applicationProvider(source:Source,context:Context):Promise
     await reconcilePending();
     const previous=current;
     current=undefined;
-    await previous?.close?.();
+    await clearRegisteredProvider();
+    await closeProvider(previous);
     try {await connect();return;}
     catch(error) { if (!offline(error)) throw error; }
     const retry=await decide("offline");
@@ -247,7 +279,7 @@ export async function applicationProvider(source:Source,context:Context):Promise
       return send();
     }
   }
-  const close=async()=>{closed=true;await current?.close?.();current=undefined;};
+  const close=async()=>{closed=true;await clearRegisteredProvider();await closeProvider(current);current=undefined;};
   try {
     await exclusive(desktop,recover);
     const actions=Object.keys(source.allow).map(name=>{
