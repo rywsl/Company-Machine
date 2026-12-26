@@ -53,7 +53,7 @@ function unhiddenCrossDeskFixtureCalls(source: string): string[] {
     const start = match.index!;
     const end = source.indexOf(";", start);
     const statement = source.slice(start, end < 0 ? Math.min(source.length, start + 4000) : end);
-    if (/MAO_CROSSDESK_TEST_WINDOW/.test(statement)
+    if (/MAO_CROSSDESK_TEST_(?:WINDOW|HOST)/.test(statement)
       && !/\bwindowsHide\s*:\s*true\b/.test(statement)) {
       violations.push(`CrossDesk fixture call at offset ${start}`);
     }
