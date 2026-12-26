@@ -4,7 +4,7 @@ import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 
 type Database = StateDatabase | AsyncStateDatabase;
 type Statement<T> = { get(...params: any[]): T | null | Promise<T | null>; all(...params: any[]): T[] | Promise<T[]>; run(...params: any[]): { changes?: number } | Promise<{ changes?: number }> };
-type Row = {
+export type Mcp2CliOperationRow = {
   request_id: string; source_id: string; action_id: string; surface: string; revision: string;
   input_digest: string; state: LedgerState; lease_id: string | null; lease_epoch: number;
   result_json: string | null; receipt_json: string | null; error_code: string | null;
@@ -95,14 +95,14 @@ export class Mcp2CliLedger {
   private async event(requestId: string, kind: string, body: unknown, at: string) {
     await run(this.db, "INSERT INTO mcp2cli_events(event_id,request_id,kind,body,at) VALUES (?,?,?,?,?)", randomUuid(), requestId, kind, json(body), at);
   }
-  private async operation(requestId: string): Promise<Row | null> {
-    return one<Row>(this.db, "SELECT * FROM mcp2cli_operations WHERE request_id=?", requestId);
+  private async operation(requestId: string): Promise<Mcp2CliOperationRow | null> {
+    return one<Mcp2CliOperationRow>(this.db, "SELECT * FROM mcp2cli_operations WHERE request_id=?", requestId);
   }
   private async lease(leaseId: string): Promise<LeaseRow | null> {
     return one<LeaseRow>(this.db, "SELECT * FROM mcp2cli_leases WHERE lease_id=?", leaseId);
   }
 
-  async begin(input: OperationInput): Promise<Row> {
+  async begin(input: OperationInput): Promise<Mcp2CliOperationRow> {
     const requestId = identifier(input.requestId, "requestId"), sourceId = identifier(input.sourceId, "sourceId");
     const actionId = identifier(input.actionId, "actionId"), revision = identifier(input.revision, "revision");
     const at = this.now(input.now), inputDigest = digest(input.input);
@@ -125,7 +125,10 @@ export class Mcp2CliLedger {
     const at = this.now(now), current = await this.operation(requestId);
     if (!current) throw new FactoryError("MCP2CLI_OPERATION_NOT_FOUND", "操作台账不存在", { requestId });
     const existing = current.lease_id ? await this.lease(current.lease_id) : null;
-    if (existing?.status === "active" && Date.parse(existing.expires_at) > Date.parse(at)) throw new FactoryError("MCP2CLI_LEASE_HELD", "操作已被其他执行者领取", { requestId });
+    if (existing?.status === "active" && Date.parse(existing.expires_at) > Date.parse(at)) {
+      if (existing.owner === owner) return { leaseId: existing.lease_id, requestId, owner, epoch: existing.epoch, expiresAt: existing.expires_at, heartbeatAt: existing.heartbeat_at };
+      throw new FactoryError("MCP2CLI_LEASE_HELD", "操作已被其他执行者领取", { requestId });
+    }
     if (existing?.status === "active") await run(this.db, "UPDATE mcp2cli_leases SET status='expired' WHERE lease_id=? AND status='active'", existing.lease_id);
     const epoch = current.lease_epoch + 1, leaseId = randomUuid(), expiresAt = new Date(Date.parse(at) + leaseSeconds * 1000).toISOString();
     await run(this.db, "INSERT INTO mcp2cli_leases(lease_id,request_id,owner,epoch,status,expires_at,heartbeat_at,created_at) VALUES (?,?,?,?,?,?,?,?)", leaseId, requestId, owner, epoch, "active", expiresAt, at, at);
@@ -193,7 +196,11 @@ export class Mcp2CliLedger {
     return expired;
   }
 
-  async get(requestId: string): Promise<Row | null> { identifier(requestId, "requestId"); return this.operation(requestId); }
+  async get(requestId: string): Promise<Mcp2CliOperationRow | null> { identifier(requestId, "requestId"); return this.operation(requestId); }
+  async receipt(requestId: string): Promise<OperationReceipt | undefined> {
+    const row = await this.get(requestId);
+    return row?.receipt_json ? JSON.parse(row.receipt_json) as OperationReceipt : undefined;
+  }
   async events(requestId: string): Promise<Array<EventRow & { body: unknown }>> {
     const rows = await query<EventRow>(this.db, "SELECT * FROM mcp2cli_events WHERE request_id=? ORDER BY at,event_id", requestId);
     return rows.map(row => ({ ...row, body: JSON.parse(row.body) }));
@@ -213,5 +220,27 @@ export async function executeMcp2CliOperation<T>(ledger: Mcp2CliLedger, input: O
   } catch (error) {
     await ledger.unknown(lease.leaseId, input.owner, error instanceof FactoryError ? error.code : "TRANSPORT_ERROR", now);
     throw error;
+  }
+}
+
+export type Mcp2CliCatalogCall = OperationInput & { owner: string; leaseSeconds?: number };
+
+/** Integration boundary for a Catalog-like adapter. Protocol implementations
+ * only provide an invocation callback. Durable replay, lease ownership and
+ * unknown-effect fencing stay identical for MCP, OpenAPI and GraphQL. */
+export class Mcp2CliCatalogBridge {
+  constructor(private readonly ledger: Mcp2CliLedger, private readonly defaultOwner: string, private readonly leaseSeconds = 30) {}
+
+  async call<T>(input: Omit<Mcp2CliCatalogCall, "owner" | "leaseSeconds"> & { owner?: string; leaseSeconds?: number }, invoke: () => Promise<T>): Promise<{ receipt: OperationReceipt; value: T; replayed: boolean }> {
+    const owner = input.owner ?? this.defaultOwner;
+    const existing = await this.ledger.get(input.requestId);
+    if (existing?.state === "returned") {
+      const receipt = await this.ledger.receipt(input.requestId);
+      if (!receipt) throw new FactoryError("MCP2CLI_RECEIPT_MISSING", "已完成操作缺少持久回执", { requestId: input.requestId });
+      return { receipt, value: receipt.result as T, replayed: true };
+    }
+    if (existing?.state === "unknown") throw new FactoryError("MCP2CLI_RECONCILIATION_REQUIRED", "操作效果未知，必须先对账", { requestId: input.requestId });
+    const result = await executeMcp2CliOperation(this.ledger, { ...input, owner, leaseSeconds: input.leaseSeconds ?? this.leaseSeconds }, invoke);
+    return { ...result, replayed: false };
   }
 }

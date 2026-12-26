@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ManagedDatabase } from "../src/sqlite";
-import { executeMcp2CliOperation, Mcp2CliLedger } from "../src/mcp2cli-ledger";
+import { executeMcp2CliOperation, Mcp2CliCatalogBridge, Mcp2CliLedger } from "../src/mcp2cli-ledger";
 
 function open() {
   const root = mkdtempSync(join(tmpdir(), "mao-mcp2cli-ledger-"));
@@ -60,5 +60,25 @@ test("all protocol adapters share the same durable execution wrapper", async () 
     expect(result.receipt.state).toBe("returned");
     await expect(executeMcp2CliOperation(ledger, { requestId: "req-5", sourceId: "external", actionId: "external.call", surface: "native", revision: "rev-4", input: { protocol: "openapi" }, owner: "operator-1" }, async () => { throw new Error("offline"); })).rejects.toThrow("offline");
     expect((await ledger.get("req-5"))?.state).toBe("unknown");
+  } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Catalog bridge replays durable returns and blocks unknown effects", async () => {
+  const { root, db } = open();
+  try {
+    const ledger = await new Mcp2CliLedger(db, () => "2026-12-26T12:00:00.000Z").open();
+    const bridge = new Mcp2CliCatalogBridge(ledger, "catalog-worker");
+    let calls = 0;
+    const input = { requestId: "req-5", sourceId: "orders", actionId: "orders.draft", surface: "cli" as const, revision: "rev-5", input: { id: "A" } };
+    const first = await bridge.call(input, async () => { calls++; return { status: "draft" }; });
+    const second = await bridge.call(input, async () => { calls++; return { status: "wrong" }; });
+    expect(first.replayed).toBe(false);
+    expect(second.replayed).toBe(true);
+    expect(second.value).toEqual({ status: "draft" });
+    expect(calls).toBe(1);
+    await ledger.begin({ ...input, requestId: "req-6" });
+    await ledger.claim("req-6", "catalog-worker", 30, "2026-12-26T12:00:00.000Z");
+    await ledger.unknown((await ledger.get("req-6"))!.lease_id!, "catalog-worker", "TRANSPORT_ERROR", "2026-12-26T12:00:01.000Z");
+    await expect(bridge.call({ ...input, requestId: "req-6" }, async () => ({ ok: true }))).rejects.toMatchObject({ code: "MCP2CLI_RECONCILIATION_REQUIRED" });
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
