@@ -126,18 +126,33 @@ export class MachineDevelopment {
     generation: number;
     stop: () => Promise<void>;
   }> {
-    const record = await this.get(machineId);
-    if (!record) machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 未登记生命周期记录");
     const unit = await this.store.getBusinessUnit(machineId);
     if (!unit || unit.kind !== "machine" || unit.status === "archived") {
       machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 未登记生命周期记录");
     }
+    const supervisor: MachineActor = { role: "foreman", id: "machine-supervisor", businessSystemId: unit.businessSystemId, projectId: unit.projectId };
+    let record = await this.get(machineId);
+    if (!record) {
+      // Legacy authored Machines may predate the machine_development row. Make
+      // that compatibility path explicit by creating the durable development
+      // record first. A Machine without a trusted authored definition cannot
+      // be migrated and must remain fenced.
+      if (!authoredMachineDefinition(unit)) {
+        machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 缺少可信 authoredMachineDefinition");
+      }
+      await this.execute("machine.dev.create", {
+        systemId: unit.businessSystemId,
+        machineId,
+        name: unit.name,
+      }, supervisor);
+      record = await this.get(machineId);
+    }
+    if (!record) machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 生命周期迁移失败");
     const configurationRef = record.state.configurationTask && record.state.configurationTask.status !== "retired"
       ? configurationTaskRef(record.state.configurationTask)
       : localRuntimeConfigurationRef(sourceRef);
     const now = this.store.timestamp();
     const totalDeadline = new Date(Date.parse(now) + 24 * 60 * 60 * 1000).toISOString();
-    const supervisor: MachineActor = { role: "foreman", id: "machine-supervisor", businessSystemId: unit.businessSystemId, projectId: unit.projectId };
     let current = (await this.get(machineId))?.state.runtimeLifecycle;
     if (current && current.kind !== "local" && current.status !== "retired") {
       machineFailure("MACHINE_RUNTIME_LIFECYCLE_REQUIRED", "本机 Machine 已绑定其他运行能力生命周期");
