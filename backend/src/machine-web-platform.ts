@@ -159,12 +159,13 @@ export class MachineWebPlatform {
     const release = () => { unlock?.(); this.preparations.delete(id); finished(); };
     const old = this.running.get(id);
     let created: WebInstance | undefined;
+    let lifecycle: MachineDevelopmentRecord["state"]["runtimeLifecycle"];
     try {
       await Promise.all([...this.cleanups].filter(([, machineId]) => machineId === id).map(([done]) => done));
       const record = await this.development.get(id);
       if (!record) throw new FactoryError("MACHINE_UNAVAILABLE", "Machine 已停用");
       if (candidate && record.state.webIntent?.desired==="stopped") throw new FactoryError("MACHINE_STOPPED","实例已人工停止");
-      const lifecycle = record.state.runtimeLifecycle;
+      lifecycle = record.state.runtimeLifecycle;
       const key = candidate && keyFor(candidate);
       const reuse = old && key === old.key && await old.instance.alive();
       if (old && key === old.key && !reuse) await old.instance.close();
