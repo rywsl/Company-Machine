@@ -26,6 +26,8 @@ export type ExecutionStoreOptions = {
   localCapacity?:Capacity;
   localResources?:string;
   recordReceipt?:(db:DB,task:Allocation)=>Promise<void>;
+  /** Notify the Machine supervisor after a host failure has committed. */
+  onMachineHostFailure?:(machineId:string, reason:string)=>Promise<void>|void;
 };
 type Tx = {db:DB; epoch:string; now:number; progress?:ExecutionStoreOptions["recordProgress"]};
 type HostEntry = {host:Host; publicKey:string; tokenHash:string; challenge:string; challengeUntil:number; epoch:string; fence:number; drain?:boolean; awaitingSocket?:boolean};
@@ -351,12 +353,16 @@ export class ExecutionLedger {
     });
   }
   async hostAction(hostId:string,action:string) {
-    return this.write(async tx=>{
+    const result = await this.write(async tx=>{
       const entry=await lockHost(tx,hostId), host=entry.host;
+      const failedMachines:string[]=[];
       requireExecution(host.state!=="revoked","HOST_REVOKED","主机已撤销");
       if (action==="approve"&&host.state==="pending") host.state="authorized";
       else if (action==="revoke"&&!host.local) {
         host.state="revoked"; host.grantVersion++; entry.tokenHash=""; entry.challenge="";
+        for (const grant of await readGrants(tx.db,hostId)) {
+          if (!grant.revoked && grant.resourceId.startsWith("machine:")) failedMachines.push(grant.resourceId.slice("machine:".length));
+        }
         await invalidateHost(tx,hostId,"host_revoked");
         for (const grant of await readGrants(tx.db,hostId)) if(!grant.revoked) await this.withdraw(tx,grant);
       } else if (action==="drain"&&["ready","incompatible"].includes(host.state)) {
@@ -374,8 +380,14 @@ export class ExecutionLedger {
       }
       else requireExecution(false,"HOST_STATE_INVALID","主机状态不允许该操作");
       await saveHost(tx.db,entry);
-      return host;
+      return {host, failedMachines};
     });
+    if (action === "revoke") {
+      for (const machineId of result.failedMachines) {
+        try { await this.options.onMachineHostFailure?.(machineId,"execution_host_revoked"); } catch { /* lifecycle supervision must not roll back a committed revoke */ }
+      }
+    }
+    return result.host;
   }
   async challenge(hostId:string) {
     return this.write(async tx=>{
@@ -435,14 +447,21 @@ export class ExecutionLedger {
     });
   }
   async disconnect(owner:Owner) {
-    return this.write(async tx=>{
+    const result = await this.write(async tx=>{
       const entry=await this.owned(tx,owner);
       authorize(!entry.host.local);
+      const failedMachines = (await readGrants(tx.db,owner.hostId))
+        .filter(grant=>!grant.revoked && grant.resourceId.startsWith("machine:"))
+        .map(grant=>grant.resourceId.slice("machine:".length));
       entry.tokenHash="";
       if (entry.host.state==="ready") entry.host.state="offline";
       await invalidateHost(tx,owner.hostId,"node_disconnected");
       await saveHost(tx.db,entry);
+      return {failedMachines};
     });
+    for (const machineId of result.failedMachines) {
+      try { await this.options.onMachineHostFailure?.(machineId,"execution_host_disconnected"); } catch { /* keep the disconnect committed */ }
+    }
   }
   private async withdrawMissing(tx:Tx,host:Host) {
     const grants=await readGrants(tx.db,host.hostId);

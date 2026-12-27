@@ -23,6 +23,7 @@ type Configuration = {
   releaseStore?:()=>Promise<SqliteStore|AsyncBusinessStore>;
   database:()=>Promise<AsyncStateDatabase>; ownsDatabase?:boolean; root:string; blob:BlobProvider; secret:SecretProvider;
   ledger?:()=>CommandLedger; env:NodeJS.ProcessEnv; notify:(id:string)=>void;
+  onMachineHostFailure?:(machineId:string, reason:string)=>Promise<void>|void;
 };
 const notFound=()=>new Response(null,{status:404});
 const json=(value:unknown,status=200)=>Response.json(value,{status,headers:{"cache-control":"no-store"}});
@@ -134,6 +135,7 @@ export class ManagementPlane {
       const plane:ExecutionPlane=new ExecutionPlane({db,blob,root,commands:ledger,mode:this.mode,hostId:env.MAO_EXECUTION_HOST_ID,
         localCapacity:await configuredCapacity(env.MAO_NODE_CAPABILITIES),localResources:env.MAO_NODE_RESOURCES,
         recordReceipt:recordExecutionHistory,recordProgress:recordExecutionHistory,authorityEpoch:tx=>ledger.authority(tx),
+        onMachineHostFailure:this.options.onMachineHostFailure,
         onConflict:async(target,ids,tx)=>{
           const item=await resources.contention(target,ids,tx);
           if(item.inboxId)return ()=>notify(item.inboxId!);

@@ -74,8 +74,10 @@ test("placement scores readiness of the actual Machine package and cost of missi
 
 test("execution hosts authenticate invitations once and fence replaced connections and revoked grants",async()=>{
   const db=openDb(),clock=new FakeClock();
+  const failures:string[]=[];
   try {
-    const ledger=new ExecutionLedger({db,clock,mode:"distributed"});
+    const ledger=new ExecutionLedger({db,clock,mode:"distributed",
+      onMachineHostFailure:(machineId,reason)=>{ failures.push(`${machineId}:${reason}`); }});
     await ledger.start();
     const {publicKey,privateKey}=keys();
     const expired=await ledger.invite();
@@ -103,6 +105,7 @@ test("execution hosts authenticate invitations once and fence replaced connectio
     const unregistered={resourceId:"browser-1",hostId,scope:"project-1",action:"cas.verify",kind:"browser",expiresAt:clock.now().getTime()+20000};
     await expect(ledger.bind(unregistered)).rejects.toHaveProperty("code","HOST_OWNER_REQUIRED");
     await ledger.bind({...unregistered,kind:"account"});
+    await ledger.bind({...unregistered,resourceId:"machine:remote",kind:"service",action:"machine.call"});
     await ledger.submit(task("task1",{bindings:["browser-1"]}));
     await ledger.dispatch();
     expect((await ledger.task("task1"))?.state).toBe("queued");
@@ -113,7 +116,10 @@ test("execution hosts authenticate invitations once and fence replaced connectio
     await ledger.revoke("browser-1");
     await expect(ledger.transition(owner,"renew")).rejects.toHaveProperty("code","EXECUTION_FENCED");
     expect((await ledger.task("task1"))!.state).toBe("host_bound");
+    await ledger.disconnect(connected.owner);
+    expect(failures).toEqual(["remote:execution_host_disconnected"]);
     await ledger.hostAction(hostId,"revoke");
+    expect(failures).toEqual(["remote:execution_host_disconnected","remote:execution_host_revoked"]);
     await expect(ledger.authenticate(hostId,connected.access)).rejects.toHaveProperty("code","NODE_AUTH_INVALID");
     await expect(ledger.heartbeat(connected.owner)).rejects.toHaveProperty("code","EXECUTION_FENCED");
   } finally {await db.close();}

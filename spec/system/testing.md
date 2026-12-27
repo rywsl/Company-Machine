@@ -177,7 +177,7 @@
 | `backend/tests/bun-runtime.test.ts` | 验证启动与前端构建不安装浏览器驱动、驱动按需安装与重试、外置固定版 CloakBrowser 可由 Bun 加载，核对 Web 构建内的许可证和第三方声明。核对根包、前端和全部受管 Harness 的清单、锁定依赖及候选发布文件，防止重新附带 Node 运行程序 |
 | `backend/tests/management-writer.test.ts` | HA 配置缺失、权威记录丢失、写端未知时冻结与外部动作核对 |
 | `backend/tests/management-core.test.ts` | 管理命令、会话竞争、写端身份核对、权威切换、外部结果和审计 |
-| `backend/tests/execution-plane.test.ts` | 主机登记、资源匹配、任务执行、接管与传输，受托服务逐项登记、共享范围、节点缓存与撤销检查、历史任务核对及安全点让出 |
+| `backend/tests/execution-plane.test.ts` | 主机登记、资源匹配、任务执行、接管与传输，受托服务逐项登记、共享范围、节点缓存与撤销检查、执行主机断连/撤销对绑定 Machine 的生命周期回调、历史任务核对及安全点让出 |
 | `backend/tests/execution-capacity-backoff.test.ts` | 多主机容量拒绝独立退避、到期重试、启动清理、连接换代与检查点归还 |
 | `backend/tests/execution-bandwidth.test.ts` | 节点共享上传与下载带宽、确定性计时、取消、重试、配对节点分段传输及断点恢复 |
 | `backend/tests/deepseek-ptc.test.ts` | DeepSeek PTC 的 Bun 类型擦除、末表达式、异步函数体、禁用宏、受管子进程启动及私有管道多轮收发 |

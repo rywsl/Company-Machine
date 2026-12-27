@@ -449,7 +449,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const desktop = new LocalDesktop(hostRelease(asyncRoot,env,options.crossdeskRelease));
   // Revoke is terminal for this host projection. Tear down the local desktop
   // immediately so the workbench cannot keep a stale watch target alive.
-  const onCrossDeskDeviceRevoked = () => { void desktop.disable(true); };
+  const onCrossDeskDeviceRevoked = () => {
+    const machineId = (options.env ?? process.env).MAO_DESKTOP_MACHINE_ID;
+    void (machineId ? onMachineHostFailure(machineId, "crossdesk_device_revoked") : Promise.resolve())
+      .finally(() => { void desktop.disable(true); });
+  };
   if (options.crossdeskDeviceRegistration) {
     const registration = options.crossdeskDeviceRegistration;
     desktop.setDeviceLease(new CrossDeskDeviceLease({
@@ -534,11 +538,19 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     runtimeClock = store.clock;
     return store;
   })();
+  let machineWeb!:Promise<MachineWebPlatform>;
+  const onMachineHostFailure = async (machineId:string, reason:string) => {
+    const web = await machineWeb;
+    const lifecycle = (await web.development.get(machineId))?.state.runtimeLifecycle;
+    if (!lifecycle || !["starting", "ready"].includes(lifecycle.status)) return;
+    await web.development.transitionRuntimeLifecycle(machineId, "degrade", { reason });
+  };
   const management:ManagementPlane = new ManagementPlane({releaseStore:async()=>storePromise,root:asyncRoot, blob:storage.blob,secret:storage.secret,env,
     database:async()=>{await legacyPromise;return authority.db;}, ledger:()=>authority,
-    notify:id=>{void Promise.all([storePromise,dispatchersPromise]).then(([store,d])=>dispatch("foreman",id,store,d)).catch(()=>undefined);}
+    notify:id=>{void Promise.all([storePromise,dispatchersPromise]).then(([store,d])=>dispatch("foreman",id,store,d)).catch(()=>undefined);},
+    onMachineHostFailure,
   });
-  const machineWeb = storePromise.then(store => new MachineWebPlatform({authority:async()=> (await management.start()).ledger,root:asyncRoot,store,blob:storage.blob,
+  machineWeb = storePromise.then(store => new MachineWebPlatform({authority:async()=> (await management.start()).ledger,root:asyncRoot,store,blob:storage.blob,
     env:options.env,provider:() => runtime}));
   desktop.setRuntimeLifecycleHook(async (type, details) => {
     const web = await machineWeb;

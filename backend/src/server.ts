@@ -556,14 +556,25 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   }
   const unfencedStore={dbPath:store.dbPath,db:store.db};
   if(storage.config.state==="sqlite")store.fenceWrites(writable);
+  let machineWeb!: MachineWebPlatform;
+  const onMachineHostFailure = async (machineId:string, reason:string) => {
+    const runtime = (await machineWeb.development.get(machineId))?.state.runtimeLifecycle;
+    if (!runtime || !["starting", "ready"].includes(runtime.status)) return;
+    await machineWeb.development.transitionRuntimeLifecycle(machineId, "degrade", { reason });
+  };
   const management = new ManagementPlane({releaseStore:async()=>store,root:storageRoot,blob:storage.blob,secret:storage.secret,env:process.env,
-    ownsDatabase:true,database:async()=>managementDatabase(unfencedStore),notify:id=>dispatchForemanIfConfigured(id)
+    ownsDatabase:true,database:async()=>managementDatabase(unfencedStore),notify:id=>dispatchForemanIfConfigured(id),
+    onMachineHostFailure,
   });
   const desktop = new LocalDesktop(hostRelease(storageRoot,process.env,options.crossdeskRelease));
   // A registry revoke is a terminal host condition. Stop the local CrossDesk
   // surface as soon as its device lease is rejected so a stale watch session
   // cannot remain selectable after the device disappeared from the cluster.
-  const onCrossDeskDeviceRevoked = () => { void desktop.disable(true); };
+  const onCrossDeskDeviceRevoked = () => {
+    const machineId = process.env.MAO_DESKTOP_MACHINE_ID;
+    void (machineId ? onMachineHostFailure(machineId, "crossdesk_device_revoked") : Promise.resolve())
+      .finally(() => { void desktop.disable(true); });
+  };
   if (options.crossdeskDeviceRegistration) {
     const registration = options.crossdeskDeviceRegistration;
     desktop.setDeviceLease(new CrossDeskDeviceLease({
@@ -638,7 +649,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   let uploadWarehouse: Warehouse | undefined;
   const uploads = () => uploadWarehouse ??= new Warehouse(storageRoot, store.db, store.clock, new RandomIds(), storage.blob);
   let runtime: RuntimeProbe | ContainerProvider = options.runtime ?? selectedContainerProvider();
-  const machineWeb = new MachineWebPlatform({authority:async()=> (await management.start()).ledger,root:storageRoot, store, blob:storage.blob, provider:() => {
+  machineWeb = new MachineWebPlatform({authority:async()=> (await management.start()).ledger,root:storageRoot, store, blob:storage.blob, provider:() => {
     if (!("open" in runtime)) throw new FactoryError("MACHINE_RUNTIME_UNAVAILABLE","当前环境缺少 Machine 容器运行时");
     return runtime as ContainerProvider;
   }});
