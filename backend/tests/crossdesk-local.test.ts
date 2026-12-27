@@ -174,6 +174,47 @@ test("CrossDesk host parent provider callback keeps catalog and call fenced by r
   } finally { await desktop.disable(); }
 });
 
+test("CrossDesk runtime bridge retires the capability registry across desktop generations", async () => {
+  let parentProvider: ((request:Record<string,unknown>) => Promise<Record<string,unknown>>) | undefined;
+  let launches = 0;
+  const desktop = new LocalDesktop({enable:async()=>"signed",disable(){}}, () => {
+    launches++;
+    return {
+      send: async (op) => {
+        if (op === "bind") return {ok:true,epoch:1};
+        if (op === "capture") return {ok:true,epoch:1,width:1,height:1,pixels:"AQIDBA==",frame:1,format:"bgrx32"};
+        return {ok:true,epoch:1};
+      },
+      setApplicationProvider(handler) { parentProvider = handler; },
+      exited: new Promise(() => {}),
+      close: async () => {},
+    };
+  });
+  desktop.setRuntimeLifecycleHook(async () => {});
+  const provider:Provider = {actions:[{
+    name:"inspect", description:"inspect", input:{type:"object",properties:{},additionalProperties:false},
+    binding:{readOnly:true}, invoke:async()=>({structuredContent:{ok:true}}),
+  }]};
+  try {
+    await desktop.enable();
+    const first = desktop.applicationBinding().source()!;
+    desktop.applicationBinding().registerApplicationProvider!("fixture.app", provider, "r1", first.sourceGeneration);
+    await expect(parentProvider!({type:"application_provider.request",requestId:"first",op:"application.catalog",applicationId:"fixture.app"}))
+      .resolves.toMatchObject({revision:"r1",generation:first.sourceGeneration});
+    await desktop.disable();
+    await desktop.enable();
+    const second = desktop.applicationBinding().source()!;
+    expect(launches).toBe(2);
+    expect(second.sourceGeneration).not.toBe(first.sourceGeneration);
+    desktop.applicationBinding().registerApplicationProvider!("fixture.app", provider, "stale", first.sourceGeneration);
+    await expect(parentProvider!({type:"application_provider.request",requestId:"stale",op:"application.catalog",applicationId:"fixture.app"}))
+      .rejects.toMatchObject({code:"CROSSDESK_APPLICATION_PROVIDER_UNAVAILABLE"});
+    desktop.applicationBinding().registerApplicationProvider!("fixture.app", provider, "r2", second.sourceGeneration);
+    await expect(parentProvider!({type:"application_provider.request",requestId:"second",op:"application.catalog",applicationId:"fixture.app"}))
+      .resolves.toMatchObject({revision:"r2",generation:second.sourceGeneration});
+  } finally { await desktop.disable(); }
+});
+
 test("a desktop-only workbench streams a real frame format, gates input on source confirmation and pauses on viewer loss", async () => {
   const clock = new FakeClock();
   let epoch=1,frame=0,launches=0,closed=0;
